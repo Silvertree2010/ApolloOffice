@@ -141,14 +141,15 @@ fn state(a: &Ax) -> Value {
             }
         }
     }
+    let nc = crate::flows::off(a);
     let lm = a.db.kg("lm");
     json!({
         "t": now(), "v": crate::app::V,
         "o": o, "w": wv, "fl": fl, "ln": ln, "cil": cil, "hst": hst,
         "hs": a.db.all("select id, ln, dk, on_ from hs order by id='local' desc, id", pa![]),
-        "q": a.db.all("select id,repo,num,kind,title,url,st,why,pr,t0,t1,json_extract(d,'$.h') h from jobs where st not in ('done','drop') order by st in ('hunt','repro','fix','ci','review','gate','submit') desc, st='approve' desc, st='vet', id limit 60", pa![]),
-        "dn": a.db.all("select id,repo,num,kind,title,url,st,why,pr,t1 from jobs where st in ('done','drop') order by t1 desc limit 25", pa![]),
-        "pr": a.db.all("select repo,num,st,title,url,upd,merged from prs order by t0 desc limit 40", pa![]),
+        "q": if nc { vec![] } else { a.db.all("select id,repo,num,kind,title,url,st,why,pr,t0,t1,json_extract(d,'$.h') h from jobs where st not in ('done','drop') order by st in ('hunt','repro','fix','ci','review','gate','submit') desc, st='approve' desc, st='vet', id limit 60", pa![]) },
+        "dn": if nc { vec![] } else { a.db.all("select id,repo,num,kind,title,url,st,why,pr,t1 from jobs where st in ('done','drop') order by t1 desc limit 25", pa![]) },
+        "pr": if nc { vec![] } else { a.db.all("select repo,num,st,title,url,upd,merged from prs order by t0 desc limit 40", pa![]) },
         "rw": a.db.n("select count(*) from runs where st='wait'", pa![]),
         "rn": crate::eng::active(a),
         "crew": crate::flows::core_crew(a).into_iter().chain(a.db.kg("crew").as_array().cloned().unwrap_or_default()).map(|w| json!({"id": w["id"], "n": w["n"], "r": w["r"], "md": w["md"], "core": w["core"] == true})).collect::<Vec<_>>(),

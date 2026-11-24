@@ -129,7 +129,14 @@ pub fn is_core(id: &str) -> bool {
     ROLES.iter().any(|r| r.g == "team" && r.t == id)
 }
 
+pub fn off(a: &crate::app::App) -> bool {
+    a.db.kg("nocore").as_bool().unwrap_or(false)
+}
+
 pub fn core_crew(a: &Ax) -> Vec<Value> {
+    if off(a) {
+        return vec![];
+    }
     ROLES.iter().filter(|r| r.g == "team" && r.t != "ci").map(|r| {
         let md = if r.t != "submit" { a.md(r.t) } else { String::new() };
         json!({"id": r.t, "n": r.n, "r": r.n, "md": md, "p": "", "tl": r.tl, "d": r.d, "core": true})
@@ -170,7 +177,7 @@ pub fn core_flow(a: &Ax) -> Value {
 }
 
 pub fn get(a: &Ax) -> Value {
-    let mut fl = vec![core_flow(a)];
+    let mut fl = if off(a) { vec![] } else { vec![core_flow(a)] };
     fl.extend(a.db.kg("flows").as_array().cloned().unwrap_or_default());
     let mut cw = core_crew(a);
     cw.extend(a.db.kg("crew").as_array().cloned().unwrap_or_default());

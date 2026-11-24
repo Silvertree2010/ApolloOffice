@@ -123,13 +123,15 @@ async fn main() -> anyhow::Result<()> {
     let ax: Ax = Arc::new(App::new(d, dd.clone(), a.port, me));
     crate::xs::sync(&ax);
     crate::eng::init(&ax);
-    pipe::recover(&ax);
     tokio::spawn(net::watch(ax.clone()));
-    tokio::spawn(pipe::lanes(ax.clone()));
-    tokio::spawn(pipe::guard(ax.clone()));
-    tokio::spawn(wk::scout(ax.clone()));
-    tokio::spawn(wk::vet(ax.clone()));
-    tokio::spawn(wk::watch(ax.clone()));
+    if !crate::flows::off(&ax) {
+        pipe::recover(&ax);
+        tokio::spawn(pipe::lanes(ax.clone()));
+        tokio::spawn(pipe::guard(ax.clone()));
+        tokio::spawn(wk::scout(ax.clone()));
+        tokio::spawn(wk::vet(ax.clone()));
+        tokio::spawn(wk::watch(ax.clone()));
+    }
     tokio::spawn(eng::runner(ax.clone()));
     tokio::spawn(eng::triggers(ax.clone()));
     if !a.quiet {
