@@ -60,6 +60,8 @@ def fake_gh():
         print("fixture: connection lost after POST", file=sys.stderr)
         return 1
     if args[:2] == ["api", "--paginate"] and args[-1] == "repos/o/r/issues/1/comments?per_page=100":
+        phase = os.environ.get("WATCHER_DELIVERY_PHASE", "default")
+        (root / (f"reconcile-read-{phase}-" + uuid.uuid4().hex)).touch()
         print((root / "remote.json").read_text())
         return 0
     print("unsupported fixture CLI call", file=sys.stderr)
@@ -277,10 +279,52 @@ def scenario(source_binary, accepted, cursor_restart=False):
             assert len(list(root.glob("post-*"))) == 1
             assert json.loads((root / "remote.json").read_text()) == [{"id": 101, "user": {"login": "tester"}, "body": BODY}]
             print("Watcher reconciliation rollback: exact payload preserved, POST attempts=1", flush=True)
-        with running(binary, root, env) as process:
+        if not accepted and not cursor_restart:
+            # No remote receipt exists. Reconciliation may read comments, but
+            # neither an unsuccessful read nor a failed rotation permits POST.
+            with closing(db_connection(root)) as db, db:
+                db.execute("update watcher_outbox set author='fixture-held' where id='blocked'")
+                original = db.execute("select * from watcher_outbox where id='fixture'").fetchone()
+            for label, mutation in (
+                ("body", "update watcher_outbox set body='replacement' where id=new.id"),
+                ("head", "update watcher_outbox set source_head='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' where id=new.id"),
+            ):
+                phase = f"uncertain-rotation-{label}"
+                with closing(db_connection(root)) as db, db:
+                    db.execute("delete from ev")
+                    db.execute("create trigger fixture_uncertain_rotation after update on watcher_outbox "
+                               "when old.id='fixture' and old.state='uncertain' and new.state='uncertain' "
+                               "and new.updated<>old.updated "
+                               f"begin {mutation}; end")
+                def uncertain_rotation_rejected(row):
+                    with closing(db_connection(root)) as db:
+                        return row != ("uncertain", 0) or db.execute(
+                            "select exists(select 1 from ev where w='watcher' and m like '%outbox rotation failed:%')"
+                        ).fetchone() == (1,)
+                with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": phase}) as process:
+                    wait_for(root, process, uncertain_rotation_rejected, phase)
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("select * from watcher_outbox where id='fixture'").fetchone() == original, label
+                    assert db.execute("select exists(select 1 from ev where w='watcher' and m like '%outbox rotation failed:%')").fetchone() == (1,)
+                    db.execute("drop trigger fixture_uncertain_rotation")
+                assert list(root.glob(f"reconcile-read-{phase}-*")), label
+                assert not list(root.glob(f"delivery-read-{phase}-*")), label
+                assert len(list(root.glob("post-*"))) == 1
+                assert json.loads((root / "remote.json").read_text()) == []
+                print(f"Watcher uncertain rotation rollback: mutation={label}, reconciliation read observed, delivery reads=0, POST attempts=1", flush=True)
+            with closing(db_connection(root)) as db, db:
+                db.execute("update watcher_outbox set author='tester' where id='blocked'")
+        with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": "restart-reconciliation"}) as process:
             wanted = "sent" if accepted else "uncertain"
             wait_for(root, process, lambda row: row[0] == wanted and row[1] > 0, "restart reconciliation")
         assert read_state(root)[0] == wanted
+        assert list(root.glob("reconcile-read-restart-reconciliation-*"))
+        if not accepted and not cursor_restart:
+            for label in ("body", "head"):
+                assert not list(root.glob(f"delivery-read-uncertain-rotation-{label}-*")), label
+            with closing(db_connection(root)) as db:
+                assert db.execute("select state,body,source_head from watcher_outbox where id='fixture'").fetchone() == ("uncertain", BODY, HEAD)
+            assert json.loads((root / "remote.json").read_text()) == []
         with closing(db_connection(root)) as db:
             assert db.execute("select state from watcher_outbox where id='blocked'").fetchone() == ("pending",)
         assert len(list(root.glob("post-*"))) == 1
