@@ -3124,6 +3124,16 @@ fn rebase_base_matches(j: &Job, actual_ref: &str, actual_sha: &str) -> R<()> {
     Ok(())
 }
 
+// Resolve a mutable ref once, then use only the validated object ID for
+// execution and ancestry checks. Even legacy jobs must resolve a valid SHA.
+fn rebase_target<'a>(j: &Job, actual_ref: &str, actual_sha: &'a str) -> R<&'a str> {
+    if !crate::db::valid_git_sha(actual_sha) {
+        return drop("Invalid fetched rebase base; manual review required");
+    }
+    rebase_base_matches(j, actual_ref, actual_sha)?;
+    Ok(actual_sha)
+}
+
 async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     kill(a, j)?;
     a.db.jset(j.id, &[("st", json!("fix"))]);
@@ -3143,9 +3153,9 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     )
     .await?;
     let fetched_base = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
-    rebase_base_matches(j, &mn, &fetched_base)?;
+    let target = rebase_target(j, &mn, &fetched_base)?;
     kill(a, j)?;
-    let r = x(a, j, &format!("git rebase -q origin/{}", q(&mn)), 600).await;
+    let r = x(a, j, &format!("git rebase -q {}", q(target)), 600).await;
     if r.c != 0 {
         let fs = x(a, j, "git diff --name-only --diff-filter=U", 60)
             .await
@@ -3189,7 +3199,7 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     if x(
         a,
         j,
-        &format!("git merge-base --is-ancestor origin/{} HEAD", q(&mn)),
+        &format!("git merge-base --is-ancestor {} HEAD", q(target)),
         60,
     )
     .await
@@ -3204,8 +3214,11 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
             dt.lines().take(5).collect::<Vec<_>>().join(", ")
         ));
     }
-    j.d["base"] = json!(ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?);
-    rebase_base_matches(j, &mn, &j.s("base"))?;
+    let current_base = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
+    if rebase_target(j, &mn, &current_base)? != target {
+        return drop("Fetched rebase base changed during execution; manual review required");
+    }
+    j.d["base"] = json!(target);
     let fx = j.s("fx");
     j.d["f"] = json!({"title": if fx.is_empty() { format!("Rebase onto {mn}") } else { format!("Rebase onto {mn}: {fx}") }, "tests": [], "test_cmd": j.s("test_cmd"), "cause": "", "fix": ""});
     a.db.jd(j);
