@@ -1598,6 +1598,21 @@ fn lost(o: &str) -> bool {
     !Regex::new(r"\[exit -?\d+\]\s*$").unwrap().is_match(o)
 }
 
+// An interrupted or infrastructure-failed run cannot establish known tests.
+fn ci_infrastructure_failure(exit: i32, output: &str) -> Option<String> {
+    if lost(output) || !(0..=255).contains(&exit) {
+        return Some("transport or cleanup incomplete".into());
+    }
+    if exit == 0 {
+        return None;
+    }
+    if matches!(exit, 124 | 137) {
+        return Some("timeout or killed process".into());
+    }
+    Regex::new(r"No space left on device|failed to unpack package|invalid gzip header|corrupt deflate stream|failed to download from|ECONNRESET|ETIMEDOUT|Could not resolve host|EAI_AGAIN")
+        .unwrap().find(output).map(|m| m.as_str().to_string())
+}
+
 pub fn tool(o: &str) -> Option<(String, Option<String>)> {
     let l = Regex::new(r"(?im)^.*(?:is required in CI|command not found|no such (?:sub)?command|is not installed|not found in PATH).*$").unwrap().find(o)?.as_str().trim().to_string();
     let k = Regex::new(r"cargo install ([A-Za-z0-9_-]+)")
@@ -1718,9 +1733,13 @@ fn ci_command_digest(command: &str) -> String {
     hex::encode(Sha256::digest(command.as_bytes()))
 }
 
+// Entries predating infrastructure classification must be revalidated.
+const BASELINE_EVIDENCE_VERSION: i64 = 2;
+
 // Legacy or malformed cache rows are not evidence of known baseline failures.
 fn baseline_ci_cache(row: &Value, expected: &(String, String), command: &str) -> Option<(bool, Vec<String>)> {
-    if !crate::db::valid_git_sha(&expected.0)
+    if row["evidence_version"].as_i64() != Some(BASELINE_EVIDENCE_VERSION)
+        || !crate::db::valid_git_sha(&expected.0)
         || !crate::db::valid_git_sha(&expected.1)
         || row["sha"].as_str() != Some(expected.0.as_str())
         || row["tree"].as_str() != Some(expected.1.as_str())
@@ -1732,7 +1751,17 @@ fn baseline_ci_cache(row: &Value, expected: &(String, String), command: &str) ->
     let names = row["n"].as_array()?.iter()
         .map(|name| name.as_str().filter(|s| !s.trim().is_empty()).map(String::from))
         .collect::<Option<Vec<_>>>()?;
+    if !red && !names.is_empty() {
+        return None;
+    }
     Some((red, names))
+}
+
+fn baseline_ci_result(exit: i32, output: &str) -> Option<(bool, Vec<String>)> {
+    if ci_infrastructure_failure(exit, output).is_some() {
+        return None;
+    }
+    Some((exit != 0, if exit == 0 { Vec::new() } else { fails(output) }))
 }
 
 // Keep the raw observation for compare-and-swap, including malformed legacy
@@ -1860,7 +1889,6 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     let candidate = ci_snapshot(a, j).await?;
     let mut ie = 0;
     let mut it = false;
-    let infra_error = Regex::new(r"No space left on device|failed to unpack package|invalid gzip header|corrupt deflate stream|failed to download from|ECONNRESET|ETIMEDOUT|Could not resolve host|EAI_AGAIN").unwrap();
     loop {
         a.say("ci", &format!("{c} running for {}", j.tag()), Some(j.id));
         let t0 = now();
@@ -1881,12 +1909,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             return Ok(format!("CI aborted after {} min (timeout)", CIT / 60));
         }
         a.say("ci", &format!("red (exit {ec}) after {m} min"), Some(j.id));
-        let inf = if lost(&o) {
-            Some("connection lost".to_string())
-        } else {
-            infra_error.find(&o).map(|m| m.as_str().to_string())
-        };
-        if let Some(m) = inf {
+        if let Some(m) = ci_infrastructure_failure(ec, &o) {
             if ie < 2 {
                 ie += 1;
                 a.say(
@@ -1897,12 +1920,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 sl(30_000).await;
                 continue;
             }
-            if lost(&o) {
-                return Err(X::Back(format!(
-                    "lost the connection to {} during CI",
-                    j.h()
-                )));
-            }
+            return Err(X::Back(format!("CI infrastructure unavailable on {}: {m}", j.h())));
         }
         let fs = fails(&o);
         if fs.is_empty() {
@@ -1962,22 +1980,21 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 Some(j.id),
             );
             let (be, bo) = run_baseline_ci(a, j, &candidate, &baseline, &c).await?;
-            if lost(&bo) {
+            let Some((bred, bn)) = baseline_ci_result(be, &bo) else {
                 return Err(X::Back(format!(
-                    "lost the connection to {} while checking {}",
+                    "CI baseline infrastructure unavailable on {} while checking {}",
                     j.h(),
                     j.s("mn")
                 )));
-            }
-            let bn = fails(&bo);
+            };
             kill(a, j)?;
             persist_baseline_cache(
                 &a.db,
                 &bk,
                 previous.as_deref(),
-                &json!({"sha": bs, "tree": baseline.1, "command_sha256": ci_command_digest(&c), "red": be != 0, "n": bn, "t": now()}),
+                &json!({"evidence_version": BASELINE_EVIDENCE_VERSION, "sha": bs, "tree": baseline.1, "command_sha256": ci_command_digest(&c), "red": bred, "n": bn, "t": now()}),
             ).map_err(|error| X::Defer(format!("CI baseline cache write unavailable or observation changed: {error}")))?;
-            (be != 0, bn)
+            (bred, bn)
         };
         if !bred {
             {
@@ -1995,8 +2012,8 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                     a.say("ci", "green on rerun (flaky test)", Some(j.id));
                     return Ok(String::new());
                 }
-                if lost(&o2) {
-                    return Err(X::Back(format!("lost the connection or cleanup failed on {} during CI rerun", j.h())));
+                if let Some(reason) = ci_infrastructure_failure(e2, &o2) {
+                    return Err(X::Back(format!("CI rerun infrastructure unavailable on {}: {reason}", j.h())));
                 }
                 a.st("ci", "idle", None, "sad");
                 return Ok(format!(

@@ -807,12 +807,12 @@ mod t {
     fn baseline_cache_requires_exact_tree_command_and_typed_result() {
         let baseline = ("a".repeat(40), "b".repeat(40));
         let command = "cargo test --locked";
-        let row = json!({"sha":baseline.0,"tree":baseline.1,"command_sha256":ci_command_digest(command),"red":true,"n":["known"]});
+        let row = json!({"evidence_version":BASELINE_EVIDENCE_VERSION,"sha":baseline.0,"tree":baseline.1,"command_sha256":ci_command_digest(command),"red":true,"n":["known"]});
         assert_eq!(baseline_ci_cache(&row, &baseline, command), Some((true, vec!["known".into()])));
         assert!(baseline_ci_cache(&row, &baseline, "cargo test").is_none());
         assert!(baseline_ci_cache(&row, &(baseline.0.clone(), "c".repeat(40)), command).is_none());
         assert!(baseline_ci_cache(&row, &("c".repeat(40), baseline.1.clone()), command).is_none());
-        for key in ["sha", "tree", "command_sha256", "red", "n"] {
+        for key in ["evidence_version", "sha", "tree", "command_sha256", "red", "n"] {
             let mut changed = row.clone();
             changed.as_object_mut().unwrap().remove(key);
             assert!(baseline_ci_cache(&changed, &baseline, command).is_none(), "{key}");
@@ -822,6 +822,36 @@ mod t {
             changed["n"] = names;
             assert!(baseline_ci_cache(&changed, &baseline, command).is_none());
         }
+    }
+
+    #[test]
+    fn infrastructure_failures_cannot_establish_known_baseline_tests() {
+        let red = "test example ... FAILED\n[exit 101]";
+        assert_eq!(baseline_ci_result(101, red), Some((true, vec!["example".into()])));
+        assert_eq!(baseline_ci_result(0, "test example ... FAILED\n[exit 0]"), Some((false, vec![])));
+        assert_eq!(baseline_ci_result(1, "error: build failed\n[exit 1]"), Some((true, vec![])));
+        for (exit, output) in [
+            (124, "test example ... FAILED\n[exit 124]"),
+            (137, "test example ... FAILED\n[exit 137]"),
+            (101, "test example ... FAILED\nNo space left on device\n[exit 101]"),
+            (101, "test example ... FAILED\nECONNRESET\n[exit 101]"),
+            (101, "test example ... FAILED\nfailed to download from registry\n[exit 101]"),
+            (-1, "test example ... FAILED\n[CI transport or cleanup incomplete: 255]"),
+            (0, "no trailer"),
+        ] {
+            assert!(ci_infrastructure_failure(exit, output).is_some(), "{output}");
+            assert!(baseline_ci_result(exit, output).is_none(), "{output}");
+        }
+        let baseline = ("a".repeat(40), "b".repeat(40));
+        let command = "cargo test";
+        let mut cached = json!({"evidence_version":1,"sha":baseline.0,"tree":baseline.1,"command_sha256":ci_command_digest(command),"red":true,"n":["example"]});
+        assert!(baseline_ci_cache(&cached, &baseline, command).is_none());
+        cached["evidence_version"] = json!(BASELINE_EVIDENCE_VERSION);
+        assert_eq!(baseline_ci_cache(&cached, &baseline, command), Some((true, vec!["example".into()])));
+        cached["red"] = json!(false);
+        assert!(baseline_ci_cache(&cached, &baseline, command).is_none());
+        cached["n"] = json!([]);
+        assert_eq!(baseline_ci_cache(&cached, &baseline, command), Some((false, vec![])));
     }
 
     #[test]
