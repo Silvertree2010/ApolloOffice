@@ -1900,7 +1900,15 @@ impl Db {
             "cancelled" => "pending",
             _ => return Err(rusqlite::Error::InvalidQuery),
         };
-        let (Some(id), Some(repo), Some(number), Some(author), Some(body), Some(head), Some(created)) = (
+        let (
+            Some(id),
+            Some(repo),
+            Some(number),
+            Some(author),
+            Some(body),
+            Some(head),
+            Some(created),
+        ) = (
             expected["id"].as_str(),
             expected["repo"].as_str(),
             expected["num"].as_i64(),
@@ -1908,7 +1916,8 @@ impl Db {
             expected["body"].as_str(),
             expected["source_head"].as_str(),
             expected["created"].as_i64(),
-        ) else {
+        )
+        else {
             return Err(rusqlite::Error::InvalidQuery);
         };
         let mut c = self.0.lock().unwrap();
@@ -3859,11 +3868,14 @@ mod watcher_outbox_tests {
             assert_eq!(row["state"], source);
             assert_eq!(row["body"], "replacement");
             db.run("update watcher_outbox set body='reply',updated=2", vec![]);
-            db.0.lock().unwrap().execute_batch(
-                "create trigger mutate_finish after update on watcher_outbox
+            db.0.lock()
+                .unwrap()
+                .execute_batch(
+                    "create trigger mutate_finish after update on watcher_outbox
                  when new.state in ('sent','cancelled')
                  begin update watcher_outbox set body='replacement' where id=new.id; end;",
-            ).unwrap();
+                )
+                .unwrap();
             assert!(db
                 .finish_watcher_reply_for_snapshot(&snapshot, target)
                 .is_err());

@@ -322,3 +322,5 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 ## Atualização do documento
 
 Manter apenas o estado atual, frentes abertas, critérios de aceitação, bloqueios e referências a evidências. Arquivar histórico cronológico sem apagar resultados negativos. Não marcar critérios como concluídos sem prova; consultar AGENTS.md para o processo e atualizar esse ficheiro quando surgir uma regra permanente reutilizável.
+
+- #237 CI inicial [46154281526](https://github.com/croquete1/ApolloOffice/actions/runs/46154281526): Ubuntu Rustfmt (3 hunks em db.rs), Windows E0599/E0624 em web.rs:2310/2351. Pesquisa GitHub sem resultados não provava ausência de consumidores. Corrigidos ambos os endpoints: cancel captura snapshot pendente; verify captura payload completo antes de I/O e usa o mesmo snapshot após confirmação. Aplicados hunks Rustfmt oficiais; novo CI obrigatório. Sem revisão independente CodeRabbit.
