@@ -1877,32 +1877,65 @@ impl Db {
         Ok(true)
     }
 
-    pub fn finish_watcher_reply(&self, id: &str, state: &str) -> rusqlite::Result<bool> {
-        let mut c = self.0.lock().unwrap();
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    #[cfg(test)]
+    fn finish_watcher_reply(&self, id: &str, state: &str) -> rusqlite::Result<bool> {
+        let rows = self.try_all(
+            "select * from watcher_outbox where id=?",
+            crate::pa![id.to_string()],
+        )?;
+        match rows.as_slice() {
+            [] => Ok(false),
+            [row] => self.finish_watcher_reply_for_snapshot(row, state),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    pub(crate) fn finish_watcher_reply_for_snapshot(
+        &self,
+        expected: &Value,
+        state: &str,
+    ) -> rusqlite::Result<bool> {
         let source = match state {
             "sent" => "uncertain",
             "cancelled" => "pending",
             _ => return Err(rusqlite::Error::InvalidQuery),
         };
-        let changed=match state{
-            "sent"=>tx.execute("update watcher_outbox set state='sent',updated=? where id=? and state='uncertain'",rusqlite::params![now(),id])?,
-            "cancelled"=>tx.execute("update watcher_outbox set state='cancelled',updated=? where id=? and state='pending'",rusqlite::params![now(),id])?,
-            _=>return Err(rusqlite::Error::InvalidQuery)
+        let (Some(id), Some(repo), Some(number), Some(author), Some(body), Some(head), Some(created)) = (
+            expected["id"].as_str(),
+            expected["repo"].as_str(),
+            expected["num"].as_i64(),
+            expected["author"].as_str(),
+            expected["body"].as_str(),
+            expected["source_head"].as_str(),
+            expected["created"].as_i64(),
+        ) else {
+            return Err(rusqlite::Error::InvalidQuery);
         };
-        let (still_eligible, persisted): (bool, bool) = tx.query_row(
-            "select exists(select 1 from watcher_outbox where id=? and state=?),exists(select 1 from watcher_outbox where id=? and state=?)",
-            rusqlite::params![id, source, id, state],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Completion after POST uses the original pending payload. The actual
+        // source state must be uncertain. Rotation may change updated.
+        // Unlike claim, reconciliation must work after PR/repo retirement.
+        let matches = |status: &str| -> rusqlite::Result<bool> {
+            tx.query_row(
+                "select exists(select 1 from watcher_outbox where id=? and state=? and repo=? and num=? and author=? and body=? and source_head=? and created=?)",
+                rusqlite::params![id, status, repo, number, author, body, head, created],
+                |row| row.get(0),
+            )
+        };
+        if !matches(source)? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "update watcher_outbox set state=?,updated=? where id=? and state=?",
+            rusqlite::params![state, now(), id, source],
         )?;
-        if still_eligible || (changed == 1 && !persisted) || changed > 1 {
+        if changed != 1 || !matches(state)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
-        if changed == 1 {
-            crate::app::chg();
-        }
-        Ok(changed == 1)
+        crate::app::chg();
+        Ok(true)
     }
 
     /// Atomically acknowledge a successfully processed comment batch and its PR cursor.
@@ -3806,6 +3839,46 @@ mod watcher_outbox_tests {
             assert!(!db.finish_watcher_reply("a", target).unwrap());
             assert_eq!(db.watcher_outbox_counts().unwrap()[target], 1);
             assert!(!db.claim_watcher_reply("a", "owner").unwrap());
+        }
+    }
+
+    #[test]
+    fn reply_finish_rejects_stale_or_silently_mutated_payload() {
+        for (source, target) in [("uncertain", "sent"), ("pending", "cancelled")] {
+            let db = Db::mem();
+            db.0.lock().unwrap().execute(
+                "insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('a','o/r',1,'owner','reply',?,1,1)",
+                [source],
+            ).unwrap();
+            let snapshot = db.one("select * from watcher_outbox", vec![]).unwrap();
+            db.run("update watcher_outbox set body='replacement'", vec![]);
+            assert!(!db
+                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .unwrap());
+            let row = db.one("select * from watcher_outbox", vec![]).unwrap();
+            assert_eq!(row["state"], source);
+            assert_eq!(row["body"], "replacement");
+            db.run("update watcher_outbox set body='reply',updated=2", vec![]);
+            db.0.lock().unwrap().execute_batch(
+                "create trigger mutate_finish after update on watcher_outbox
+                 when new.state in ('sent','cancelled')
+                 begin update watcher_outbox set body='replacement' where id=new.id; end;",
+            ).unwrap();
+            assert!(db
+                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .is_err());
+            let row = db.one("select * from watcher_outbox", vec![]).unwrap();
+            assert_eq!(row["state"], source);
+            assert_eq!(row["body"], "reply");
+            assert_eq!(row["updated"], 2);
+            db.run("drop trigger mutate_finish", vec![]);
+            assert!(db
+                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .unwrap());
+            assert!(!db
+                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .unwrap());
+            assert_eq!(db.watcher_outbox_counts().unwrap()[target], 1);
         }
     }
 
