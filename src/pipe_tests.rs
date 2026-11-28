@@ -876,6 +876,23 @@ mod t {
     }
 
     #[test]
+    fn rebase_target_is_pinned_and_legacy_requires_a_valid_sha() {
+        let approved = "a".repeat(40);
+        let moved = "b".repeat(40);
+        let mut job = Job::of(json!({"kind":"rebase","d":{
+            "steward_rebase_base_ref":"main","steward_rebase_base_sha":approved
+        }}));
+        assert_eq!(rebase_target(&job, "main", &approved).unwrap(), approved);
+        assert!(rebase_target(&job, "main", &moved).is_err());
+        assert!(rebase_target(&job, "release", &approved).is_err());
+        job.d = json!({});
+        assert_eq!(rebase_target(&job, "main", &approved).unwrap(), approved);
+        for invalid in ["origin/main", "", "--onto"] {
+            assert!(rebase_target(&job, "main", invalid).is_err());
+        }
+    }
+
+    #[test]
     fn review_publication_requires_original_open_pr_and_exact_head(){
         let source="a".repeat(40);
         let candidate="b".repeat(40);
