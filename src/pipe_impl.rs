@@ -1572,15 +1572,26 @@ async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
                 .insert(id, crate::sh::head(l.trim(), 160));
         }
     };
-    let r = hxl(a, &j.h(), &format!("cd \"{}\" && {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . 2>/dev/null; git clean -fdq 2>/dev/null; echo \"[exit $e]\"", dir(a, j), q(c)), CIT + 120, Some(&ln)).await;
+    let nonce = hex::encode(rand::random::<[u8; 16]>());
+    let script = format!("cd {} || exit 1; {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . && git clean -fdq || exit 1; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\"", q(&dir(a, j)), q(c));
+    let r = hxl(a, &j.h(), &script, CIT + 120, Some(&ln)).await;
     a.lv.lock().unwrap().cil.remove(&id);
-    let o = r.o;
-    let e = Regex::new(r"\[exit (\d+)\]\s*$")
-        .unwrap()
-        .captures(&o)
-        .and_then(|m| m[1].parse::<i32>().ok())
-        .unwrap_or(if r.c == 0 { -1 } else { r.c });
-    (e, o)
+    ci_run_result(r.c, r.o, &nonce)
+}
+
+// A command's output is not evidence of transport or cleanup completion.
+// Normalize the wrapper's per-attempt trailer only after both succeed.
+fn ci_run_result(transport: i32, output: String, nonce: &str) -> (i32, String) {
+    let trimmed = output.trim_end();
+    let (body, trailer) = trimmed.rsplit_once('\n').unwrap_or(("", trimmed));
+    let prefix = format!("[ci-exit:{nonce}:");
+    let exit = trailer.strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.parse::<u8>().ok());
+    if let (0, Some(exit)) = (transport, exit) {
+        return (i32::from(exit), format!("{body}\n[exit {exit}]"));
+    }
+    (-1, format!("{output}\n[CI transport or cleanup incomplete: {transport}]"))
 }
 
 fn lost(o: &str) -> bool {
@@ -1983,6 +1994,9 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                     a.st("ci", "idle", None, "ok");
                     a.say("ci", "green on rerun (flaky test)", Some(j.id));
                     return Ok(String::new());
+                }
+                if lost(&o2) {
+                    return Err(X::Back(format!("lost the connection or cleanup failed on {} during CI rerun", j.h())));
                 }
                 a.st("ci", "idle", None, "sad");
                 return Ok(format!(
