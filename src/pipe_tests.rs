@@ -723,6 +723,27 @@ mod t {
     }
 
     #[test]
+    fn baseline_cache_requires_exact_tree_command_and_typed_result() {
+        let baseline = ("a".repeat(40), "b".repeat(40));
+        let command = "cargo test --locked";
+        let row = json!({"sha":baseline.0,"tree":baseline.1,"command_sha256":ci_command_digest(command),"red":true,"n":["known"]});
+        assert_eq!(baseline_ci_cache(&row, &baseline, command), Some((true, vec!["known".into()])));
+        assert!(baseline_ci_cache(&row, &baseline, "cargo test").is_none());
+        assert!(baseline_ci_cache(&row, &(baseline.0.clone(), "c".repeat(40)), command).is_none());
+        assert!(baseline_ci_cache(&row, &("c".repeat(40), baseline.1.clone()), command).is_none());
+        for key in ["sha", "tree", "command_sha256", "red", "n"] {
+            let mut changed = row.clone();
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(baseline_ci_cache(&changed, &baseline, command).is_none(), "{key}");
+        }
+        for names in [json!(["known",null]), json!([""]), json!("known")] {
+            let mut changed = row.clone();
+            changed["n"] = names;
+            assert!(baseline_ci_cache(&changed, &baseline, command).is_none());
+        }
+    }
+
+    #[test]
     fn ci_snapshot_requires_exact_head_and_tree_across_attempts() {
         let head = "a".repeat(40);
         let tree = "b".repeat(40);
