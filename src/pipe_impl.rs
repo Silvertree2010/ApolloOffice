@@ -1560,8 +1560,7 @@ fn unslot(a: &Ax, h: &str) {
     }
 }
 
-async fn cirun(a: &Ax, j: &Job, at: Option<&str>) -> (i32, String) {
-    let c = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
+async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
     let id = j.id;
     let ax = a.clone();
     let ln = move |l: &str| {
@@ -1573,11 +1572,7 @@ async fn cirun(a: &Ax, j: &Job, at: Option<&str>) -> (i32, String) {
                 .insert(id, crate::sh::head(l.trim(), 160));
         }
     };
-    let co = match at {
-        Some(s) => format!("git checkout -q {} && ", q(s)),
-        None => String::new(),
-    };
-    let r = hxl(a, &j.h(), &format!("cd \"{}\" && {co}{{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . 2>/dev/null; git clean -fdq 2>/dev/null; echo \"[exit $e]\"", dir(a, j), q(&c)), CIT + 120, Some(&ln)).await;
+    let r = hxl(a, &j.h(), &format!("cd \"{}\" && {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . 2>/dev/null; git clean -fdq 2>/dev/null; echo \"[exit $e]\"", dir(a, j), q(c)), CIT + 120, Some(&ln)).await;
     a.lv.lock().unwrap().cil.remove(&id);
     let o = r.o;
     let e = Regex::new(r"\[exit (\d+)\]\s*$")
@@ -1699,12 +1694,46 @@ fn require_ci_snapshot(expected: &(String, String), actual: &(String, String)) -
     Ok(())
 }
 
-async fn run_candidate_ci(a: &Ax, j: &Job, expected: &(String, String)) -> R<(i32, String)> {
+async fn run_candidate_ci(a: &Ax, j: &Job, expected: &(String, String), command: &str) -> R<(i32, String)> {
     kill(a, j)?;
     require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
-    let result = cirun(a, j, None).await;
+    let result = cirun(a, j, command).await;
     require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
     Ok(result)
+}
+
+fn ci_command_digest(command: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(command.as_bytes()))
+}
+
+// Legacy or malformed cache rows are not evidence of known baseline failures.
+fn baseline_ci_cache(row: &Value, expected: &(String, String), command: &str) -> Option<(bool, Vec<String>)> {
+    if !crate::db::valid_git_sha(&expected.0)
+        || !crate::db::valid_git_sha(&expected.1)
+        || row["sha"].as_str() != Some(expected.0.as_str())
+        || row["tree"].as_str() != Some(expected.1.as_str())
+        || row["command_sha256"].as_str() != Some(ci_command_digest(command).as_str())
+    {
+        return None;
+    }
+    let red = row["red"].as_bool()?;
+    let names = row["n"].as_array()?.iter()
+        .map(|name| name.as_str().filter(|s| !s.trim().is_empty()).map(String::from))
+        .collect::<Option<Vec<_>>>()?;
+    Some((red, names))
+}
+
+async fn run_baseline_ci(a: &Ax, j: &Job, candidate: &(String, String), baseline: &(String, String), command: &str) -> R<(i32, String)> {
+    // Restore and verify the candidate even if baseline checkout or testing
+    // fails. Do not publish/cache a result before restoration succeeds.
+    let result = async {
+        ok(a, j, &format!("git checkout -q --detach {}", q(&baseline.0)), 120).await?;
+        run_candidate_ci(a, j, baseline, command).await
+    }.await;
+    ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
+    require_ci_snapshot(candidate, &ci_snapshot(a, j).await?)?;
+    result
 }
 
 async fn record_ci_success(a: &Ax, j: &mut Job, expected: &(String, String)) -> R<()> {
@@ -1731,7 +1760,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     loop {
         a.say("ci", &format!("{c} running for {}", j.tag()), Some(j.id));
         let t0 = now();
-        let (ec, o) = run_candidate_ci(a, j, &candidate).await?;
+        let (ec, o) = run_candidate_ci(a, j, &candidate, &c).await?;
         j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, ec, &o, false);
         a.db.jd(j);
         let m = (now() - t0) / 60000;
@@ -1805,18 +1834,17 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
         }
         let bk = format!("cibase:{}{}", j.repo, hk(a, &j.h()));
         let bs = j.s("base");
+        if !crate::db::valid_git_sha(&bs) {
+            return drop("CI baseline commit identity invalid; fresh validation required");
+        }
+        let baseline_tree = ok(a, j, &format!("git rev-parse {}", q(&format!("{bs}^{{tree}}"))), 60).await?;
+        if !crate::db::valid_git_sha(&baseline_tree) {
+            return drop("CI baseline tree identity invalid; fresh validation required");
+        }
+        let baseline = (bs.clone(), baseline_tree);
         let cb = a.db.kg(&bk);
-        let (bred, bn) = if cb["sha"].as_str() == Some(bs.as_str()) {
-            (
-                cb["red"].as_bool().unwrap_or(false),
-                cb["n"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect::<Vec<_>>(),
-            )
+        let (bred, bn) = if let Some(cached) = baseline_ci_cache(&cb, &baseline, &c) {
+            cached
         } else {
             a.say(
                 "ci",
@@ -1826,9 +1854,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 ),
                 Some(j.id),
             );
-            let (be, bo) = cirun(a, j, Some(&bs)).await;
-            ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
-            require_ci_snapshot(&candidate, &ci_snapshot(a, j).await?)?;
+            let (be, bo) = run_baseline_ci(a, j, &candidate, &baseline, &c).await?;
             if lost(&bo) {
                 return Err(X::Back(format!(
                     "lost the connection to {} while checking {}",
@@ -1839,7 +1865,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             let bn = fails(&bo);
             a.db.ks(
                 &bk,
-                &json!({"sha": bs, "red": be != 0, "n": bn, "t": now()}),
+                &json!({"sha": bs, "tree": baseline.1, "command_sha256": ci_command_digest(&c), "red": be != 0, "n": bn, "t": now()}),
             );
             (be != 0, bn)
         };
@@ -1850,7 +1876,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                     "default branch is green, rerunning once to rule out flaky tests",
                     Some(j.id),
                 );
-                let (e2, o2) = run_candidate_ci(a, j, &candidate).await?;
+                let (e2, o2) = run_candidate_ci(a, j, &candidate, &c).await?;
                 j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, e2, &o2, true);
                 a.db.jd(j);
                 if e2 == 0 {
