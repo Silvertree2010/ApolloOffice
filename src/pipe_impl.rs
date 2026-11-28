@@ -1724,6 +1724,43 @@ fn baseline_ci_cache(row: &Value, expected: &(String, String), command: &str) ->
     Some((red, names))
 }
 
+// Keep the raw observation for compare-and-swap, including malformed legacy
+// JSON. A missing row is not interchangeable with an unreadable database.
+fn baseline_cache_raw(db: &crate::db::Db, key: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let c = db.0.lock().unwrap();
+    c.query_row("select v from kv where k=?", [key], |row| row.get(0))
+        .optional()
+}
+
+fn persist_baseline_cache(
+    db: &crate::db::Db,
+    key: &str,
+    previous: Option<&str>,
+    value: &Value,
+) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let read = || -> rusqlite::Result<Option<String>> {
+        tx.query_row("select v from kv where k=?", [key], |row| row.get(0))
+            .optional()
+    };
+    if read()?.as_deref() != previous {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let encoded = value.to_string();
+    if tx.execute(
+        "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+        rusqlite::params![key, encoded],
+    )? != 1 || read()?.as_deref() != Some(encoded.as_str()) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
+}
+
 async fn run_baseline_ci(a: &Ax, j: &Job, candidate: &(String, String), baseline: &(String, String), command: &str) -> R<(i32, String)> {
     // Restore and verify the candidate even if baseline checkout or testing
     // fails. Do not publish/cache a result before restoration succeeds.
@@ -1885,7 +1922,10 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             return drop("CI baseline tree identity invalid; fresh validation required");
         }
         let baseline = (bs.clone(), baseline_tree);
-        let cb = a.db.kg(&bk);
+        let previous = baseline_cache_raw(&a.db, &bk)
+            .map_err(|error| X::Defer(format!("CI baseline cache unavailable: {error}")))?;
+        let cb = previous.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
         let (bred, bn) = if let Some(cached) = baseline_ci_cache(&cb, &baseline, &c) {
             cached
         } else {
@@ -1906,10 +1946,13 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 )));
             }
             let bn = fails(&bo);
-            a.db.ks(
+            kill(a, j)?;
+            persist_baseline_cache(
+                &a.db,
                 &bk,
+                previous.as_deref(),
                 &json!({"sha": bs, "tree": baseline.1, "command_sha256": ci_command_digest(&c), "red": be != 0, "n": bn, "t": now()}),
-            );
+            ).map_err(|error| X::Defer(format!("CI baseline cache write unavailable or observation changed: {error}")))?;
             (be != 0, bn)
         };
         if !bred {

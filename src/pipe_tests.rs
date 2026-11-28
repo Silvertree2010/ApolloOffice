@@ -757,6 +757,44 @@ mod t {
     }
 
     #[test]
+    fn baseline_cache_write_rejects_stale_observations_and_rolls_back_faults() {
+        let db = crate::db::Db::mem();
+        let key = "cibase:o/r";
+        let first = json!({"sha":"a".repeat(40),"red":true});
+        let next = json!({"sha":"b".repeat(40),"red":false});
+        assert_eq!(baseline_cache_raw(&db, key).unwrap(), None);
+        for fault in [
+            "create trigger cache_fault before insert on kv begin select raise(ignore); end;",
+            "create trigger cache_fault after insert on kv begin update kv set v='{}' where k=new.k; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(persist_baseline_cache(&db, key, None, &first).is_err());
+            assert_eq!(baseline_cache_raw(&db, key).unwrap(), None);
+            db.run("drop trigger cache_fault", pa![]);
+        }
+        persist_baseline_cache(&db, key, None, &first).unwrap();
+        let observed = baseline_cache_raw(&db, key).unwrap();
+        assert_eq!(observed.as_deref(), Some(first.to_string().as_str()));
+        assert!(persist_baseline_cache(&db, key, None, &next).is_err());
+        for fault in [
+            "create trigger cache_fault before update on kv begin select raise(ignore); end;",
+            "create trigger cache_fault after update on kv begin delete from kv where k=new.k; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(persist_baseline_cache(&db, key, observed.as_deref(), &next).is_err());
+            assert_eq!(baseline_cache_raw(&db, key).unwrap(), observed);
+            db.run("drop trigger cache_fault", pa![]);
+        }
+        persist_baseline_cache(&db, key, observed.as_deref(), &next).unwrap();
+        assert!(persist_baseline_cache(&db, key, observed.as_deref(), &first).is_err());
+        assert_eq!(baseline_cache_raw(&db, key).unwrap(), Some(next.to_string()));
+        db.run("update kv set v='not-json' where k=?", pa![key.to_string()]);
+        let malformed = baseline_cache_raw(&db, key).unwrap();
+        persist_baseline_cache(&db, key, malformed.as_deref(), &first).unwrap();
+        assert_eq!(baseline_cache_raw(&db, key).unwrap(), Some(first.to_string()));
+    }
+
+    #[test]
     fn baseline_cache_requires_exact_tree_command_and_typed_result() {
         let baseline = ("a".repeat(40), "b".repeat(40));
         let command = "cargo test --locked";
