@@ -202,6 +202,31 @@ def scenario(source_binary, accepted, cursor_restart=False):
         # Make the existing 10-minute reconciliation window due; do not alter state.
         with closing(db_connection(root)) as db, db:
             assert db.execute("update watcher_outbox set updated=0 where id='fixture' and state='uncertain'").rowcount == 1
+        if accepted and not cursor_restart:
+            # The remote comment already exists. Reject a silent mutation
+            # during reconciliation, without permitting a second POST.
+            with closing(db_connection(root)) as db, db:
+                db.execute("delete from ev")
+                db.execute("create trigger fixture_finish_mutation after update on watcher_outbox "
+                           "when new.id='fixture' and new.state='sent' "
+                           "begin update watcher_outbox set body='replacement' where id=new.id; end")
+            def reconciliation_rejected(row):
+                with closing(db_connection(root)) as db:
+                    return row[0] != "uncertain" or (
+                        row[1] > 0 and db.execute(
+                            "select exists(select 1 from ev where w='watcher' and m like '%outbox reconciliation failed:%')"
+                        ).fetchone() == (1,)
+                    )
+            with running(binary, root, env) as process:
+                wait_for(root, process, reconciliation_rejected, "reconciliation mutation")
+            with closing(db_connection(root)) as db, db:
+                assert db.execute("select state,body,source_head from watcher_outbox where id='fixture'").fetchone() == ("uncertain", BODY, HEAD)
+                assert db.execute("select exists(select 1 from ev where w='watcher' and m like '%outbox reconciliation failed:%')").fetchone() == (1,)
+                db.execute("drop trigger fixture_finish_mutation")
+                assert db.execute("update watcher_outbox set updated=0 where id='fixture' and state='uncertain'").rowcount == 1
+            assert len(list(root.glob("post-*"))) == 1
+            assert json.loads((root / "remote.json").read_text()) == [{"id": 101, "user": {"login": "tester"}, "body": BODY}]
+            print("Watcher reconciliation rollback: exact payload preserved, POST attempts=1", flush=True)
         with running(binary, root, env) as process:
             wanted = "sent" if accepted else "uncertain"
             wait_for(root, process, lambda row: row[0] == wanted and row[1] > 0, "restart reconciliation")
