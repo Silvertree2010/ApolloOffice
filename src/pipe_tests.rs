@@ -723,6 +723,40 @@ mod t {
     }
 
     #[test]
+    fn ci_evidence_persistence_rolls_back_ignored_mutated_or_cancelled_writes() {
+        let db = crate::db::Db::mem();
+        let original = json!({"ci_tree":"a".repeat(40),"ci_verified_at":1});
+        let id = db.jnew("o/r",1,"review","PR","url","ci","test",original.clone(),Some(1),-1.0);
+        let mut job = db.jg(id).unwrap();
+        job.d["ci_tree"] = Value::Null;
+        job.d["ci_verified_at"] = Value::Null;
+        for trigger in [
+            "create trigger fault before update of d on jobs begin select raise(ignore); end;",
+            "create trigger fault after update of d on jobs begin update jobs set d='{}' where id=new.id; end;",
+            "create trigger fault after update of d on jobs begin update jobs set st='done' where id=new.id; end;",
+            "create trigger fault after update of d on jobs begin insert into kv(k,v) values('kill:' || new.id,'true'); end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(persist_ci_job_data(&db, &job).is_err());
+            let saved = db.jg(id).unwrap();
+            assert_eq!(saved.d, original);
+            assert!(!cancellation_requested(&db, id).unwrap());
+            db.run("drop trigger fault", pa![]);
+        }
+        persist_ci_job_data(&db, &job).unwrap();
+        assert_eq!(db.jg(id).unwrap().d, job.d);
+        let cleared = job.d.clone();
+        job.d["ci_tree"] = json!("b".repeat(40));
+        job.d["ci_verified_at"] = json!(2);
+        db.run("update jobs set st='drop' where id=?", pa![id]);
+        assert!(persist_ci_job_data(&db, &job).is_err());
+        assert_eq!(db.jg(id).unwrap().d, cleared);
+        db.run("update jobs set st='ci' where id=?", pa![id]);
+        persist_ci_job_data(&db, &job).unwrap();
+        assert_eq!(db.jg(id).unwrap().d, job.d);
+    }
+
+    #[test]
     fn baseline_cache_requires_exact_tree_command_and_typed_result() {
         let baseline = ("a".repeat(40), "b".repeat(40));
         let command = "cargo test --locked";
