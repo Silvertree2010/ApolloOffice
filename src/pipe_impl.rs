@@ -1775,7 +1775,16 @@ async fn run_baseline_ci(a: &Ax, j: &Job, candidate: &(String, String), baseline
 
 // Do not continue testing or announce success unless the exact evidence
 // (including invalidation of old evidence) survives the SQLite transaction.
-fn persist_ci_job_data(db: &crate::db::Db, j: &Job) -> rusqlite::Result<()> {
+fn ci_job_data_raw(db: &crate::db::Db, j: &Job) -> rusqlite::Result<String> {
+    let c = db.0.lock().unwrap();
+    c.query_row(
+        "select d from jobs where id=?1 and repo=?2 and kind=?3 and pr is ?4 and st='ci'",
+        rusqlite::params![j.id, j.repo, j.kind, j.pr],
+        |row| row.get(0),
+    )
+}
+
+fn persist_ci_job_data(db: &crate::db::Db, j: &Job, previous: &str) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let key = format!("kill:{}", j.id);
@@ -1792,8 +1801,8 @@ fn persist_ci_job_data(db: &crate::db::Db, j: &Job) -> rusqlite::Result<()> {
     let data = j.d.to_string();
     let at = now();
     if !not_cancelled()? || tx.execute(
-        "update jobs set d=?1,t1=?2 where id=?3 and repo=?4 and kind=?5 and pr is ?6 and st='ci'",
-        rusqlite::params![data, at, j.id, j.repo, j.kind, j.pr],
+        "update jobs set d=?1,t1=?2 where id=?3 and repo=?4 and kind=?5 and pr is ?6 and st='ci' and d=?7",
+        rusqlite::params![data, at, j.id, j.repo, j.kind, j.pr, previous],
     )? != 1 {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -1810,17 +1819,19 @@ fn persist_ci_job_data(db: &crate::db::Db, j: &Job) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn store_ci_job_data(a: &Ax, j: &Job) -> R<()> {
+fn store_ci_job_data(a: &Ax, j: &Job, previous: &mut String) -> R<()> {
     kill(a, j)?;
-    persist_ci_job_data(&a.db, j)
-        .map_err(|error| X::Defer(format!("CI evidence storage unavailable: {error}")))
+    persist_ci_job_data(&a.db, j, previous)
+        .map_err(|error| X::Defer(format!("CI evidence storage unavailable or job data changed: {error}")))?;
+    *previous = j.d.to_string();
+    Ok(())
 }
 
-async fn record_ci_success(a: &Ax, j: &mut Job, expected: &(String, String)) -> R<()> {
+async fn record_ci_success(a: &Ax, j: &mut Job, expected: &(String, String), previous: &mut String) -> R<()> {
     require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
     j.d["ci_tree"] = json!(expected.1);
     j.d["ci_verified_at"] = json!(now());
-    store_ci_job_data(a, j)
+    store_ci_job_data(a, j, previous)
 }
 
 async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
@@ -1828,11 +1839,13 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     a.st("ci", "work", Some(j.id), "");
     a.flow("fixer", "ci", &j.tag());
     let c = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
+    let mut previous_job_data = ci_job_data_raw(&a.db, j)
+        .map_err(|error| X::Defer(format!("CI job observation unavailable: {error}")))?;
     j.d["known"] = json!([]);
     j.d["ci_tree"] = Value::Null;
     j.d["ci_verified_at"] = Value::Null;
     j.d["ci_evidence"] = Value::Null;
-    store_ci_job_data(a, j)?;
+    store_ci_job_data(a, j, &mut previous_job_data)?;
     let candidate = ci_snapshot(a, j).await?;
     let mut ie = 0;
     let mut it = false;
@@ -1842,12 +1855,12 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
         let t0 = now();
         let (ec, o) = run_candidate_ci(a, j, &candidate, &c).await?;
         j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, ec, &o, false);
-        store_ci_job_data(a, j)?;
+        store_ci_job_data(a, j, &mut previous_job_data)?;
         let m = (now() - t0) / 60000;
         if ec == 0 {
             // A prova local de integração vincula testes à árvore concreta,
             // não ao SHA que muda quando se faz squash dos commits da PR.
-            record_ci_success(a, j, &candidate).await?;
+            record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
             a.st("ci", "idle", None, "ok");
             a.say("ci", &format!("green after {m} min"), Some(j.id));
             return Ok(String::new());
@@ -1964,9 +1977,9 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 );
                 let (e2, o2) = run_candidate_ci(a, j, &candidate, &c).await?;
                 j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, e2, &o2, true);
-                store_ci_job_data(a, j)?;
+                store_ci_job_data(a, j, &mut previous_job_data)?;
                 if e2 == 0 {
-                    record_ci_success(a, j, &candidate).await?;
+                    record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
                     a.st("ci", "idle", None, "ok");
                     a.say("ci", "green on rerun (flaky test)", Some(j.id));
                     return Ok(String::new());
@@ -1983,7 +1996,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             let nw: Vec<String> = fs.iter().filter(|n| !bn.contains(n)).cloned().collect();
             if !fs.is_empty() && nw.is_empty() {
                 j.d["known"] = json!(fs);
-                record_ci_success(a, j, &candidate).await?;
+                record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
                 a.st("ci", "idle", None, "ok");
                 a.say(
                     "ci",

@@ -1,3 +1,5 @@
 # Watcher process acceptance: rotation boundary
 
 F04: independently exercise the existing durable rotation gate in the real daemon, without changing production code. Inject ignored UPDATE and timestamp restoration in pending rotation, require exact row preservation, a rotation error diagnostic, zero delivery-specific remote PR lookups and zero POST attempts. Isolate the other blocked row to avoid false-positive diagnostics. Existing wrong-number and claim scenarios provide positive controls for the fake CLI delivery-read marker; keep ambiguous POST/restart coverage unchanged. This tests existing timestamp/state protection; full-payload rotation mutation acceptance follows #250 once integrated. Linux network-isolated acceptance required. No local built daemon; CI pending. Separate diagnostic avoids concurrent changes to AGENTS.md and the canonical roadmap; consolidate after integration.
+
+CI 46177753421: Ubuntu/Windows passed on previous base; logs prove zero delivery reads and POST attempts for both ignored and timestamp faults. Refresh onto main 76dac9bb496f7de05a9c9fd43925b6aa8878ebfa; fresh combined-tree CI required.
