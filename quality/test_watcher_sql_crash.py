@@ -78,8 +78,24 @@ def claim(db):
     return db.execute(extract("update watcher_outbox set state='uncertain',updated=? where id=? and author=?"), (3, KEY, "owner")).rowcount
 
 
-def finish(db):
-    return db.execute(extract("update watcher_outbox set state='sent',updated=? where id=? and state='uncertain'"), (4, KEY)).rowcount
+def finish(db, crash_at=None):
+    # Model the production transaction with the exact SQL and the immutable
+    # fixture payload. The Rust orchestration is covered by daemon/unit tests.
+    identity = ("o/r", 1, "owner", "reply", HEAD, 2)
+    match_sql = extract("select exists(select 1 from watcher_outbox where id=? and state=? and repo=?")
+    update_sql = extract("update watcher_outbox set state=?,updated=? where id=? and state=?")
+    db.execute("BEGIN IMMEDIATE")
+    if not db.execute(match_sql, (KEY, "uncertain", *identity)).fetchone()[0]:
+        db.rollback()
+        return 0
+    changed = db.execute(update_sql, ("sent", 4, KEY, "uncertain")).rowcount
+    if changed != 1 or not db.execute(match_sql, (KEY, "sent", *identity)).fetchone()[0]:
+        db.rollback()
+        raise sqlite3.IntegrityError("Reply completion did not persist")
+    if crash_at == "before-confirm-commit":
+        os._exit(73)
+    db.commit()
+    return changed
 
 
 def worker(path, stage):
@@ -89,8 +105,8 @@ def worker(path, stage):
     if stage == "after-claim":
         assert claim(db) == 1
         os._exit(73)
-    if stage == "after-confirm":
-        assert finish(db) == 1
+    if stage in ("before-confirm-commit", "after-confirm"):
+        assert finish(db, stage) == 1
         os._exit(73)
     enqueue(db, stage)
     raise AssertionError(f"Crash checkpoint not reached: {stage}")
@@ -154,9 +170,32 @@ class WatcherSqlCrashTests(unittest.TestCase):
             with closing(connect(path)) as db:
                 self.assertEqual(db.execute("select state from watcher_outbox").fetchone()[0], "uncertain")
                 self.assertEqual(claim(db), 0)
+            self.crash(path, "before-confirm-commit")
+            with closing(connect(path)) as db:
+                self.assertEqual(db.execute("select state from watcher_outbox").fetchone()[0], "uncertain")
+                self.assertEqual(claim(db), 0)
             self.crash(path, "after-confirm")
             with closing(connect(path)) as db:
                 self.assertEqual(db.execute("select state from watcher_outbox").fetchone()[0], "sent")
+                self.assertEqual(claim(db), 0)
+                self.assertEqual(finish(db), 0)
+
+    def test_completion_rejects_stale_payload_and_rolls_back_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_db(directory)
+            with closing(connect(path)) as db:
+                self.assertTrue(enqueue(db))
+                self.assertEqual(claim(db), 1)
+                db.execute("update watcher_outbox set body='replacement'")
+                self.assertEqual(finish(db), 0)
+                self.assertEqual(db.execute("select state,body from watcher_outbox").fetchone(), ("uncertain", "replacement"))
+                db.execute("update watcher_outbox set body='reply'")
+                db.execute("create trigger mutate_finish after update on watcher_outbox when new.state='sent' begin update watcher_outbox set body='replacement' where id=new.id; end")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    finish(db)
+                self.assertEqual(db.execute("select state,body from watcher_outbox").fetchone(), ("uncertain", "reply"))
+                db.execute("drop trigger mutate_finish")
+                self.assertEqual(finish(db), 1)
                 self.assertEqual(claim(db), 0)
                 self.assertEqual(finish(db), 0)
 

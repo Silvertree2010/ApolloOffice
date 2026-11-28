@@ -2307,7 +2307,22 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             match b["action"].as_str() {
                 Some("cancel") => {
                     // CAS refuses cancellation once a worker has claimed a send.
-                    match a.db.finish_watcher_reply(id, "cancelled") {
+                    let rows = match a.db.try_all(
+                        "select * from watcher_outbox where id=? and state='pending'",
+                        pa![id.to_string()],
+                    ) {
+                        Ok(rows) => rows,
+                        Err(_) => {
+                            return er(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "outbox inventory unavailable",
+                            )
+                        }
+                    };
+                    let Some(row) = rows.first() else {
+                        return er(StatusCode::CONFLICT, "reply is no longer pending");
+                    };
+                    match a.db.finish_watcher_reply_for_snapshot(row, "cancelled") {
                         Ok(true) => {
                             a.say("watcher", "owner cancelled a pending reply", None);
                             js(json!({"ok":true,"state":"cancelled"}))
@@ -2317,9 +2332,17 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     }
                 }
                 Some("verify") => {
-                    let rows=match a.db.try_all("select repo,num,author,body from watcher_outbox where id=? and state='uncertain'",pa![id.to_string()]){
-                        Ok(rows)=>rows,
-                        Err(_)=>return er(StatusCode::INTERNAL_SERVER_ERROR,"outbox inventory unavailable")
+                    let rows = match a.db.try_all(
+                        "select * from watcher_outbox where id=? and state='uncertain'",
+                        pa![id.to_string()],
+                    ) {
+                        Ok(rows) => rows,
+                        Err(_) => {
+                            return er(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "outbox inventory unavailable",
+                            )
+                        }
                     };
                     let Some(row) = rows.first() else {
                         return er(StatusCode::CONFLICT, "reply is no longer uncertain");
@@ -2348,7 +2371,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if !crate::wk::reply_confirmed(&comments, author, body) {
                         return js(json!({"ok":true,"state":"uncertain","confirmed":false}));
                     }
-                    match a.db.finish_watcher_reply(id, "sent") {
+                    match a.db.finish_watcher_reply_for_snapshot(row, "sent") {
                         Ok(true) => {
                             a.say("watcher", "owner verified reply delivery on GitHub", None);
                             js(json!({"ok":true,"state":"sent","confirmed":true}))

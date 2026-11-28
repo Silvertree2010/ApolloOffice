@@ -2573,7 +2573,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                         a,
                         &tag,
                         "reconciliation",
-                        a.db.finish_watcher_reply(id, "sent"),
+                        a.db.finish_watcher_reply_for_snapshot(&row, "sent"),
                     )
                 {
                     a.say(
@@ -2608,7 +2608,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                 a,
                 &tag,
                 "expiration",
-                a.db.finish_watcher_reply(id, "cancelled"),
+                a.db.finish_watcher_reply_for_snapshot(&row, "cancelled"),
             ) {
                 a.say(
                     "watcher",
@@ -2642,7 +2642,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                     a,
                     &tag,
                     "cancellation",
-                    a.db.finish_watcher_reply(id, "cancelled"),
+                    a.db.finish_watcher_reply_for_snapshot(&row, "cancelled"),
                 ) {
                     a.say(
                         "watcher",
@@ -2685,8 +2685,12 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         .await
         {
             Ok(_) => {
-                if watcher_outbox_step(a, &tag, "completion", a.db.finish_watcher_reply(id, "sent"))
-                {
+                if watcher_outbox_step(
+                    a,
+                    &tag,
+                    "completion",
+                    a.db.finish_watcher_reply_for_snapshot(&row, "sent"),
+                ) {
                     a.db.ks(&format!("wr:{tag}"), &json!(now()));
                     a.say("watcher", &format!("{tag}: queued reply delivered"), None);
                 }
