@@ -1683,9 +1683,37 @@ mod t {
         let r = hxk(&a, "local", &script, 10).await;
         assert_eq!(r.c, 0, "{}", r.e);
         assert!(r.o.ends_with("BUNDLE_STREAM_OK"));
-        let nested = hx(&a, "local", "to 3 bash -c 'printf nested-timeout-ok'", 5).await;
-        assert_eq!(nested.c, 0, "{}", nested.all());
-        assert_eq!(nested.o, "nested-timeout-ok");
+        // The watchdog deliberately discards partial output on timeout. Keep
+        // only fixed test markers through the streaming callback for diagnosis.
+        let started = std::time::Instant::now();
+        let stages = std::sync::Mutex::new(Vec::new());
+        let observe = |line: &str| {
+            if matches!(line, "nested-enter" | "nested-timeout-ok" | "nested-exit") {
+                stages
+                    .lock()
+                    .unwrap()
+                    .push((line.to_owned(), started.elapsed().as_millis()));
+            }
+        };
+        let nested = hxl(
+            &a,
+            "local",
+            "printf 'nested-enter\\n'; to 3 bash -c 'printf \"nested-timeout-ok\\n\"'; rc=$?; printf 'nested-exit\\n'; exit \"$rc\"",
+            5,
+            Some(&observe),
+        )
+        .await;
+        let observed = stages.lock().unwrap();
+        assert_eq!(
+            nested.c,
+            0,
+            "{}; elapsed_ms={}; observed={observed:?}",
+            nested.all(),
+            started.elapsed().as_millis()
+        );
+        assert_eq!(nested.o, "nested-enter\nnested-timeout-ok\nnested-exit\n");
+        let names: Vec<&str> = observed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["nested-enter", "nested-timeout-ok", "nested-exit"]);
     }
 }
 
