@@ -1839,13 +1839,13 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     a.st("ci", "work", Some(j.id), "");
     a.flow("fixer", "ci", &j.tag());
     let c = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
-    let mut previous = ci_job_data_raw(&a.db, j)
+    let mut previous_job_data = ci_job_data_raw(&a.db, j)
         .map_err(|error| X::Defer(format!("CI job observation unavailable: {error}")))?;
     j.d["known"] = json!([]);
     j.d["ci_tree"] = Value::Null;
     j.d["ci_verified_at"] = Value::Null;
     j.d["ci_evidence"] = Value::Null;
-    store_ci_job_data(a, j, &mut previous)?;
+    store_ci_job_data(a, j, &mut previous_job_data)?;
     let candidate = ci_snapshot(a, j).await?;
     let mut ie = 0;
     let mut it = false;
@@ -1855,12 +1855,12 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
         let t0 = now();
         let (ec, o) = run_candidate_ci(a, j, &candidate, &c).await?;
         j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, ec, &o, false);
-        store_ci_job_data(a, j, &mut previous)?;
+        store_ci_job_data(a, j, &mut previous_job_data)?;
         let m = (now() - t0) / 60000;
         if ec == 0 {
             // A prova local de integração vincula testes à árvore concreta,
             // não ao SHA que muda quando se faz squash dos commits da PR.
-            record_ci_success(a, j, &candidate, &mut previous).await?;
+            record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
             a.st("ci", "idle", None, "ok");
             a.say("ci", &format!("green after {m} min"), Some(j.id));
             return Ok(String::new());
@@ -1977,9 +1977,9 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 );
                 let (e2, o2) = run_candidate_ci(a, j, &candidate, &c).await?;
                 j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, e2, &o2, true);
-                store_ci_job_data(a, j, &mut previous)?;
+                store_ci_job_data(a, j, &mut previous_job_data)?;
                 if e2 == 0 {
-                    record_ci_success(a, j, &candidate, &mut previous).await?;
+                    record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
                     a.st("ci", "idle", None, "ok");
                     a.say("ci", "green on rerun (flaky test)", Some(j.id));
                     return Ok(String::new());
@@ -1996,7 +1996,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             let nw: Vec<String> = fs.iter().filter(|n| !bn.contains(n)).cloned().collect();
             if !fs.is_empty() && nw.is_empty() {
                 j.d["known"] = json!(fs);
-                record_ci_success(a, j, &candidate, &mut previous).await?;
+                record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
                 a.st("ci", "idle", None, "ok");
                 a.say(
                     "ci",
