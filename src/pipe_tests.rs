@@ -756,7 +756,7 @@ mod t {
         db.run("update jobs set st='ci' where id=?", pa![id]);
         assert!(persist_ci_job_data(&db, &job, &previous).is_err());
         assert_eq!(db.jg(id).unwrap().d, cleared);
-        db.run("update jobs set d=json_set(d,'$.concurrent',true) where id=?", pa![id]);
+        db.run("update jobs set d=json_set(d,'$.concurrent',json('true')) where id=?", pa![id]);
         assert!(persist_ci_job_data(&db, &job, &current).is_err());
         assert_eq!(db.jg(id).unwrap().d["concurrent"], true);
         let latest = ci_job_data_raw(&db, &job).unwrap();
