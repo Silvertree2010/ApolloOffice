@@ -512,6 +512,52 @@ fn steward_rebase_authorized(db: &crate::db::Db, j: &Job) -> R<()> {
     Ok(())
 }
 
+// Check the original observation only before new rebase work, not while
+// reconciling a publication that may already have advanced the remote HEAD.
+fn steward_rebase_work_authorized(db: &crate::db::Db, j: &Job) -> R<()> {
+    steward_rebase_authorized(db, j)?;
+    if j.kind != "rebase" || j.d.get("steward_rebase_activation").is_none() {
+        return Ok(());
+    }
+    let number = j.pr.filter(|n| *n > 0).ok_or_else(|| {
+        X::Drop("Missing Steward rebase PR number; manual review required".into())
+    })?;
+    let head = review_bound_head(j)?.ok_or_else(|| {
+        X::Drop("Missing Steward rebase source HEAD; manual review required".into())
+    })?;
+    let base = j.d["steward_rebase_base_ref"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| X::Drop("Missing Steward rebase base ref; manual review required".into()))?;
+    let sha = j.d["steward_rebase_base_sha"]
+        .as_str()
+        .filter(|s| crate::db::valid_git_sha(s))
+        .ok_or_else(|| X::Drop("Missing Steward rebase base SHA; manual review required".into()))?;
+    let updated = j.d["watcher_observed_at"]
+        .as_str()
+        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        .ok_or_else(|| X::Drop("Missing Steward rebase timestamp; manual review required".into()))?;
+    let token = j.d["steward_rebase_activation"]
+        .as_str()
+        .ok_or_else(|| X::Drop("Missing Steward rebase activation; manual review required".into()))?;
+    let current = db.try_n(
+        "select count(*) from rp join prs on prs.repo=rp.full
+         where rp.full=?1 and rp.on_=1 and rp.steward_activation=?2
+         and prs.num=?3 and prs.st='open' and prs.upd=?4
+         and case when json_valid(prs.d) then
+             json_extract(prs.d,'$.watcher_head')=?5
+             and json_extract(prs.d,'$.watcher_base_sha')=?6
+             and json_extract(prs.d,'$.base')=?7
+             and json_extract(prs.d,'$.default_branch')=?7
+         end",
+        pa![j.repo.clone(), token.to_string(), number, updated.to_string(), head.to_string(), sha.to_string(), base.to_string()],
+    ).map_err(|error| X::Defer(format!("Steward rebase observation unavailable: {error}")))?;
+    if current != 1 {
+        return drop("Steward rebase observation changed; manual review required");
+    }
+    Ok(())
+}
+
 fn automated_review_authorized(db: &crate::db::Db, j: &Job) -> R<()> {
     if j.kind != "review" {
         return Ok(());
@@ -3136,6 +3182,7 @@ fn rebase_target<'a>(j: &Job, actual_ref: &str, actual_sha: &'a str) -> R<&'a st
 
 async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     kill(a, j)?;
+    steward_rebase_work_authorized(&a.db, j)?;
     a.db.jset(j.id, &[("st", json!("fix"))]);
     a.st("fixer", "work", Some(j.id), "");
     let mn = j.s("mn");
@@ -3155,6 +3202,7 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     let fetched_base = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
     let target = rebase_target(j, &mn, &fetched_base)?;
     kill(a, j)?;
+    steward_rebase_work_authorized(&a.db, j)?;
     let r = x(a, j, &format!("git rebase -q {}", q(target)), 600).await;
     if r.c != 0 {
         let fs = x(a, j, "git diff --name-only --diff-filter=U", 60)
@@ -3162,6 +3210,8 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
             .o
             .trim()
             .to_string();
+        kill(a, j)?;
+        steward_rebase_work_authorized(&a.db, j)?;
         a.say(
             "fixer",
             &format!("conflicts in {} file(s), resolving", fs.lines().count()),
@@ -3218,6 +3268,8 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     if rebase_target(j, &mn, &current_base)? != target {
         return drop("Fetched rebase base changed during execution; manual review required");
     }
+    kill(a, j)?;
+    steward_rebase_work_authorized(&a.db, j)?;
     j.d["base"] = json!(target);
     let fx = j.s("fx");
     j.d["f"] = json!({"title": if fx.is_empty() { format!("Rebase onto {mn}") } else { format!("Rebase onto {mn}: {fx}") }, "tests": [], "test_cmd": j.s("test_cmd"), "cause": "", "fix": ""});
