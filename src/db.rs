@@ -1839,11 +1839,7 @@ impl Db {
 
     // Rotate only the exact observed row. Do not resurrect a cancelled reply
     // or move a newer observation backwards.
-    pub(crate) fn rotate_watcher_reply(
-        &self,
-        expected: &Value,
-        at: i64,
-    ) -> rusqlite::Result<bool> {
+    pub(crate) fn rotate_watcher_reply(&self, expected: &Value, at: i64) -> rusqlite::Result<bool> {
         let (
             Some(id),
             Some(repo),
