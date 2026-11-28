@@ -161,6 +161,36 @@ def scenario(source_binary, accepted, cursor_restart=False):
             assert read_state(root)[0] == "pending"
             assert not list(root.glob("post-*"))
             (root / "fixture.json").write_text(json.dumps({"accepted": accepted, "pr": pr}))
+            # Isolate the faulted row: the permanently blocked control must not
+            # provide the diagnostic that lets this assertion pass prematurely.
+            with closing(db_connection(root)) as db, db:
+                db.execute("update watcher_outbox set author='fixture-held' where id='blocked'")
+            for label, mutation in (
+                ("body", "update watcher_outbox set body='replacement' where id=new.id"),
+                ("head", "update prs set d=json_set(d,'$.watcher_head','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') where repo=new.repo and num=new.num"),
+            ):
+                with closing(db_connection(root)) as db, db:
+                    db.execute("delete from ev")
+                    db.execute("create trigger fixture_claim_mutation after update on watcher_outbox "
+                               "when new.id='fixture' and new.state='uncertain' "
+                               f"begin {mutation}; end")
+                def rejected(row):
+                    with closing(db_connection(root)) as db:
+                        return row[0] != "pending" or db.execute(
+                            "select exists(select 1 from ev where w='watcher' and m like '%outbox claim failed:%')"
+                        ).fetchone() == (1,)
+                with running(binary, root, env) as process:
+                    wait_for(root, process, rejected, f"claim mutation {label}")
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("select state,body,source_head from watcher_outbox where id='fixture'").fetchone() == ("pending", BODY, HEAD)
+                    assert db.execute("select json_extract(d,'$.watcher_head') from prs where repo='o/r' and num=1").fetchone() == (HEAD,)
+                    assert db.execute("select exists(select 1 from ev where w='watcher' and m like '%outbox claim failed:%')").fetchone() == (1,)
+                    db.execute("drop trigger fixture_claim_mutation")
+                assert not list(root.glob("post-*"))
+                assert json.loads((root / "remote.json").read_text()) == []
+                print(f"Watcher claim rollback: mutation={label}, POST attempts=0", flush=True)
+            with closing(db_connection(root)) as db, db:
+                db.execute("update watcher_outbox set author='tester' where id='blocked'")
         with running(binary, root, env) as process:
             wait_for(root, process, lambda row: row[0] == "uncertain" and any(root.glob("post-*")) and (not accepted or json.loads((root / "remote.json").read_text())), "ambiguous POST")
         assert len(list(root.glob("post-*"))) == 1
