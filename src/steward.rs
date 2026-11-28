@@ -413,6 +413,7 @@ fn conflict_request(listed: &Value, fresh: &Value, saved: &Value, login: &str) -
         || saved["st"] != "open"
         || saved["upd"] != updated
         || saved["d"]["watcher_head"] != head
+        || saved["d"]["watcher_base_sha"] != base_sha
         // The existing Fixer can only rebase onto the default branch.
         || saved["d"]["default_branch"] != base
         || saved["d"]["base"] != base
@@ -667,7 +668,7 @@ mod tests {
             ["steward_activation"]
             .clone();
         let saved = json!({"st":"open","upd":updated,"steward_activation":token,
-            "d":{"watcher_head":head,"test_cmd":"cargo test","default_branch":"main","base":"main"}});
+            "d":{"watcher_head":head,"watcher_base_sha":base,"test_cmd":"cargo test","default_branch":"main","base":"main"}});
         let request = conflict_request(&listed, &fresh, &saved, "owner").unwrap();
         assert_eq!(request["data"]["head"], "owner/fork");
         assert_eq!(request["data"]["test_cmd"], "cargo test");
@@ -703,6 +704,11 @@ mod tests {
         let mut changed = saved.clone();
         changed["d"]["watcher_head"] = json!("c".repeat(40));
         assert!(conflict_request(&listed, &fresh, &changed, "owner").is_none());
+        for base in [Value::Null, json!("c".repeat(40))] {
+            let mut changed = saved.clone();
+            changed["d"]["watcher_base_sha"] = base;
+            assert!(conflict_request(&listed, &fresh, &changed, "owner").is_none());
+        }
         // Preserve the legacy permission, but require the same activation
         // and tracked base inside the admission transaction.
         db.run(

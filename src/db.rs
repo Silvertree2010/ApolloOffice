@@ -1992,6 +1992,8 @@ impl Db {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
+        data.insert("watcher_observed_head".into(), json!(head));
+        data.insert("watcher_observed_at".into(), json!(updated));
         // The Steward's fresh read is not authorization if repository
         // activation or the tracked default branch changed before commit.
         let token = data
@@ -2004,29 +2006,31 @@ impl Db {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        if !data
+        let base_sha = data
             .get("steward_rebase_base_sha")
             .and_then(Value::as_str)
-            .is_some_and(valid_git_sha)
-        {
+            .filter(|sha| valid_git_sha(sha))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let current = || -> rusqlite::Result<bool> {
+            tx.query_row(
+                "select exists(select 1 from rp join prs on prs.repo=rp.full
+                 where rp.full=?1 and rp.on_=1 and rp.steward_activation=?2
+                 and prs.num=?3 and prs.st='open' and prs.upd=?5
+                 and case when json_valid(prs.d) then
+                     json_extract(prs.d,'$.default_branch')=?4
+                     and json_extract(prs.d,'$.base')=?4
+                     and json_extract(prs.d,'$.watcher_head')=?6
+                     and json_extract(prs.d,'$.watcher_base_sha')=?7
+                 end)",
+                rusqlite::params![repo, token, number, base, updated, head, base_sha],
+                |row| row.get(0),
+            )
+        };
+        if !current()? {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let current: bool = tx.query_row(
-            "select exists(select 1 from rp join prs on prs.repo=rp.full
-             where rp.full=?1 and rp.on_=1 and rp.steward_activation=?2
-             and prs.num=?3 and prs.st='open'
-             and json_extract(prs.d,'$.default_branch')=?4
-             and json_extract(prs.d,'$.base')=?4)",
-            rusqlite::params![repo, token, number, base],
-            |row| row.get(0),
-        )?;
-        if !current {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        data.insert("watcher_observed_head".into(), json!(head));
-        data.insert("watcher_observed_at".into(), json!(updated));
         let t = now();
-        let encoded = json!(data).to_string();
+        let encoded = json!(&data).to_string();
         if tx.execute("insert into jobs(repo,num,kind,title,url,st,why,d,pr,prio,t0,t1) values(?,?,'rebase',?,?,'ready',?,?,?,-1.0,?,?)",
             rusqlite::params![repo,number,title,url,why,encoded,number,t,t])? != 1 {
             return Err(rusqlite::Error::InvalidQuery);
@@ -2037,7 +2041,7 @@ impl Db {
             rusqlite::params![job, repo, number, title, url, why, encoded, t],
             |row| row.get(0),
         )?;
-        if !persisted {
+        if !persisted || !current()? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -4567,7 +4571,7 @@ mod watcher_rebase_admission_tests {
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![
-                json!({"watcher_head":HEAD,"base":"main","default_branch":"main"}).to_string()
+                json!({"watcher_head":HEAD,"watcher_base_sha":"b".repeat(40),"base":"main","default_branch":"main"}).to_string()
             ],
         );
         let token = db.one("select steward_activation from rp", vec![]).unwrap()
@@ -4596,6 +4600,20 @@ mod watcher_rebase_admission_tests {
         assert!(db
             .queue_watcher_rebase("o/r", 1, "wrong", HEAD, &request)
             .is_err());
+        for base in [Value::Null, json!("c".repeat(40))] {
+            db.run(
+                "update prs set d=json_set(d,'$.watcher_base_sha',json(?))",
+                crate::pa![base.to_string()],
+            );
+            assert!(db
+                .queue_watcher_rebase("o/r", 1, "t", HEAD, &request)
+                .is_err());
+            assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
+        }
+        db.run(
+            "update prs set d=json_set(d,'$.watcher_base_sha',?)",
+            crate::pa!["b".repeat(40)],
+        );
         db.run("update rp set on_=0", vec![]);
         assert!(db
             .queue_watcher_rebase("o/r", 1, "t", HEAD, &request)
@@ -5207,7 +5225,7 @@ mod watcher_storage_failure_tests {
         let db = Db::mem();
         seed(&db);
         db.run(
-            "update prs set d=json_set(d,'$.base','main','$.default_branch','main')",
+            "update prs set d=json_set(d,'$.base','main','$.default_branch','main','$.watcher_base_sha','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
             vec![],
         );
         let request = rebase_request(&db);
@@ -5215,6 +5233,7 @@ mod watcher_storage_failure_tests {
             "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin update jobs set d='{}' where id=new.id; end;",
             "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin update jobs set st='drop' where id=new.id; end;",
             "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin delete from jobs where id=new.id; end;",
+            "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin update prs set d=json_set(d,'$.watcher_base_sha','cccccccccccccccccccccccccccccccccccccccc') where repo=new.repo and num=new.pr; end;",
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
             assert!(db
@@ -5244,7 +5263,7 @@ mod watcher_storage_failure_tests {
         let db = Db::mem();
         seed(&db);
         db.run(
-            "update prs set d=json_set(d,'$.base','main','$.default_branch','main')",
+            "update prs set d=json_set(d,'$.base','main','$.default_branch','main','$.watcher_base_sha','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
             vec![],
         );
         let rebase = rebase_request(&db);
@@ -5282,7 +5301,7 @@ mod watcher_storage_failure_tests {
             let db = Db::open(&file).unwrap();
             seed(&db);
             db.run(
-                "update prs set d=json_set(d,'$.base','main','$.default_branch','main')",
+                "update prs set d=json_set(d,'$.base','main','$.default_branch','main','$.watcher_base_sha','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
                 vec![],
             );
             let other = Db::open(&file).unwrap();
