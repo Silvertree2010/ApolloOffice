@@ -13,3 +13,7 @@ Manter ambos os limites e o gate obrigatório. No teste existente, observar trê
 Interpretação de futuras falhas: sem marcadores, execução não observada antes da entrada (inclui atraso de leitura); só entrada, não observada conclusão do filho; entrada e filho, regresso do timeout não observado; todos os marcadores, investigar saída/EOF/wait. Marcadores são recebidos por stdout, não timestamps precisos do processo filho. CI verde não comprova causa nem elimina intermitência.
 
 Rust local indisponível; manter draft até CI oficial. Sem revisão independente CodeRabbit.
+
+## Atualização
+
+A repetição do job Windows de #239 (141031278392) no mesmo HEAD passou. CI inicial #240 46162119141 também verde em Ubuntu e Windows. Isto não reproduz a falha nem prova estabilidade; nenhuma alteração dos limites. #239 integrada, sincronizar #240 e validar de novo.
