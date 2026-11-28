@@ -36,9 +36,12 @@ def fake_gh():
         return 0
     if args[:2] == ["pr", "view"] and args[2:5] == ["1", "-R", "o/r"]:
         pr = fixture["pr"]
-        if fixture.get("wrong_outbox_number") and args[5:] in (["--json", "number,state,headRefOid"], ["--json", "state,headRefOid"]):
-            (root / ("wrong-number-read-" + uuid.uuid4().hex)).touch()
-            pr = {**pr, "number": 2}
+        if args[5:] in (["--json", "number,state,headRefOid"], ["--json", "state,headRefOid"]):
+            phase = os.environ.get("WATCHER_DELIVERY_PHASE", "default")
+            (root / (f"delivery-read-{phase}-" + uuid.uuid4().hex)).touch()
+            if phase == "wrong-number" or fixture.get("wrong_outbox_number"):
+                (root / ("wrong-number-read-" + uuid.uuid4().hex)).touch()
+                pr = {**pr, "number": 2}
         print(json.dumps(pr))
         return 0
     if args == ["pr", "comment", "1", "-R", "o/r", "--body-file", "-"]:
@@ -156,7 +159,7 @@ def scenario(source_binary, accepted, cursor_restart=False):
             # Both queued rows see the wrong PR number but the exact expected HEAD.
             # A third read proves a later scheduler pass has begun.
             (root / "fixture.json").write_text(json.dumps({"accepted": accepted, "pr": pr, "wrong_outbox_number": True}))
-            with running(binary, root, env) as process:
+            with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": "wrong-number"}) as process:
                 wait_for(root, process, lambda row: row[0] != "pending" or (row[1] > now and len(list(root.glob("wrong-number-read-*"))) >= 3), "wrong PR number")
             assert read_state(root)[0] == "pending"
             assert not list(root.glob("post-*"))
@@ -165,6 +168,46 @@ def scenario(source_binary, accepted, cursor_restart=False):
             # provide the diagnostic that lets this assertion pass prematurely.
             with closing(db_connection(root)) as db, db:
                 db.execute("update watcher_outbox set author='fixture-held' where id='blocked'")
+            # Exercise the real rotation boundary before remote PR lookup.
+            # Child CLI processes have their own process groups. Attribute
+            # markers to the immutable environment of each daemon launch,
+            # not the shared fixture file or deletion of older markers.
+            assert len(list(root.glob("delivery-read-wrong-number-*"))) >= 3
+            for label, trigger in (
+                ("ignored", "create trigger fixture_rotation_fault before update on watcher_outbox "
+                 "when old.id='fixture' and old.state='pending' and new.state='pending' "
+                 "begin select raise(ignore); end"),
+                ("timestamp", "create trigger fixture_rotation_fault after update on watcher_outbox "
+                 "when old.id='fixture' and old.state='pending' and new.state='pending' and new.updated<>old.updated "
+                 "begin update watcher_outbox set updated=old.updated where id=new.id; end"),
+                ("body", "create trigger fixture_rotation_fault after update on watcher_outbox "
+                 "when old.id='fixture' and old.state='pending' and new.state='pending' and new.updated<>old.updated "
+                 "begin update watcher_outbox set body='replacement' where id=new.id; end"),
+                ("head", "create trigger fixture_rotation_fault after update on watcher_outbox "
+                 "when old.id='fixture' and old.state='pending' and new.state='pending' and new.updated<>old.updated "
+                 "begin update watcher_outbox set source_head='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' where id=new.id; end"),
+            ):
+                with closing(db_connection(root)) as db, db:
+                    db.execute("delete from ev")
+                    db.execute("update watcher_outbox set updated=0 where id='fixture'")
+                    db.execute(trigger)
+                def rotation_rejected(row):
+                    with closing(db_connection(root)) as db:
+                        return row != ("pending", 0) or db.execute(
+                            "select exists(select 1 from ev where w='watcher' and m like '%outbox rotation failed:%')"
+                        ).fetchone() == (1,)
+                phase = f"rotation-{label}"
+                with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": phase}) as process:
+                    wait_for(root, process, rotation_rejected, f"rotation fault {label}")
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("select state,updated,body,source_head from watcher_outbox where id='fixture'").fetchone() == ("pending", 0, BODY, HEAD)
+                    assert db.execute("select exists(select 1 from ev where w='watcher' and m like '%outbox rotation failed:%')").fetchone() == (1,)
+                    db.execute("drop trigger fixture_rotation_fault")
+                reads = list(root.glob(f"delivery-read-{phase}-*"))
+                assert not reads, f"unexpected delivery lookup during {phase}: {reads}"
+                assert not list(root.glob("post-*"))
+                assert json.loads((root / "remote.json").read_text()) == []
+                print(f"Watcher rotation rollback: fault={label}, delivery reads=0, POST attempts=0", flush=True)
             for label, mutation in (
                 ("body", "update watcher_outbox set body='replacement' where id=new.id"),
                 ("head", "update prs set d=json_set(d,'$.watcher_head','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') where repo=new.repo and num=new.num"),
@@ -179,7 +222,7 @@ def scenario(source_binary, accepted, cursor_restart=False):
                         return row[0] != "pending" or db.execute(
                             "select exists(select 1 from ev where w='watcher' and m like '%outbox claim failed:%')"
                         ).fetchone() == (1,)
-                with running(binary, root, env) as process:
+                with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": f"claim-{label}"}) as process:
                     wait_for(root, process, rejected, f"claim mutation {label}")
                 with closing(db_connection(root)) as db, db:
                     assert db.execute("select state,body,source_head from watcher_outbox where id='fixture'").fetchone() == ("pending", BODY, HEAD)
@@ -189,6 +232,13 @@ def scenario(source_binary, accepted, cursor_restart=False):
                 assert not list(root.glob("post-*"))
                 assert json.loads((root / "remote.json").read_text()) == []
                 print(f"Watcher claim rollback: mutation={label}, POST attempts=0", flush=True)
+            # Positive control: after removing rotation faults, the claim
+            # scenarios reached remote lookup, but still could not POST.
+            for label in ("body", "head"):
+                assert list(root.glob(f"delivery-read-claim-{label}-*")), label
+            # Recheck all negative phases after subsequent daemon launches.
+            for label in ("ignored", "timestamp", "body", "head"):
+                assert not list(root.glob(f"delivery-read-rotation-{label}-*")), label
             with closing(db_connection(root)) as db, db:
                 db.execute("update watcher_outbox set author='tester' where id='blocked'")
         with running(binary, root, env) as process:
