@@ -2279,6 +2279,32 @@ mod t {
     }
 
     #[test]
+    fn ci_result_requires_successful_transport_and_matching_attempt_trailer() {
+        let nonce = "attempt";
+        let (exit, output) = ci_run_result(0, "test ok\n[ci-exit:attempt:0]\n".into(), nonce);
+        assert_eq!(exit, 0);
+        assert!(!lost(&output));
+        let (exit, output) = ci_run_result(0, "test failed\n[ci-exit:attempt:101]\n".into(), nonce);
+        assert_eq!(exit, 101);
+        assert!(!lost(&output));
+        for (status, text) in [
+            (255, "[ci-exit:attempt:0]"),
+            (1, "[ci-exit:attempt:0]"),
+            (0, "[exit 0]"),
+            (0, "[ci-exit:old:0]"),
+            (0, "[ci-exit:attempt:-1]"),
+            (0, "[ci-exit:attempt:256]"),
+            (0, "test [ci-exit:attempt:0]"),
+            (0, "[ci-exit:attempt:0]\ncleanup failed"),
+            (0, ""),
+        ] {
+            let (exit, output) = ci_run_result(status, text.into(), nonce);
+            assert_eq!(exit, -1, "{status}: {text}");
+            assert!(lost(&output));
+        }
+    }
+
+    #[test]
     fn infra() {
         let o = "CI: 6 passed, FAILED at `deny`: cargo-deny is required in CI: cargo install cargo-deny --locked\nxtask ci: error: ci failed at `deny`\n[exit 1]";
         assert!(!lost(o));
