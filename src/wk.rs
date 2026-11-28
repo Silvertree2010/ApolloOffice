@@ -2590,7 +2590,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                 a,
                 &tag,
                 "rotation",
-                a.db.rotate_watcher_reply(id, author, state, previous, now()),
+                a.db.rotate_watcher_reply(&row, now()),
             );
             continue;
         }
@@ -2599,7 +2599,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
             a,
             &tag,
             "rotation",
-            a.db.rotate_watcher_reply(id, author, state, previous, now()),
+            a.db.rotate_watcher_reply(&row, now()),
         ) {
             continue;
         }
