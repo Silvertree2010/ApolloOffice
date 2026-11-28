@@ -858,6 +858,47 @@ mod t {
     }
 
     #[test]
+    fn steward_rebase_work_requires_original_observation_but_reconciliation_does_not() {
+        let db = crate::db::Db::mem();
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+        let updated = "2026-01-01T00:00:00Z";
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let metadata = json!({"watcher_head":head,"watcher_base_sha":base,"base":"main","default_branch":"main"});
+        db.run("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", pa![updated.to_string(), metadata.to_string()]);
+        let token = db.one("select steward_activation from rp", pa![]).unwrap()["steward_activation"].clone();
+        let mut job = Job::of(json!({"kind":"rebase","repo":"o/r","pr":1,"d":{
+            "steward_rebase_base_ref":"main","steward_rebase_base_sha":base,
+            "steward_rebase_activation":token,"watcher_observed_head":head,
+            "watcher_observed_at":updated
+        }}));
+        assert!(steward_rebase_work_authorized(&db, &job).is_ok());
+        for (key, value) in [
+            ("watcher_head", json!("c".repeat(40))),
+            ("watcher_base_sha", json!("c".repeat(40))),
+            ("base", json!("release")),
+            ("default_branch", json!("release")),
+            ("watcher_base_sha", Value::Null),
+        ] {
+            let mut changed = metadata.clone();
+            changed[key] = value;
+            db.run("update prs set d=?", pa![changed.to_string()]);
+            assert!(steward_rebase_work_authorized(&db, &job).is_err(), "{key}");
+            assert!(steward_rebase_authorized(&db, &job).is_ok());
+            db.run("update prs set d=?", pa![metadata.to_string()]);
+            assert!(steward_rebase_work_authorized(&db, &job).is_ok());
+        }
+        db.run("update prs set upd='2026-01-02T00:00:00Z'", pa![]);
+        assert!(steward_rebase_work_authorized(&db, &job).is_err());
+        assert!(steward_rebase_authorized(&db, &job).is_ok());
+        db.run("update prs set upd=?", pa![updated.to_string()]);
+        job.d.as_object_mut().unwrap().remove("watcher_observed_head");
+        assert!(steward_rebase_work_authorized(&db, &job).is_err());
+        job.d = json!({});
+        assert!(steward_rebase_work_authorized(&db, &job).is_ok());
+    }
+
+    #[test]
     fn steward_rebase_requires_exact_base_at_execution_and_publication() {
         let sha = "a".repeat(40);
         let mut job = Job::of(json!({"kind":"rebase","d":{
