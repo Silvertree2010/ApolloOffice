@@ -2332,9 +2332,17 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     }
                 }
                 Some("verify") => {
-                    let rows=match a.db.try_all("select * from watcher_outbox where id=? and state='uncertain'",pa![id.to_string()]){
-                        Ok(rows)=>rows,
-                        Err(_)=>return er(StatusCode::INTERNAL_SERVER_ERROR,"outbox inventory unavailable")
+                    let rows = match a.db.try_all(
+                        "select * from watcher_outbox where id=? and state='uncertain'",
+                        pa![id.to_string()],
+                    ) {
+                        Ok(rows) => rows,
+                        Err(_) => {
+                            return er(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "outbox inventory unavailable",
+                            )
+                        }
                     };
                     let Some(row) = rows.first() else {
                         return er(StatusCode::CONFLICT, "reply is no longer uncertain");
