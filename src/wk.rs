@@ -3006,11 +3006,19 @@ mod t {
             assert_eq!(watcher_reply_remote_matches(1, &incomplete, &head), None);
         }
         assert_eq!(
-            watcher_reply_remote_matches(1, &json!({"number":1,"state":"OPEN","headRefOid":head}), ""),
+            watcher_reply_remote_matches(
+                1,
+                &json!({"number":1,"state":"OPEN","headRefOid":head}),
+                ""
+            ),
             None
         );
         assert_eq!(
-            watcher_reply_remote_matches(0, &json!({"number":0,"state":"OPEN","headRefOid":head}), &head),
+            watcher_reply_remote_matches(
+                0,
+                &json!({"number":0,"state":"OPEN","headRefOid":head}),
+                &head
+            ),
             None
         );
     }
