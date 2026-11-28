@@ -1676,10 +1676,40 @@ fn failure_details(stage: &str, host: &str, data: &Value, message: &str, at: i64
     })
 }
 
-async fn record_ci_success(a: &Ax, j: &mut Job) -> R<()> {
-    let tree = ok(a, j, "git rev-parse HEAD^{tree}", 60).await?;
-    if tree.is_empty() { return drop("CI sem árvore Git verificável"); }
-    j.d["ci_tree"] = json!(tree);
+// A CI command can change HEAD. Never label its result with a different
+// commit or tree read only after the command finished.
+fn parse_ci_snapshot(output: &str) -> R<(String, String)> {
+    let ids: Vec<&str> = output.lines().collect();
+    match ids.as_slice() {
+        [head, tree] if crate::db::valid_git_sha(head) && crate::db::valid_git_sha(tree) => {
+            Ok((head.to_string(), tree.to_string()))
+        }
+        _ => drop("CI candidate identity unavailable; fresh validation required"),
+    }
+}
+
+async fn ci_snapshot(a: &Ax, j: &Job) -> R<(String, String)> {
+    parse_ci_snapshot(&ok(a, j, "git rev-parse HEAD 'HEAD^{tree}'", 60).await?)
+}
+
+fn require_ci_snapshot(expected: &(String, String), actual: &(String, String)) -> R<()> {
+    if expected != actual {
+        return drop("CI candidate HEAD or tree changed; fresh validation required");
+    }
+    Ok(())
+}
+
+async fn run_candidate_ci(a: &Ax, j: &Job, expected: &(String, String)) -> R<(i32, String)> {
+    kill(a, j)?;
+    require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
+    let result = cirun(a, j, None).await;
+    require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
+    Ok(result)
+}
+
+async fn record_ci_success(a: &Ax, j: &mut Job, expected: &(String, String)) -> R<()> {
+    require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
+    j.d["ci_tree"] = json!(expected.1);
     j.d["ci_verified_at"] = json!(now());
     a.db.jd(j);
     Ok(())
@@ -1691,20 +1721,24 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     a.flow("fixer", "ci", &j.tag());
     let c = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
     j.d["known"] = json!([]);
+    j.d["ci_tree"] = Value::Null;
+    j.d["ci_verified_at"] = Value::Null;
+    a.db.jd(j);
+    let candidate = ci_snapshot(a, j).await?;
     let mut ie = 0;
     let mut it = false;
     let infra_error = Regex::new(r"No space left on device|failed to unpack package|invalid gzip header|corrupt deflate stream|failed to download from|ECONNRESET|ETIMEDOUT|Could not resolve host|EAI_AGAIN").unwrap();
     loop {
         a.say("ci", &format!("{c} running for {}", j.tag()), Some(j.id));
         let t0 = now();
-        let (ec, o) = cirun(a, j, None).await;
+        let (ec, o) = run_candidate_ci(a, j, &candidate).await?;
         j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, ec, &o, false);
         a.db.jd(j);
         let m = (now() - t0) / 60000;
         if ec == 0 {
             // A prova local de integração vincula testes à árvore concreta,
             // não ao SHA que muda quando se faz squash dos commits da PR.
-            record_ci_success(a, j).await?;
+            record_ci_success(a, j, &candidate).await?;
             a.st("ci", "idle", None, "ok");
             a.say("ci", &format!("green after {m} min"), Some(j.id));
             return Ok(String::new());
@@ -1794,6 +1828,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             );
             let (be, bo) = cirun(a, j, Some(&bs)).await;
             ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
+            require_ci_snapshot(&candidate, &ci_snapshot(a, j).await?)?;
             if lost(&bo) {
                 return Err(X::Back(format!(
                     "lost the connection to {} while checking {}",
@@ -1815,11 +1850,11 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                     "default branch is green, rerunning once to rule out flaky tests",
                     Some(j.id),
                 );
-                let (e2, o2) = cirun(a, j, None).await;
+                let (e2, o2) = run_candidate_ci(a, j, &candidate).await?;
                 j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, e2, &o2, true);
                 a.db.jd(j);
                 if e2 == 0 {
-                    record_ci_success(a, j).await?;
+                    record_ci_success(a, j, &candidate).await?;
                     a.st("ci", "idle", None, "ok");
                     a.say("ci", "green on rerun (flaky test)", Some(j.id));
                     return Ok(String::new());
@@ -1836,7 +1871,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             let nw: Vec<String> = fs.iter().filter(|n| !bn.contains(n)).cloned().collect();
             if !fs.is_empty() && nw.is_empty() {
                 j.d["known"] = json!(fs);
-                record_ci_success(a, j).await?;
+                record_ci_success(a, j, &candidate).await?;
                 a.db.jd(j);
                 a.st("ci", "idle", None, "ok");
                 a.say(
