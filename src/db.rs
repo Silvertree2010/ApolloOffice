@@ -1730,26 +1730,58 @@ impl Db {
         self.try_all("select id,repo,num,author,body,state,created,updated from watcher_outbox order by case when state in ('pending','uncertain') then 0 else 1 end,created desc,id limit 51 offset ?",crate::pa![offset])
     }
 
+    #[cfg(test)]
+    fn claim_watcher_reply(&self, id: &str, author: &str) -> rusqlite::Result<bool> {
+        let rows = self.try_all(
+            "select * from watcher_outbox where id=?",
+            crate::pa![id.to_string()],
+        )?;
+        match rows.as_slice() {
+            [] => Ok(false),
+            [row] => self.claim_watcher_reply_for_snapshot(row, author),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+
     /// Persist the uncertain state BEFORE the external POST. A crash or
     /// ambiguous response must never automatically issue a second POST.
-    pub fn claim_watcher_reply(&self, id: &str, author: &str) -> rusqlite::Result<bool> {
-        let mut c = self.0.lock().unwrap();
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let eligible: bool = tx.query_row(
-            "select exists(select 1 from watcher_outbox where id=? and author=? and state='pending' and exists(select 1 from rp where full=watcher_outbox.repo and on_=1) and source_head<>'' and exists(select 1 from prs where repo=watcher_outbox.repo and num=watcher_outbox.num and st='open' and case when json_valid(d) then json_extract(d,'$.watcher_head') end=watcher_outbox.source_head))",
-            rusqlite::params![id, author],
-            |row| row.get(0),
-        )?;
-        if !eligible {
+    /// Bind the claim to the payload observed by the delivery worker.
+    pub(crate) fn claim_watcher_reply_for_snapshot(
+        &self,
+        expected: &Value,
+        author: &str,
+    ) -> rusqlite::Result<bool> {
+        let (Some(id), Some(repo), Some(number), Some(body), Some(head), Some(created)) = (
+            expected["id"].as_str(),
+            expected["repo"].as_str(),
+            expected["num"].as_i64(),
+            expected["body"].as_str(),
+            expected["source_head"].as_str(),
+            expected["created"].as_i64(),
+        ) else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        if expected["author"].as_str() != Some(author) || expected["state"] != "pending" {
             return Ok(false);
         }
-        let changed=tx.execute("update watcher_outbox set state='uncertain',updated=? where id=? and author=? and state='pending' and exists(select 1 from rp where full=watcher_outbox.repo and on_=1) and source_head<>'' and exists(select 1 from prs where repo=watcher_outbox.repo and num=watcher_outbox.num and st='open' and case when json_valid(d) then json_extract(d,'$.watcher_head') end=watcher_outbox.source_head)",rusqlite::params![now(),id,author])?;
-        let reserved: bool = tx.query_row(
-            "select exists(select 1 from watcher_outbox where id=? and author=? and state='uncertain')",
-            rusqlite::params![id, author],
-            |row| row.get(0),
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Rotation intentionally changes updated; it is not payload identity.
+        let matches = |state: &str| -> rusqlite::Result<bool> {
+            tx.query_row(
+                "select exists(select 1 from watcher_outbox where id=? and author=? and state=? and repo=? and num=? and body=? and source_head=? and created=? and exists(select 1 from rp where full=watcher_outbox.repo and on_=1) and source_head<>'' and exists(select 1 from prs where repo=watcher_outbox.repo and num=watcher_outbox.num and st='open' and case when json_valid(d) then json_extract(d,'$.watcher_head') end=watcher_outbox.source_head))",
+                rusqlite::params![id, author, state, repo, number, body, head, created],
+                |row| row.get(0),
+            )
+        };
+        if !matches("pending")? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "update watcher_outbox set state='uncertain',updated=? where id=? and author=? and state='pending'",
+            rusqlite::params![now(), id, author],
         )?;
-        if changed != 1 || !reserved {
+        if changed != 1 || !matches("uncertain")? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -3712,6 +3744,8 @@ mod watcher_outbox_tests {
         for fault in [
             "create trigger fail_claim before update on watcher_outbox when new.state='uncertain' begin select raise(ignore); end;",
             "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update watcher_outbox set state='pending' where id=new.id; end;",
+            "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update watcher_outbox set body='replacement' where id=new.id; end;",
+            "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update prs set d=json_set(d,'$.watcher_head','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') where repo=new.repo and num=new.num; end;",
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
             assert!(!db.claim_watcher_reply("missing", "owner").unwrap());
@@ -3720,9 +3754,26 @@ mod watcher_outbox_tests {
             let row = db.one("select * from watcher_outbox", vec![]).unwrap();
             assert_eq!(row["state"], "pending");
             assert_eq!(row["updated"], 1);
+            assert_eq!(row["body"], "reply");
+            assert_eq!(
+                db.one("select d from prs", vec![]).unwrap()["d"]["watcher_head"],
+                head
+            );
             db.run("drop trigger fail_claim", vec![]);
         }
-        assert!(db.claim_watcher_reply("a", "owner").unwrap());
+        let snapshot = db.one("select * from watcher_outbox", vec![]).unwrap();
+        db.run("update watcher_outbox set body='replacement'", vec![]);
+        assert!(!db
+            .claim_watcher_reply_for_snapshot(&snapshot, "owner")
+            .unwrap());
+        assert_eq!(
+            db.one("select * from watcher_outbox", vec![]).unwrap()["state"],
+            "pending"
+        );
+        db.run("update watcher_outbox set body='reply',updated=2", vec![]);
+        assert!(db
+            .claim_watcher_reply_for_snapshot(&snapshot, "owner")
+            .unwrap());
         assert_eq!(db.watcher_outbox_counts().unwrap()["uncertain"], 1);
         assert!(!db.claim_watcher_reply("a", "owner").unwrap());
         assert!(db.finish_watcher_reply("a", "sent").unwrap());

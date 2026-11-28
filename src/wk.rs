@@ -2661,7 +2661,12 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         if a.hold("watcher") {
             break;
         }
-        if !watcher_outbox_step(a, &tag, "claim", a.db.claim_watcher_reply(id, me)) {
+        if !watcher_outbox_step(
+            a,
+            &tag,
+            "claim",
+            a.db.claim_watcher_reply_for_snapshot(&row, me),
+        ) {
             continue;
         }
         match gh_input(
