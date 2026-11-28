@@ -2586,21 +2586,11 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
             }
             // A reconciliation timestamp describes a completed read attempt,
             // not merely the reservation to start one. Never resend.
-            watcher_outbox_step(
-                a,
-                &tag,
-                "rotation",
-                a.db.rotate_watcher_reply(id, author, state, previous, now()),
-            );
+            watcher_outbox_step(a, &tag, "rotation", a.db.rotate_watcher_reply(&row, now()));
             continue;
         }
         // Pending replies must persist rotation before any external action.
-        if !watcher_outbox_step(
-            a,
-            &tag,
-            "rotation",
-            a.db.rotate_watcher_reply(id, author, state, previous, now()),
-        ) {
+        if !watcher_outbox_step(a, &tag, "rotation", a.db.rotate_watcher_reply(&row, now())) {
             continue;
         }
         if now().saturating_sub(row["created"].as_i64().unwrap_or(0)) >= 86_400_000 {

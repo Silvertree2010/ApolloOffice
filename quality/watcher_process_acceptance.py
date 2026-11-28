@@ -180,6 +180,12 @@ def scenario(source_binary, accepted, cursor_restart=False):
                 ("timestamp", "create trigger fixture_rotation_fault after update on watcher_outbox "
                  "when old.id='fixture' and old.state='pending' and new.state='pending' and new.updated<>old.updated "
                  "begin update watcher_outbox set updated=old.updated where id=new.id; end"),
+                ("body", "create trigger fixture_rotation_fault after update on watcher_outbox "
+                 "when old.id='fixture' and old.state='pending' and new.state='pending' and new.updated<>old.updated "
+                 "begin update watcher_outbox set body='replacement' where id=new.id; end"),
+                ("head", "create trigger fixture_rotation_fault after update on watcher_outbox "
+                 "when old.id='fixture' and old.state='pending' and new.state='pending' and new.updated<>old.updated "
+                 "begin update watcher_outbox set source_head='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' where id=new.id; end"),
             ):
                 with closing(db_connection(root)) as db, db:
                     db.execute("delete from ev")

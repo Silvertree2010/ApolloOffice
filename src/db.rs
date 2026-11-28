@@ -1839,25 +1839,44 @@ impl Db {
 
     // Rotate only the exact observed row. Do not resurrect a cancelled reply
     // or move a newer observation backwards.
-    pub(crate) fn rotate_watcher_reply(
-        &self,
-        id: &str,
-        author: &str,
-        state: &str,
-        previous: i64,
-        at: i64,
-    ) -> rusqlite::Result<bool> {
+    pub(crate) fn rotate_watcher_reply(&self, expected: &Value, at: i64) -> rusqlite::Result<bool> {
+        let (
+            Some(id),
+            Some(repo),
+            Some(number),
+            Some(author),
+            Some(body),
+            Some(head),
+            Some(created),
+            Some(state),
+            Some(previous),
+        ) = (
+            expected["id"].as_str(),
+            expected["repo"].as_str(),
+            expected["num"].as_i64(),
+            expected["author"].as_str(),
+            expected["body"].as_str(),
+            expected["source_head"].as_str(),
+            expected["created"].as_i64(),
+            expected["state"].as_str(),
+            expected["updated"].as_i64(),
+        )
+        else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
         if !matches!(state, "pending" | "uncertain") {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let eligible: bool = tx.query_row(
-            "select exists(select 1 from watcher_outbox where id=? and author=? and state=? and updated=?)",
-            rusqlite::params![id, author, state, previous],
-            |row| row.get(0),
-        )?;
-        if !eligible {
+        let matches = |updated: i64| -> rusqlite::Result<bool> {
+            tx.query_row(
+                "select exists(select 1 from watcher_outbox where id=? and repo=? and num=? and author=? and body=? and source_head=? and created=? and state=? and updated=?)",
+                rusqlite::params![id, repo, number, author, body, head, created, state, updated],
+                |row| row.get(0),
+            )
+        };
+        if !matches(previous)? {
             return Ok(false);
         }
         let at = at.max(previous);
@@ -1865,12 +1884,7 @@ impl Db {
             "update watcher_outbox set updated=? where id=? and author=? and state=? and updated=?",
             rusqlite::params![at, id, author, state, previous],
         )?;
-        let persisted: bool = tx.query_row(
-            "select exists(select 1 from watcher_outbox where id=? and author=? and state=? and updated=?)",
-            rusqlite::params![id, author, state, at],
-            |row| row.get(0),
-        )?;
-        if changed != 1 || !persisted {
+        if changed != 1 || !matches(at)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -3741,24 +3755,37 @@ mod watcher_outbox_tests {
         for state in ["pending", "uncertain"] {
             let db = Db::mem();
             db.0.lock().unwrap().execute(
-                "insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('a','o/r',1,'owner','reply',?,1,1)",
+                "insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('a','o/r',1,'owner','reply',?,1,1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
                 [state],
             ).unwrap();
+            let snapshot = db.one("select * from watcher_outbox", vec![]).unwrap();
             for fault in [
                 "create trigger ignore_rotation before update on watcher_outbox begin select raise(ignore); end;",
                 "create trigger ignore_rotation after update on watcher_outbox when new.updated<>old.updated begin update watcher_outbox set updated=old.updated where id=new.id; end;",
+                "create trigger ignore_rotation after update on watcher_outbox when new.updated<>old.updated begin update watcher_outbox set body='replacement' where id=new.id; end;",
+                "create trigger ignore_rotation after update on watcher_outbox when new.updated<>old.updated begin update watcher_outbox set source_head='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' where id=new.id; end;",
             ] {
                 db.0.lock().unwrap().execute_batch(fault).unwrap();
-                assert!(db.rotate_watcher_reply("a", "owner", state, 1, 20).is_err());
-                assert_eq!(db.one("select * from watcher_outbox", vec![]).unwrap()["updated"], 1);
+                assert!(db.rotate_watcher_reply(&snapshot, 20).is_err());
+                assert_eq!(db.one("select * from watcher_outbox", vec![]).unwrap(), snapshot);
                 db.run("drop trigger ignore_rotation", vec![]);
             }
-            assert!(!db.rotate_watcher_reply("a", "other", state, 1, 20).unwrap());
-            assert!(db.rotate_watcher_reply("a", "owner", state, 1, 20).unwrap());
-            assert!(!db.rotate_watcher_reply("a", "owner", state, 1, 30).unwrap());
-            assert!(db
-                .rotate_watcher_reply("a", "owner", state, 20, 10)
-                .unwrap());
+            for (key, value) in [
+                ("author", json!("other")),
+                ("body", json!("replacement")),
+                ("repo", json!("other/r")),
+                ("num", json!(2)),
+                ("source_head", json!("b".repeat(40))),
+                ("created", json!(2)),
+            ] {
+                let mut stale = snapshot.clone();
+                stale[key] = value;
+                assert!(!db.rotate_watcher_reply(&stale, 20).unwrap());
+            }
+            assert!(db.rotate_watcher_reply(&snapshot, 20).unwrap());
+            assert!(!db.rotate_watcher_reply(&snapshot, 30).unwrap());
+            let current = db.one("select * from watcher_outbox", vec![]).unwrap();
+            assert!(db.rotate_watcher_reply(&current, 10).unwrap());
             let row = db.one("select * from watcher_outbox", vec![]).unwrap();
             assert_eq!(row["updated"], 20);
             assert_eq!(row["state"], state);
@@ -3768,9 +3795,7 @@ mod watcher_outbox_tests {
                 "sent"
             };
             assert!(db.finish_watcher_reply("a", target).unwrap());
-            assert!(!db
-                .rotate_watcher_reply("a", "owner", state, 20, 40)
-                .unwrap());
+            assert!(!db.rotate_watcher_reply(&row, 40).unwrap());
         }
     }
 
