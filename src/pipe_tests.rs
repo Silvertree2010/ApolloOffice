@@ -937,17 +937,27 @@ mod t {
     fn review_publication_requires_original_open_pr_and_exact_head(){
         let source="a".repeat(40);
         let candidate="b".repeat(40);
-        let mut pr=json!({"state":"open","head":{"repo":{"full_name":"o/r"},"ref":"fix","sha":source}});
-        assert!(review_publish_target_matches(&pr,"o/r","fix",&source,&candidate));
+        let mut pr=json!({"number":7,"state":"open","base":{"repo":{"full_name":"upstream/r"}},"head":{"repo":{"full_name":"o/r"},"ref":"fix","sha":source}});
+        assert!(review_publish_target_matches(&pr,"upstream/r",7,"o/r","fix",&source,&candidate));
         pr["head"]["sha"]=json!(candidate);
-        assert!(review_publish_target_matches(&pr,"o/r","fix",&source,&candidate));
+        assert!(review_publish_target_matches(&pr,"upstream/r",7,"o/r","fix",&source,&candidate));
+        for wrong in [json!(8),json!("7"),Value::Null,json!(0)] {
+            let mut changed=pr.clone();
+            changed["number"]=wrong;
+            assert!(!review_publish_target_matches(&changed,"upstream/r",7,"o/r","fix",&source,&candidate));
+        }
+        assert!(!review_publish_target_matches(&pr,"other/r",7,"o/r","fix",&source,&candidate));
+        let mut missing=pr.clone();
+        missing["base"]["repo"]=Value::Null;
+        assert!(!review_publish_target_matches(&missing,"upstream/r",7,"o/r","fix",&source,&candidate));
+        assert!(!review_publish_target_matches(&pr,"upstream/r",0,"o/r","fix",&source,&candidate));
         pr["head"]["sha"]=json!("c".repeat(40));
-        assert!(!review_publish_target_matches(&pr,"o/r","fix",&source,&candidate));
+        assert!(!review_publish_target_matches(&pr,"upstream/r",7,"o/r","fix",&source,&candidate));
         pr["head"]["sha"]=json!(source);
-        assert!(!review_publish_target_matches(&pr,"other/r","fix",&source,&candidate));
-        assert!(!review_publish_target_matches(&pr,"o/r","other",&source,&candidate));
+        assert!(!review_publish_target_matches(&pr,"upstream/r",7,"other/r","fix",&source,&candidate));
+        assert!(!review_publish_target_matches(&pr,"upstream/r",7,"o/r","other",&source,&candidate));
         pr["state"]=json!("closed");
-        assert!(!review_publish_target_matches(&pr,"o/r","fix",&source,&candidate));
+        assert!(!review_publish_target_matches(&pr,"upstream/r",7,"o/r","fix",&source,&candidate));
     }
 
     #[test]

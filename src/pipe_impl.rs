@@ -743,8 +743,10 @@ fn check_review_checkout(j:&Job,actual:&str)->R<()>{
     Ok(())
 }
 
-fn review_publish_target_matches(pr:&Value,repo:&str,branch:&str,source:&str,candidate:&str)->bool{
-    pr["state"]=="open" && pr["head"]["repo"]["full_name"].as_str()==Some(repo)
+fn review_publish_target_matches(pr:&Value, target_repo:&str, number:i64, source_repo:&str, branch:&str, source:&str, candidate:&str)->bool{
+    number > 0 && pr["number"].as_i64()==Some(number)
+        && pr["base"]["repo"]["full_name"].as_str().is_some_and(|name|name.eq_ignore_ascii_case(target_repo))
+        && pr["state"]=="open" && pr["head"]["repo"]["full_name"].as_str()==Some(source_repo)
         && pr["head"]["ref"].as_str()==Some(branch)
         && crate::db::valid_git_sha(source) && crate::db::valid_git_sha(candidate)
         && pr["head"]["sha"].as_str().is_some_and(|sha|sha==source || sha==candidate)
@@ -4066,7 +4068,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         let number=j.pr.filter(|n|*n>0).ok_or_else(||X::Drop("PR operation has no original PR number".into()))?;
         let remote=ghj(&["api",&format!("repos/{}/pulls/{number}",j.repo)],60).await.map_err(X::E)?;
         rebase_base_matches(j, remote["base"]["ref"].as_str().unwrap_or(""), remote["base"]["sha"].as_str().unwrap_or(""))?;
-        if !review_publish_target_matches(&remote,&hr,&br,source,&sha)
+        if !review_publish_target_matches(&remote,&j.repo,number,&hr,&br,source,&sha)
             || remote["head"]["sha"].as_str()!=rem.as_deref(){
             return drop("PR operation publication target changed; no push; manual review required");
         }
