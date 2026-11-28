@@ -723,6 +723,25 @@ mod t {
     }
 
     #[test]
+    fn ci_snapshot_requires_exact_head_and_tree_across_attempts() {
+        let head = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let moved = "c".repeat(40);
+        let expected = parse_ci_snapshot(&format!("{head}\n{tree}")).unwrap();
+        assert!(require_ci_snapshot(&expected, &expected).is_ok());
+        assert!(require_ci_snapshot(&expected, &(moved.clone(), tree.clone())).is_err());
+        assert!(require_ci_snapshot(&expected, &(head.clone(), moved)).is_err());
+        for invalid in [
+            head.clone(),
+            format!("{head}\ninvalid"),
+            format!("{head}\n{tree}\n{head}"),
+            String::new(),
+        ] {
+            assert!(parse_ci_snapshot(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn publication_refspec_requires_recorded_and_imported_tree_identity() {
         let sha = "a".repeat(40);
         let tree = "b".repeat(40);
