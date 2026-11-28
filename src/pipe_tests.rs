@@ -728,6 +728,7 @@ mod t {
         let original = json!({"ci_tree":"a".repeat(40),"ci_verified_at":1});
         let id = db.jnew("o/r",1,"review","PR","url","ci","test",original.clone(),Some(1),-1.0);
         let mut job = db.jg(id).unwrap();
+        let previous = ci_job_data_raw(&db, &job).unwrap();
         job.d["ci_tree"] = Value::Null;
         job.d["ci_verified_at"] = Value::Null;
         for trigger in [
@@ -737,22 +738,30 @@ mod t {
             "create trigger fault after update of d on jobs begin insert into kv(k,v) values('kill:' || new.id,'true'); end;",
         ] {
             db.0.lock().unwrap().execute_batch(trigger).unwrap();
-            assert!(persist_ci_job_data(&db, &job).is_err());
+            assert!(persist_ci_job_data(&db, &job, &previous).is_err());
             let saved = db.jg(id).unwrap();
             assert_eq!(saved.d, original);
             assert!(!cancellation_requested(&db, id).unwrap());
             db.run("drop trigger fault", pa![]);
         }
-        persist_ci_job_data(&db, &job).unwrap();
+        persist_ci_job_data(&db, &job, &previous).unwrap();
         assert_eq!(db.jg(id).unwrap().d, job.d);
         let cleared = job.d.clone();
+        let current = ci_job_data_raw(&db, &job).unwrap();
         job.d["ci_tree"] = json!("b".repeat(40));
         job.d["ci_verified_at"] = json!(2);
         db.run("update jobs set st='drop' where id=?", pa![id]);
-        assert!(persist_ci_job_data(&db, &job).is_err());
+        assert!(persist_ci_job_data(&db, &job, &current).is_err());
         assert_eq!(db.jg(id).unwrap().d, cleared);
         db.run("update jobs set st='ci' where id=?", pa![id]);
-        persist_ci_job_data(&db, &job).unwrap();
+        assert!(persist_ci_job_data(&db, &job, &previous).is_err());
+        assert_eq!(db.jg(id).unwrap().d, cleared);
+        db.run("update jobs set d=json_set(d,'$.concurrent',json('true')) where id=?", pa![id]);
+        assert!(persist_ci_job_data(&db, &job, &current).is_err());
+        assert_eq!(db.jg(id).unwrap().d["concurrent"], true);
+        let latest = ci_job_data_raw(&db, &job).unwrap();
+        job.d["concurrent"] = json!(true);
+        persist_ci_job_data(&db, &job, &latest).unwrap();
         assert_eq!(db.jg(id).unwrap().d, job.d);
     }
 
