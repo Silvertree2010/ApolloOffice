@@ -723,6 +723,30 @@ mod t {
     }
 
     #[test]
+    fn publication_refspec_requires_recorded_and_imported_tree_identity() {
+        let sha = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let other = "c".repeat(40);
+        let mut job = Job::of(json!({"kind":"review","d":{
+            "ci_tree":tree,"publish_tree":tree,"ci_verified_at":100
+        }}));
+        assert_eq!(
+            tested_publication_refspec(&job, &sha, &tree, "fix/1").unwrap(),
+            format!("{sha}:refs/heads/fix/1")
+        );
+        assert!(tested_publication_refspec(&job, &sha, &other, "fix/1").is_err());
+        assert!(tested_publication_refspec(&job, "refs/ao/push/1", &tree, "fix/1").is_err());
+        for key in ["ci_tree", "publish_tree", "ci_verified_at"] {
+            let old = job.d[key].clone();
+            job.d[key] = Value::Null;
+            assert!(tested_publication_refspec(&job, &sha, &tree, "fix/1").is_err());
+            job.d[key] = old;
+        }
+        job.d["ci_verified_at"] = json!(0);
+        assert!(tested_publication_refspec(&job, &sha, &tree, "fix/1").is_err());
+    }
+
+    #[test]
     fn actual_git_lease_rejects_branch_created_or_changed_after_observation(){
         let root=std::env::temp_dir().join(format!("apollo-lease-{}",hex::encode(rand::random::<[u8;8]>())));
         std::fs::create_dir_all(&root).unwrap();

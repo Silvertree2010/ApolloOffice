@@ -3812,6 +3812,20 @@ fn submit_branch_lease(kind: &str, branch: &str, remote: Option<&str>, candidate
     Ok(Some(format!("--force-with-lease=refs/heads/{branch}:")))
 }
 
+// Match the recorded CI tree and the actual imported candidate before a new
+// push. A commit amend/squash may change the OID, but not the tested tree.
+fn tested_publication_refspec(j: &Job, candidate: &str, tree: &str, branch: &str) -> R<String> {
+    if !crate::db::valid_git_sha(candidate)
+        || !crate::db::valid_git_sha(tree)
+        || j.d["ci_tree"].as_str() != Some(tree)
+        || j.d["publish_tree"].as_str() != Some(tree)
+        || !j.d["ci_verified_at"].as_i64().is_some_and(|at| at > 0)
+    {
+        return drop("Publication tree differs from recorded CI evidence or evidence missing; no push; fresh validation required");
+    }
+    Ok(format!("{candidate}:refs/heads/{branch}"))
+}
+
 // Never retry a possibly accepted write with a newly constructed candidate.
 fn confirm_submit_push(candidate: &str, observed: &str, receipt: R<String>) -> R<()> {
     if candidate == observed && crate::db::valid_git_sha(candidate) {
@@ -4078,10 +4092,19 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     // Keep this exact candidate and reconcile by read-only queries before
     // allowing any further publication or stage retry.
     let push_result = if let Some(fo) = submit_branch_lease(&j.kind,&br,rem.as_deref(),&sha,&j.s("old"))? {
+        let imported_tree = lok(
+            a,
+            &j.repo,
+            &["rev-parse", &format!("{sha}^{{tree}}")],
+            false,
+            60,
+        ).await?;
+        let refspec = tested_publication_refspec(j, &sha, &imported_tree, &br)?;
+        kill(a, j)?;
         lok(
             a,
             &j.repo,
-            &["push", "-q", &fo, &url, &format!("{pr}:refs/heads/{br}")],
+            &["push", "-q", &fo, &url, &refspec],
             true,
             600,
         )
