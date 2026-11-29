@@ -229,8 +229,21 @@ fn reconcile_open_pr_updates(
 
 /// Complete lightweight inventory for Hunter. Do not use capped CLI lists.
 pub async fn open_pr_summaries(repo: &str) -> Result<Vec<Value>, String> {
+    open_pr_summaries_with(repo, |endpoint| async move { apip(&endpoint).await }).await
+}
+
+pub(crate) async fn open_pr_summaries_with<F, Fut>(
+    repo: &str,
+    mut fetch: F,
+) -> Result<Vec<Value>, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
     let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
-    reconcile_open_pr_summaries(apip(&endpoint).await?, apip(&endpoint).await?)
+    let before = fetch(endpoint.clone()).await?;
+    let after = fetch(endpoint).await?;
+    reconcile_open_pr_summaries(before, after)
 }
 
 fn reconcile_open_pr_summaries(
@@ -242,7 +255,7 @@ fn reconcile_open_pr_summaries(
     before.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
     after.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
     if before != after {
-        return Err("Hunter PR summary inventory changed during scan".into());
+        return Err("PR summary inventory changed during scan".into());
     }
     Ok(after)
 }

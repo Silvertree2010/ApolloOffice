@@ -92,26 +92,6 @@ fn has_related_pr(prs: &[Value], number: i64) -> bool {
         .any(|pr| crate::steward::issue_refs(pr).contains(&issue))
 }
 
-// The manual recovery query requests number, title and body explicitly.
-// A malformed or duplicated entry is not evidence that no related PR exists.
-fn manual_pr_inventory(prs: &Value) -> Result<&[Value], &'static str> {
-    let list = prs.as_array().ok_or("Resposta de PRs inválida")?;
-    if list.len() >= 200 {
-        return Err("Lista de PRs truncada; recuperação bloqueada");
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for pr in list {
-        let number = pr["number"]
-            .as_i64()
-            .filter(|n| *n > 0)
-            .ok_or("Resposta de PRs inválida")?;
-        if !seen.insert(number) || !pr["title"].is_string() || !pr["body"].is_string() {
-            return Err("Resposta de PRs inválida");
-        }
-    }
-    Ok(list)
-}
-
 /// Atualiza a cache do HEAD remoto sem apagar marcadores CI válidos.
 fn validate_default_head(head: &Value) -> Result<(), String> {
     let sha = head["s"].as_str().ok_or("HEAD remoto sem SHA")?;
@@ -128,13 +108,23 @@ async fn recovery_remote(args: Vec<String>, timeout: u64) -> Result<Value, Strin
 
 /// Só recoloca uma issue após confirmar o estado do GitHub e o HEAD real.
 pub async fn retry_manual(a: &Ax, id: i64) -> Result<bool, String> {
-    retry_manual_with(a, id, recovery_remote).await
+    retry_manual_with(a, id, recovery_remote, |repo| async move {
+        crate::gh::open_pr_summaries(&repo).await
+    })
+    .await
 }
 
-async fn retry_manual_with<F, Fut>(a: &Ax, id: i64, mut remote: F) -> Result<bool, String>
+async fn retry_manual_with<F, Fut, I, InventoryFut>(
+    a: &Ax,
+    id: i64,
+    mut remote: F,
+    inventory: I,
+) -> Result<bool, String>
 where
     F: FnMut(Vec<String>, u64) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
+    I: FnOnce(String) -> InventoryFut,
+    InventoryFut: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
     let (job, snapshot) =
         recovery_job(a, id).ok_or("Trabalho inexistente ou metadados inválidos")?;
@@ -147,26 +137,8 @@ where
         if !open_issue(&issue, job.num) {
             return Err("Issue já não está aberta no GitHub".into());
         }
-        let prs = remote(
-            [
-                "pr",
-                "list",
-                "-R",
-                &job.repo,
-                "--state",
-                "open",
-                "--limit",
-                "200",
-                "--json",
-                "number,title,body",
-            ]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect(),
-            90,
-        )
-        .await?;
-        let list = manual_pr_inventory(&prs)?;
+        let prs = inventory(job.repo.clone()).await?;
+        let list = prs.as_slice();
         if has_related_pr(list, job.num) {
             return Err("Já existe uma PR aberta para esta issue".into());
         }
@@ -781,20 +753,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_recovery_rejects_incomplete_pr_inventory() {
-        let valid = json!({"number":123,"title":"Unrelated","body":""});
-        for (prs, expected) in [
-            (json!([null]), false),
-            (json!([{"number":123,"title":"Unrelated"}]), false),
+    async fn manual_recovery_requires_complete_stable_paginated_inventory() {
+        let row = |n| json!({"number":n,"state":"open","title":"Unrelated","body":""});
+        let valid = vec![row(123)];
+        let large: Vec<Value> = (100..=1100).map(row).collect();
+        let mut related = large.clone();
+        related[1000]["title"] = json!("Fixes #42");
+        let mut drift = large.clone();
+        drift[1000]["body"] = json!("Changed");
+        let mut missing = row(123);
+        missing.as_object_mut().unwrap().remove("body");
+        for (before, after, expected) in [
+            (vec![Value::Null], Ok(valid.clone()), false),
+            (vec![missing], Ok(valid.clone()), false),
+            (vec![row(0)], Ok(valid.clone()), false),
+            (vec![row(123), row(123)], Ok(valid.clone()), false),
+            (large.clone(), Ok(drift), false),
+            (large.clone(), Err("last page failed".to_string()), false),
+            (related.clone(), Ok(related), false),
+            (large.clone(), Ok(large), true),
             (
-                json!([{"number":123,"title":"Unrelated","body":null}]),
-                false,
+                vec![json!({"number":123,"state":"open","title":"Unrelated","body":null})],
+                Ok(vec![
+                    json!({"number":123,"state":"open","title":"Unrelated","body":null}),
+                ]),
+                true,
             ),
-            (json!([{"number":0,"title":"Unrelated","body":""}]), false),
-            (json!([valid.clone(), valid.clone()]), false),
-            (json!(vec![valid.clone(); 200]), false),
-            (json!([{"number":123,"title":"Fixes #42","body":""}]), false),
-            (json!([valid]), true),
         ] {
             let a = setup();
             let id = dropped(&a, "machine kept failing: timed out", json!({}));
@@ -803,28 +787,37 @@ mod tests {
             let mut calls = 0;
             let remote = |args: Vec<String>, _: u64| {
                 calls += 1;
-                let response = match args[0].as_str() {
-                    "api" if args[1] == "repos/org/repo/issues/42" => {
-                        json!({"number":42,"state":"open"})
-                    }
-                    "pr" => prs.clone(),
-                    "api" if args[1] == "repos/org/repo/commits/HEAD" => {
-                        json!({"s":"a".repeat(40)})
-                    }
+                let response = match args[1].as_str() {
+                    "repos/org/repo/issues/42" => json!({"number":42,"state":"open"}),
+                    "repos/org/repo/commits/HEAD" => json!({"s":"a".repeat(40)}),
                     _ => panic!("unexpected fixture request: {args:?}"),
                 };
                 std::future::ready(Ok(response))
             };
-            let result = retry_manual_with(&a, id, remote).await;
+            let reads = std::cell::Cell::new(0);
+            let inventory = |repo: String| {
+                let reads = &reads;
+                async move {
+                    crate::gh::open_pr_summaries_with(&repo, |endpoint| {
+                        assert_eq!(endpoint,
+                            "repos/org/repo/pulls?state=open&sort=created&direction=asc&per_page=100");
+                        let n = reads.get();
+                        reads.set(n + 1);
+                        std::future::ready(if n == 0 { Ok(before.clone()) } else { after.clone() })
+                    }).await
+                }
+            };
+            let result = retry_manual_with(&a, id, remote, inventory).await;
             let job = a.db.jg(id).unwrap();
+            assert_eq!(reads.get(), 2);
             if expected {
                 assert_eq!(result, Ok(true));
-                assert_eq!(calls, 3);
+                assert_eq!(calls, 2);
                 assert_eq!(job.st, "ready");
                 assert!(a.db.kg(&kill).is_null());
             } else {
                 assert!(result.is_err());
-                assert_eq!(calls, 2);
+                assert_eq!(calls, 1);
                 assert_eq!(job.st, "drop");
                 assert_eq!(a.db.kg(&kill), true);
                 assert!(job.d["drop_history"].is_null());
@@ -1122,7 +1115,6 @@ mod tests {
                             }
                             json!({"number":42,"state":"open"})
                         }
-                        "pr" => json!([]),
                         "api" if args[1] == "repos/org/repo/commits/HEAD" => {
                             if mutation == "newer_head" {
                                 let newer = crate::gh::begin_head_observation(&a, "org/repo");
@@ -1144,8 +1136,12 @@ mod tests {
                     scan_with(&a, "org/repo", &[], remote).await;
                     assert_eq!(calls, 1);
                 } else {
-                    assert_eq!(retry_manual_with(&a, id, remote).await.unwrap(), accepted);
-                    assert_eq!(calls, 3);
+                    let inventory = |_| std::future::ready(Ok(vec![]));
+                    assert_eq!(
+                        retry_manual_with(&a, id, remote, inventory).await.unwrap(),
+                        accepted
+                    );
+                    assert_eq!(calls, 2);
                 }
                 let job = a.db.jg(id).unwrap();
                 let expected_head = match (automatic, mutation) {
