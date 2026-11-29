@@ -187,6 +187,26 @@ def scenario(source_binary, submit=False):
                 with closing(db_connection(root)) as db:
                     assert db.execute("select * from jobs order by id").fetchall() == before_jobs
             print("Steward daemon: changed HEAD and unavailable inventory rejected before reservation or mutation", flush=True)
+            # A complete inventory is insufficient when its durable report
+            # cannot commit. The same eligible fixture must fail closed.
+            with closing(db_connection(root)) as db, db:
+                db.execute("delete from kv where k=?", (scan_error,))
+                db.execute("""create trigger fixture_report_failure before insert on kv
+                              when new.k='steward:o/r'
+                              begin select raise(abort,'fixture report failure'); end""")
+            (root / "stage").write_text("report-failure")
+            with running(binary, root, env) as process:
+                wait_for(root, process, lambda: "fixture report failure" in
+                         (read_value(root, scan_error) or {}).get("error", ""),
+                         "report persistence rollback")
+            assert read_value(root, KEY) is None
+            assert read_value(root, "steward:o/r") is None
+            assert not list(root.glob("report-failure-mutation-*"))
+            with closing(db_connection(root)) as db, db:
+                assert db.execute("select * from jobs order by id").fetchall() == before_jobs
+                db.execute("drop trigger fixture_report_failure")
+            print("F04: daemon report failure diagnosed; no routing, reservation or PUT", flush=True)
+
             # Positive control: same opted-in fixture must now reach the
             # original ambiguous PUT when the complete inventory is restored.
             (root / "stage").write_text("submit")

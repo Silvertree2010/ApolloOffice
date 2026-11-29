@@ -152,6 +152,51 @@ class WatcherSqlCrashTests(unittest.TestCase):
                 self.assertEqual(self.state(db), (1, 1, 1, "done", 0, "t"))
                 self.assertFalse(enqueue(db))
 
+    def test_busy_writer_preserves_pending_work_until_reopen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_db(directory)
+            with closing(connect(path)) as holder, closing(connect(path)) as contender:
+                holder.execute("BEGIN IMMEDIATE")
+                contender.execute("PRAGMA busy_timeout=0")
+                with self.assertRaises(sqlite3.OperationalError) as failure:
+                    enqueue(contender)
+                self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                self.assertFalse(contender.in_transaction)
+                self.assertEqual(self.state(contender), (0, 0, 0, "received", 1, None))
+                holder.rollback()
+            with closing(connect(path)) as db:
+                self.assertTrue(enqueue(db))
+                self.assertEqual(self.state(db), (1, 1, 1, "done", 0, "t"))
+                self.assertFalse(enqueue(db))
+
+    def test_full_database_rolls_back_job_and_outbox_before_reopen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_db(directory)
+            with closing(connect(path)) as db:
+                # Bound this disposable database, not the host filesystem.
+                # Force allocation after job/outbox writes, during acknowledgement.
+                db.execute("create table capacity_fixture(payload blob)")
+                db.execute("""create trigger capacity_fault after insert on cm
+                              begin insert into capacity_fixture values(zeroblob(4194304)); end""")
+                pages = db.execute("PRAGMA page_count").fetchone()[0]
+                limit = pages + 16
+                self.assertEqual(db.execute(f"PRAGMA max_page_count={limit}").fetchone()[0], limit)
+                with self.assertRaises(sqlite3.DatabaseError) as failure:
+                    enqueue(db)
+                self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                # SQLite may roll back automatically on FULL; explicitly roll
+                # back any still-open transaction before verifying persisted state.
+                if db.in_transaction:
+                    db.rollback()
+                self.assertEqual(self.state(db), (0, 0, 0, "received", 1, None))
+                self.assertEqual(db.execute("select count(*) from capacity_fixture").fetchone(), (0,))
+            with closing(connect(path)) as db:
+                self.assertEqual(self.state(db), (0, 0, 0, "received", 1, None))
+                db.execute("drop trigger capacity_fault")
+                self.assertTrue(enqueue(db))
+                self.assertEqual(self.state(db), (1, 1, 1, "done", 0, "t"))
+                self.assertFalse(enqueue(db))
+
     def test_commit_survives_exit_and_replay_does_not_enqueue(self):
         with tempfile.TemporaryDirectory() as directory:
             path = self.make_db(directory)
