@@ -38,6 +38,11 @@ def provider(name):
     else:
         return 98
     (root / f"{stage}-{name}-{role}").touch()
+    if stage == "fallback":
+        # Observe the durable admission while the real provider call is live.
+        rows = query(root, "select v from kv where k=?", (f"provider:cooldown:{name}",))
+        record = json.loads(rows[0][0]) if rows else None
+        (root / f"fallback-{name}-{role}-probe.json").write_text(json.dumps(record))
     if name == "cc":
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
                           "result": json.dumps(result), "usage": {}}), flush=True)
@@ -154,8 +159,33 @@ def scenario(source_binary, primary, alternate, free_first=False):
                 assert query(root, "select v from kv where k=?", (f"provider:cooldown:{primary}",)) == [(cooldown,)]
                 assert not list(root.glob("post-*"))
                 print(f"F06 Codex process: {stage} rejected before admission or acknowledgement", flush=True)
+        # The previous process may have died during a recovery probe. A
+        # live lease must block another inference even after daemon restart.
+        at = int(time.time() * 1000)
+        old_ticket = "a" * 32
+        recovery_key = f"provider:cooldown:{alternate}"
+        recovery = {"kind": "network", "at": at - 120_000, "count": 1,
+                    "until": at - 60_000, "probe_ticket": old_ticket,
+                    "probe_until": at + 3_600_000}
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+                       (recovery_key, json.dumps(recovery)))
+        no_dispatch("probe-active")
+        assert json.loads(query(root, "select v from kv where k=?", (recovery_key,))[0][0]) == recovery
+        # Advance only the fixture lease deadline; do not delete the cooldown
+        # or bypass actual production probe admission.
+        recovery["probe_until"] = at - 1
+        with closing(db_connection(root)) as db, db:
+            db.execute("update kv set v=? where k=?", (json.dumps(recovery), recovery_key))
         run_stage(binary, root, env, "fallback",
                   lambda: query(root, "select state from watcher_inbox") == [("done",)])
+        guard_probe = json.loads((root / f"fallback-{alternate}-guard-probe.json").read_text())
+        assert guard_probe["kind"] == "network" and guard_probe["until"] == recovery["until"]
+        assert len(guard_probe["probe_ticket"]) == 32 and guard_probe["probe_ticket"] != old_ticket
+        assert guard_probe["probe_until"] > at
+        assert json.loads((root / f"fallback-{alternate}-watcher-probe.json").read_text()) is None
+        assert query(root, "select v from kv where k=?", (recovery_key,)) == []
+        print(f"F06 provider recovery: {alternate} live lease survived restart; expired lease replaced and healthy probe cleared", flush=True)
         assert len(list(root.glob(f"fallback-call-{alternate}-*"))) == 2
         assert not list(root.glob(f"fallback-call-{primary}-*"))
         assert (root / f"fallback-{alternate}-guard").exists()
