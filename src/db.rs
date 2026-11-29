@@ -1100,16 +1100,24 @@ impl Db {
         }
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let editable: bool = tx.query_row(
-            "select exists(select 1 from jobs where id=? and st='ready' and kind='fix'
-            and coalesce(json_extract(d,'$.rs'),0)=0 and coalesce(json_extract(d,'$.rp'),0)=0)",
+        let (data, retry_after, retry_reason, admitted_at): (String, i64, String, i64) = tx
+            .query_row(
+                "select j.d,coalesce(s.retry_after,0),coalesce(s.retry_reason,''),coalesce(s.admitted_at,0)
+                 from jobs j left join job_schedule s on s.job=j.id
+                 where j.id=? and j.st='ready' and j.kind='fix'
+                 and coalesce(json_extract(j.d,'$.rs'),0)=0 and coalesce(json_extract(j.d,'$.rp'),0)=0",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        tx.execute("delete from job_dependencies where job=?", [id])?;
+        let remaining: i64 = tx.query_row(
+            "select count(*) from job_dependencies where job=?",
             [id],
             |r| r.get(0),
         )?;
-        if !editable {
+        if remaining != 0 {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        tx.execute("delete from job_dependencies where job=?", [id])?;
         for dependency in dependencies {
             let exists: bool = tx.query_row("select exists(select 1 from jobs where id=? and kind in ('fix','review','rebase') and st<>'drop')",[dependency],|r|r.get(0))?;
             let cycle: bool = tx.query_row("with recursive ancestors(id) as (
@@ -1118,13 +1126,45 @@ impl Db {
             if !exists || cycle {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            tx.execute(
+            if tx.execute(
                 "insert into job_dependencies(job,prerequisite) values(?,?)",
                 rusqlite::params![id, dependency],
-            )?;
+            )? != 1
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         }
-        tx.execute("insert into job_schedule(job,manual_priority) values(?,?) on conflict(job) do update set manual_priority=excluded.manual_priority",
-            rusqlite::params![id,priority])?;
+        if tx.execute("insert into job_schedule(job,manual_priority) values(?,?) on conflict(job) do update set manual_priority=excluded.manual_priority",
+            rusqlite::params![id,priority])? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let actual = {
+            let mut stmt = tx.prepare(
+                "select prerequisite from job_dependencies where job=? order by prerequisite",
+            )?;
+            let rows = stmt.query_map([id], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut expected = dependencies.to_vec();
+        expected.sort_unstable();
+        let retained: bool = tx.query_row(
+            "with recursive ancestors(id) as (
+                select prerequisite from job_dependencies where job=?1
+                union select d.prerequisite from job_dependencies d join ancestors a on d.job=a.id
+             ) select exists(select 1 from jobs j join job_schedule s on s.job=j.id
+                where j.id=?1 and j.st='ready' and j.kind='fix' and j.d=?2
+                and s.manual_priority is ?3 and s.retry_after=?4
+                and s.retry_reason=?5 and s.admitted_at=?6)
+             and not exists(select 1 from ancestors where id=?1)
+             and not exists(select 1 from job_dependencies dep where dep.job=?1
+                and not exists(select 1 from jobs j where j.id=dep.prerequisite
+                    and j.kind in ('fix','review','rebase') and j.st<>'drop'))",
+            rusqlite::params![id, data, priority, retry_after, retry_reason, admitted_at],
+            |r| r.get(0),
+        )?;
+        if actual != expected || !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.commit()?;
         crate::app::chg();
         Ok(())
@@ -3006,6 +3046,60 @@ mod schedule_tests {
         assert!(db.set_job_schedule(second, Some(7), &[]).is_err());
         assert_eq!(db.n("select count(*) from job_dependencies", vec![]), 1);
     }
+    #[test]
+    fn schedule_changes_require_exact_dependencies_and_preserve_retry() {
+        let db = Db::mem();
+        let first = job(&db, 1);
+        let second = job(&db, 2);
+        let target = job(&db, 3);
+        db.set_job_schedule(target, Some(1), &[first]).unwrap();
+        db.run(
+            "update job_schedule set retry_after=12345,retry_reason='offline',admitted_at=42 where job=?",
+            crate::pa![target],
+        );
+        let original = db.one("select * from job_schedule where job=?", crate::pa![target]);
+        let edges = || {
+            db.all(
+                "select prerequisite from job_dependencies where job=? order by prerequisite",
+                crate::pa![target],
+            )
+        };
+        let old_edges = edges();
+        for fault in [
+            "create trigger schedule_fault before delete on job_dependencies begin select raise(ignore); end;",
+            "create trigger schedule_fault before insert on job_dependencies begin select raise(ignore); end;",
+            "create trigger schedule_fault after update on job_schedule begin delete from job_dependencies where job=new.job; end;",
+            "create trigger schedule_fault after update on job_schedule begin update job_schedule set retry_after=0 where job=new.job; end;",
+            "create trigger schedule_fault after update on job_schedule begin update jobs set st='drop' where id in (select prerequisite from job_dependencies where job=new.job); end;",
+            "create trigger schedule_fault after update on job_schedule begin insert into job_dependencies(job,prerequisite) select prerequisite,new.job from job_dependencies where job=new.job; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(db.set_job_schedule(target, Some(2), &[second]).is_err());
+            assert_eq!(edges(), old_edges);
+            assert_eq!(
+                db.one("select * from job_schedule where job=?", crate::pa![target]),
+                original
+            );
+            assert_eq!(db.jg(second).unwrap().st, "ready");
+            assert_eq!(db.n("select count(*) from job_dependencies", vec![]), 1);
+            db.run("drop trigger schedule_fault", vec![]);
+        }
+        db.set_job_schedule(target, Some(2), &[second, first])
+            .unwrap();
+        assert_eq!(edges().len(), 2);
+        let row = db
+            .one("select * from job_schedule where job=?", crate::pa![target])
+            .unwrap();
+        assert_eq!(row["manual_priority"], 2);
+        assert_eq!(row["retry_after"], 12345);
+        assert_eq!(row["retry_reason"], "offline");
+        assert_eq!(row["admitted_at"], 42);
+        db.set_job_schedule(target, None, &[]).unwrap();
+        assert!(edges().is_empty());
+        assert!(!db.schedule_eligible(target, "o/r", 12344).unwrap());
+        assert!(db.schedule_eligible(target, "o/r", 12345).unwrap());
+    }
+
     #[test]
     fn host_retry_persists_deadline_without_changing_approval_or_dependencies() {
         let db = Db::mem();
