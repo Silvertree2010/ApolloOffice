@@ -34,6 +34,35 @@ def fake_gh():
     if args == ["api", "repos/o/r"]:
         print(json.dumps({"full_name": "o/r", "default_branch": "main", "permissions": {"push": True}}))
         return 0
+    phase = os.environ.get("WATCHER_PAGINATION_PHASE")
+    if phase:
+        endpoint = "repos/o/r/pulls?state=open&sort=created&direction=asc&per_page=100"
+        if args == ["api", "--paginate", "-H", "Accept: application/vnd.github+json", endpoint]:
+            # Each invocation represents the actual gh paginated JSON stream.
+            # Count requests before responding, including the failing scan.
+            previous = len(list(root.glob(f"pagination-{phase}-scan-*")))
+            (root / f"pagination-{phase}-scan-{uuid.uuid4().hex}").touch()
+            old = fixture["pr"]["updatedAt"]
+            rows = [{"number": n, "state": "open", "updated_at": old} for n in range(1, 1002)]
+            if phase == "drift" and previous % 2 == 1:
+                rows[-1]["updated_at"] = "2020-01-02T00:00:00Z"
+            for offset in range(0, len(rows), 100):
+                if phase == "page-failure" and previous % 2 == 1 and offset == 1000:
+                    print("fixture: last page failed", file=sys.stderr)
+                    return 1
+                print(json.dumps(rows[offset:offset + 100]))
+            return 0
+        if args[:2] == ["pr", "view"] and args[2:5] in (["1001", "-R", "o/r"], ["1002", "-R", "o/r"]):
+            number = int(args[2])
+            (root / f"pagination-{phase}-view-{number}-{uuid.uuid4().hex}").touch()
+            print(json.dumps(dict(fixture["pr"], number=number, url=f"https://github.com/o/r/pull/{number}")))
+            return 0
+        if "pr" in args and "list" in args and "--author" in args:
+            (root / f"pagination-{phase}-legacy-list-{uuid.uuid4().hex}").touch()
+            return 99
+        if any(arg in ("--method", "-X") for arg in args) or args[:2] == ["pr", "comment"]:
+            (root / f"pagination-{phase}-mutation-{uuid.uuid4().hex}").touch()
+            return 98
     if args[:2] == ["pr", "view"] and args[2:5] == ["1", "-R", "o/r"]:
         pr = fixture["pr"]
         if args[5:] in (["--json", "number,state,headRefOid"], ["--json", "state,headRefOid"]):
@@ -331,6 +360,77 @@ def scenario(source_binary, accepted, cursor_restart=False):
         print(f"Watcher restart: accepted={accepted}, cursor_restart={cursor_restart}, final={wanted}, POST attempts=1", flush=True)
 
 
+def pagination_scenario(source_binary):
+    # Exercise real aged-PR polling, not just the JSON normalizer. A PR
+    # beyond the old 1000 cap must be found; an absent PR still gets a
+    # direct observation, and a failed/inconsistent scan cannot skip either.
+    with tempfile.TemporaryDirectory(prefix="apollo-watcher-pagination-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        home = root / "home"
+        home.mkdir()
+        gh = root / "gh"
+        gh.write_text(f"#!{sys.executable}\nimport runpy,sys\nsys.argv.insert(1, '--fake-gh')\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n")
+        gh.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "WATCHER_FIXTURE": str(root),
+               "APOLLO_OFFICE_GH": str(gh), "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+               "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        old = "2020-01-01T00:00:00Z"
+        base = "b" * 40
+        pr = {"number": 1001, "state": "OPEN", "mergedAt": None, "updatedAt": old,
+              "title": "Fixture", "url": "https://github.com/o/r/pull/1001",
+              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "tester"},
+              "headRepository": {"name": "r"}, "baseRefName": "main", "baseRefOid": base,
+              "reviewDecision": "APPROVED", "headRefOid": HEAD}
+        (root / "fixture.json").write_text(json.dumps({"pr": pr}))
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"], env=env,
+                       cwd=root, check=True, capture_output=True, timeout=20)
+        with closing(db_connection(root)) as db, db:
+            roles = ("scout", "guard", "vet", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
+            db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('o/r',1,0,0,0)")
+            for number in (1001, 1002):
+                db.execute("insert into prs(repo,num,st,upd,d) values('o/r',?,'open',?,?)",
+                           (number, old, json.dumps({"seen": True, "comment_seen_at": old,
+                                                    "watcher_head": HEAD, "watcher_base_sha": base})))
+
+        def receipt(number):
+            with closing(db_connection(root)) as db:
+                row = db.execute("select v from kv where k=?", (f"ws:o/r#{number}",)).fetchone()
+                return json.loads(row[0]) if row else 0
+
+        for phase in ("stable", "page-failure", "drift"):
+            seed = int(time.time() * 1000) - 1000
+            with closing(db_connection(root)) as db, db:
+                for number in (1001, 1002):
+                    db.execute("insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+                               (f"ws:o/r#{number}", json.dumps(seed)))
+            with running(binary, root, {**env, "WATCHER_PAGINATION_PHASE": phase}) as process:
+                deadline = time.monotonic() + 45
+                while receipt(1002) <= seed:
+                    assert process.poll() is None, f"daemon exited during {phase}"
+                    if time.monotonic() > deadline:
+                        raise AssertionError(f"pagination scenario timed out: {phase}")
+                    time.sleep(0.1)
+            assert len(list(root.glob(f"pagination-{phase}-scan-*"))) >= 2, phase
+            assert list(root.glob(f"pagination-{phase}-view-1002-*")), phase
+            if phase == "stable":
+                assert receipt(1001) == seed, phase
+                assert not list(root.glob(f"pagination-{phase}-view-1001-*")), phase
+            else:
+                assert receipt(1001) > seed, phase
+                assert list(root.glob(f"pagination-{phase}-view-1001-*")), phase
+            assert not list(root.glob(f"pagination-{phase}-legacy-list-*")), phase
+            assert not list(root.glob(f"pagination-{phase}-mutation-*")), phase
+            with closing(db_connection(root)) as db:
+                assert db.execute("select num,st from prs order by num").fetchall() == [(1001, "open"), (1002, "open")]
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+            print(f"Watcher pagination: {phase}, PR 1001/1002 handled without truncation or mutation", flush=True)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake-gh":
         raise SystemExit(fake_gh())
@@ -340,3 +440,4 @@ if __name__ == "__main__":
     for accepted in (True, False):
         scenario(Path(sys.argv[1]).resolve(strict=True), accepted)
     scenario(Path(sys.argv[1]).resolve(strict=True), True, cursor_restart=True)
+    pagination_scenario(Path(sys.argv[1]).resolve(strict=True))
