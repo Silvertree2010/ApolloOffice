@@ -5972,11 +5972,33 @@ fn host_retry_delay(attempt: i64) -> i64 {
 // The final SQLite admission boundary rechecks the actual job state, retry
 // dependencies and all applicable CI holds. The reservation callback runs
 // only after commit while the database (and any HEAD proof) remains locked.
+// Count lane reservations which have not yet transitioned from ready, in
+// addition to the existing open PR, approval and active-fix inventory.
+fn admission_quota_snapshot(
+    tx: &rusqlite::Connection,
+    repo: &str,
+    reserved: &str,
+    day_start: i64,
+) -> rusqlite::Result<(i64, i64, i64, i64)> {
+    tx.query_row(
+        "select coalesce(maxo,3),coalesce(maxd,5),
+         (select count(*) from prs where repo=?1 and st='open') +
+         (select count(*) from jobs where repo=?1 and (st='approve' or
+           (kind='fix' and (st in ('repro','fix','ci','review','gate','submit') or
+             (st='ready' and id in (select value from json_each(?2))))))),
+         (select count(*) from prs where repo=?1 and t0>=?3)
+         from rp where full=?1",
+        rusqlite::params![repo, reserved, day_start],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    )
+}
+
 fn record_ci_admission(
     a: &Ax,
     repo: &str,
     suffix: &str,
     id: i64,
+    reserved: &[i64],
     reserve: impl FnOnce(),
 ) -> rusqlite::Result<bool> {
     let mut connection = a.db.0.lock().unwrap();
@@ -6025,6 +6047,18 @@ fn record_ci_admission(
     {
         return Ok(false);
     }
+    let reserved = json!(reserved).to_string();
+    let day_start = crate::db::day0();
+    let quota = if !pinned && kind == "fix" {
+        let snapshot = admission_quota_snapshot(&tx, repo, &reserved, day_start)?;
+        let (max_open, max_daily, open, daily) = snapshot;
+        if repo_limit_reached(open, daily, max_open, max_daily) {
+            return Ok(false);
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
     let rows = if pinned {
         Vec::new()
     } else {
@@ -6069,6 +6103,13 @@ fn record_ci_admission(
         )?;
         if !retained || !not_cancelled(&tx)? || (!pinned && ci_marker_rows(&tx, repo, suffix)? != rows) {
             return Err(rusqlite::Error::InvalidQuery);
+        }
+        if let Some(snapshot) = quota {
+            if admission_quota_snapshot(&tx, repo, &reserved, day_start)? != snapshot
+                || crate::db::day0() != day_start
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         }
         tx.commit()?;
         reserve();
@@ -6167,7 +6208,8 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     // Do not trust the earlier async pick decision. Persist admission and
     // reserve the in-memory lane while the final CI snapshot is stable.
     let suffix = hk(a, host);
-    match record_ci_admission(a, repo, &suffix, id, || {
+    let reserved = locked.iter().copied().collect::<Vec<_>>();
+    match record_ci_admission(a, repo, &suffix, id, &reserved, || {
         active.insert(claim);
         locked.insert(id);
     }) {
