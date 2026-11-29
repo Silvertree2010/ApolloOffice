@@ -94,20 +94,51 @@ fn owner_job_transition(
             }
         }
         d["ap"] = json!(true);
-        tx.execute(
+        let data = d.to_string();
+        let at = now();
+        let changed = tx.execute(
             "update jobs set st='submit',why='approved, submitting',d=?,t1=? where id=?",
-            rusqlite::params![d.to_string(), now(), id],
+            rusqlite::params![data, at, id],
         )?;
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and st='submit'
+             and why='approved, submitting' and d=?2 and t1=?3)",
+            rusqlite::params![id, data, at],
+            |row| row.get(0),
+        )?;
+        if changed != 1 || !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
     } else if st == "approve" || (!assigned && matches!(st.as_str(), "ready" | "vet" | "park")) {
-        tx.execute(
+        let at = now();
+        let changed = tx.execute(
             "update jobs set st='drop',why='dropped by the owner',t1=? where id=?",
-            rusqlite::params![now(), id],
+            rusqlite::params![at, id],
         )?;
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and st='drop'
+             and why='dropped by the owner' and d=?2 and t1=?3)",
+            rusqlite::params![id, raw, at],
+            |row| row.get(0),
+        )?;
+        if changed != 1 || !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
     } else if !matches!(st.as_str(), "done" | "drop") {
-        tx.execute(
+        let key = format!("kill:{id}");
+        let changed = tx.execute(
             "insert into kv(k,v) values(?,'true') on conflict(k) do update set v='true'",
-            [format!("kill:{id}")],
+            [&key],
         )?;
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from kv where k=?1 and v='true')
+             and exists(select 1 from jobs where id=?2 and st=?3 and d=?4)",
+            rusqlite::params![key, id, st, raw],
+            |row| row.get(0),
+        )?;
+        if changed != 1 || !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
     }
     tx.commit()?;
     crate::app::chg();
@@ -3094,6 +3125,53 @@ mod t {
         assert_eq!(db.jg(5).unwrap().d["pt"], "owner title");
         owner_job_transition(&db, 6, false, true, &json!({})).unwrap();
         assert_eq!(db.jg(6).unwrap().st, "drop");
+    }
+
+    #[test]
+    fn owner_actions_require_exact_persisted_effects() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into jobs(id,st,d) values(1,'approve','{}'),(2,'park','{}'),(3,'fix','{}')",
+            vec![],
+        );
+        for fault in [
+            "create trigger owner_fault before update on jobs begin select raise(ignore); end;",
+            "create trigger owner_fault after update on jobs begin update jobs set d=old.d,st=old.st where id=new.id; end;",
+            "create trigger owner_fault after update on jobs begin delete from jobs where id=new.id; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(owner_job_transition(&db, 1, true, false, &json!({"pt":"title"})).is_err());
+            assert!(owner_job_transition(&db, 2, false, false, &json!({})).is_err());
+            assert_eq!(db.jg(1).unwrap().st, "approve");
+            assert_eq!(db.jg(1).unwrap().d, json!({}));
+            assert_eq!(db.jg(2).unwrap().st, "park");
+            db.0.lock()
+                .unwrap()
+                .execute_batch("drop trigger owner_fault")
+                .unwrap();
+        }
+        for fault in [
+            "create trigger owner_fault before insert on kv begin select raise(ignore); end;",
+            "create trigger owner_fault after insert on kv begin update kv set v='false' where k=new.k; end;",
+            "create trigger owner_fault after insert on kv begin delete from jobs where id=3; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(owner_job_transition(&db, 3, false, true, &json!({})).is_err());
+            assert!(db.kg("kill:3").is_null());
+            assert_eq!(db.jg(3).unwrap().st, "fix");
+            db.0.lock()
+                .unwrap()
+                .execute_batch("drop trigger owner_fault")
+                .unwrap();
+        }
+        owner_job_transition(&db, 1, true, false, &json!({"pt":"title"})).unwrap();
+        assert_eq!(db.jg(1).unwrap().d["ap"], true);
+        owner_job_transition(&db, 2, false, false, &json!({})).unwrap();
+        assert_eq!(db.jg(2).unwrap().st, "drop");
+        owner_job_transition(&db, 3, false, true, &json!({})).unwrap();
+        assert_eq!(db.kg("kill:3"), true);
+        owner_job_transition(&db, 3, false, true, &json!({})).unwrap();
+        assert_eq!(db.kg("kill:3"), true);
     }
 
     #[tokio::test]
