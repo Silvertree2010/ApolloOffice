@@ -229,11 +229,22 @@ fn reconcile_open_pr_updates(
 
 /// Complete lightweight inventory for Hunter. Do not use capped CLI lists.
 pub async fn open_pr_summaries(repo: &str) -> Result<Vec<Value>, String> {
-    let rows = apip(&format!(
-        "repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100"
-    ))
-    .await?;
-    normalize_open_pr_summaries(rows)
+    let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
+    reconcile_open_pr_summaries(apip(&endpoint).await?, apip(&endpoint).await?)
+}
+
+fn reconcile_open_pr_summaries(
+    before: Vec<Value>,
+    after: Vec<Value>,
+) -> Result<Vec<Value>, String> {
+    let mut before = normalize_open_pr_summaries(before)?;
+    let mut after = normalize_open_pr_summaries(after)?;
+    before.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
+    after.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
+    if before != after {
+        return Err("Hunter PR summary inventory changed during scan".into());
+    }
+    Ok(after)
 }
 
 fn normalize_open_pr_summaries(rows: Vec<Value>) -> Result<Vec<Value>, String> {
@@ -247,7 +258,9 @@ fn normalize_open_pr_summaries(rows: Vec<Value>) -> Result<Vec<Value>, String> {
         if !seen.insert(number)
             || row["state"] != "open"
             || !row["title"].is_string()
-            || !(row["body"].is_null() || row["body"].is_string())
+            || !row
+                .get("body")
+                .is_some_and(|body| body.is_null() || body.is_string())
         {
             return Err(format!(
                 "PR #{number} has duplicate or incomplete inventory metadata"
@@ -370,6 +383,39 @@ mod issue_listing_tests {
         assert!(normalize_open_pr_summaries(vec![row(1), row(1)]).is_err());
         assert!(normalize_open_pr_summaries(vec![json!({"number":1})]).is_err());
         assert!(normalize_open_pr_summaries(vec![]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hunter_requires_stable_complete_pr_summary_inventory() {
+        let row = |n| json!({"number":n,"state":"open","title":"Fix","body":null});
+        let before: Vec<Value> = (1..=1001).map(row).collect();
+        let mut after = before.clone();
+        after.reverse();
+        assert_eq!(
+            reconcile_open_pr_summaries(before.clone(), after)
+                .unwrap()
+                .len(),
+            1001
+        );
+        let mut missing = before.clone();
+        missing.pop();
+        assert!(reconcile_open_pr_summaries(before.clone(), missing).is_err());
+        for (field, value) in [
+            ("body", json!("new description")),
+            ("title", json!("changed title")),
+            ("state", json!("closed")),
+            ("number", json!(1)),
+        ] {
+            let mut changed = before.clone();
+            changed[1000][field] = value;
+            assert!(reconcile_open_pr_summaries(before.clone(), changed).is_err());
+        }
+        let mut incomplete = row(1001);
+        incomplete.as_object_mut().unwrap().remove("body");
+        assert!(normalize_open_pr_summaries(vec![incomplete]).is_err());
+        assert!(reconcile_open_pr_summaries(vec![], vec![])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
