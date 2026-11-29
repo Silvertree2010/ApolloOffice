@@ -68,7 +68,7 @@ def provider(name):
     return 0
 
 
-def scenario(source_binary, primary, alternate):
+def scenario(source_binary, primary, alternate, free_first=False):
     with tempfile.TemporaryDirectory(prefix="apollo-provider-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -81,7 +81,8 @@ def scenario(source_binary, primary, alternate):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "WATCHER_FIXTURE": str(root),
                "APOLLO_OFFICE_GH": str(root / "gh"), "APOLLO_OFFICE_CLAUDE": str(root / "claude"),
                "APOLLO_OFFICE_CODEX": str(root / "codex"), "APOLLO_OFFICE_OPENCODE": "/bin/false",
-               "APOLLO_OFFICE_FAST": "1"}
+               "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_FREE_APPROVALS": str(root / "absent-free-approvals.json")}
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         pr = {"number": 1, "baseRefOid": "b" * 40, "state": "OPEN", "mergedAt": None,
               "updatedAt": timestamp, "title": "Fixture", "url": "https://github.com/o/r/pull/1",
@@ -121,13 +122,24 @@ def scenario(source_binary, primary, alternate):
 
         no_dispatch("legacy")
         settings["adaptive_support_routing"] = True
+        if free_first:
+            settings["free_first"] = True
         with closing(db_connection(root)) as db, db:
             db.execute("update kv set v=? where k='set'", (json.dumps(settings),))
             db.execute("insert into kv(k,v) values(?,?)", (f"provider:cooldown:{alternate}", cooldown))
         no_dispatch("both-blocked")
+        if free_first:
+            assert event(root, "free-first attempts exhausted")
+            assert query(root, "select count(*) from kv where k like 'adaptive:support:%'") == [(0,)]
+            attempts = [json.loads(row[0]) for row in query(root, "select v from kv where k like 'routing:%'")]
+            assert {row["model"] for row in attempts if row["role"] == "guard"} == {
+                "nvidia:nvidia/nemotron-3-super-120b-a12b", "mistral:ministral-14b-latest",
+                "codex:", "cc:sonnet"
+            }, attempts
+            assert query(root, "select count(*) from cost where sub=0") == [(0,)]
         with closing(db_connection(root)) as db, db:
             db.execute("delete from kv where k=?", (f"provider:cooldown:{alternate}",))
-        if alternate == "codex":
+        if alternate == "codex" and not free_first:
             for stage in ("codex-missing-terminal", "codex-file-without-terminal",
                           "codex-failed-terminal", "codex-duplicate-terminal",
                           "codex-failed-exit", "codex-fatal-after-terminal"):
@@ -148,15 +160,27 @@ def scenario(source_binary, primary, alternate):
         assert not list(root.glob(f"fallback-call-{primary}-*"))
         assert (root / f"fallback-{alternate}-guard").exists()
         assert (root / f"fallback-{alternate}-watcher").exists()
-        for role in ("guard", "watcher"):
-            route = json.loads(query(root, "select v from kv where k=?", (f"adaptive:support:{role}",))[0][0])
-            assert route["preferred"] == models[primary] and route["model"] == models[alternate], route
+        if free_first:
+            assert query(root, "select count(*) from kv where k like 'adaptive:support:%'") == [(0,)]
+            attempts = [json.loads(row[0]) for row in query(root, "select v from kv where k like 'routing:%'")]
+            for role in ("guard", "watcher"):
+                assert any(row["role"] == role and row["model"] == models[alternate]
+                           for row in attempts), attempts
+            assert all(row["model"] in {
+                "nvidia:nvidia/nemotron-3-super-120b-a12b", "mistral:ministral-14b-latest",
+                "codex:", "cc:sonnet"
+            } for row in attempts), attempts
+        else:
+            for role in ("guard", "watcher"):
+                route = json.loads(query(root, "select v from kv where k=?", (f"adaptive:support:{role}",))[0][0])
+                assert route["preferred"] == models[primary] and route["model"] == models[alternate], route
         assert query(root, "select v from kv where k=?", (f"provider:cooldown:{primary}",)) == [(cooldown,)]
         assert query(root, "select kind,json_extract(d,'$.source_head') from jobs") == [("review", HEAD)]
         assert query(root, "select id from cm") == [("o/r:i201",)]
         assert not list(root.glob("post-*"))
         assert query(root, "select count(*) from cost where sub=0") == [(0,)]
-        print(f"F06 provider process: {primary} -> {alternate}; legacy and both-blocked dispatch nothing", flush=True)
+        mode = "free-first" if free_first else "normal"
+        print(f"F06 provider process: {mode} {primary} -> {alternate}; legacy and both-blocked dispatch nothing", flush=True)
 
 
 if __name__ == "__main__":
@@ -170,3 +194,5 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     scenario(binary, "cc", "codex")
     scenario(binary, "codex", "cc")
+    scenario(binary, "cc", "codex", free_first=True)
+    scenario(binary, "codex", "cc", free_first=True)
