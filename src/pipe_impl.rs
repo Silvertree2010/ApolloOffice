@@ -5419,6 +5419,7 @@ pub fn recover(a: &Ax) -> rusqlite::Result<()> {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let mut expected = Vec::new();
     for (id, st, kd, raw) in jobs {
         let mut d: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
         if !d.is_object() {
@@ -5434,6 +5435,7 @@ pub fn recover(a: &Ax) -> rusqlite::Result<()> {
                 |row| row.get(0),
             )?;
             if publication_exists || d["ap"].as_bool().unwrap_or(false) {
+                expected.push((id, st, kd, raw, None));
                 continue;
             }
         }
@@ -5442,12 +5444,36 @@ pub fn recover(a: &Ax) -> rusqlite::Result<()> {
         } else if (kd == "fix" || kd == "hunt") && d["h"].is_string() {
             d["rp"] = json!(true);
         }
+        let encoded = d.to_string();
+        let at = now();
         if tx.execute(
-            "update jobs set st='ready',d=?,prio=-2,t1=? where id=?",
-            rusqlite::params![d.to_string(), now(), id],
+            "update jobs set st='ready',d=?1,prio=-2,t1=?2 where id=?3 and st=?4 and kind=?5 and d=?6",
+            rusqlite::params![encoded, at, id, st, kd, raw],
         )? != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
+        expected.push((id, "ready".to_string(), kd, encoded, Some(at)));
+    }
+    // A later update can also mutate an earlier row via a trigger. Verify
+    // all recovered and preserved jobs together before committing.
+    for (id, state, kind, data, at) in expected {
+        let persisted: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and st=?2 and kind=?3 and d=?4
+             and (?5 is null or (prio=-2 and t1=?5)))",
+            rusqlite::params![id, state, kind, data, at],
+            |row| row.get(0),
+        )?;
+        if !persisted {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from watcher_retry where analysis_ticket is not null)",
+        [],
+        |row| row.get(0),
+    )?;
+    if retained {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
     crate::app::chg();

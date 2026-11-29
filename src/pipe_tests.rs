@@ -632,6 +632,43 @@ mod t {
     }
 
     #[test]
+    fn startup_recovery_rolls_back_mutated_ci_debt_or_preserved_submission() {
+        let db = crate::db::Db::mem();
+        db.0.lock().unwrap().execute_batch(
+            "insert into jobs(id,repo,st,kind,pr,d) values
+             (1,'o/r','ci','fix',7,'{\"h\":\"local\",\"br\":\"fix/1\",\"ci_infra_attempts\":2}'),
+             (2,'o/r','fix','fix',null,'{\"h\":\"local\"}'),
+             (3,'o/r','submit','fix',null,'{\"ap\":true,\"h\":\"local\",\"br\":\"fix/3\"}');
+             insert into ci_pr_budget(repo,number,job,charged) values('o/r',7,1,2);",
+        ).unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,std::env::temp_dir(),1,"x".into(),
+        ));
+        let before = a.db.try_all("select * from jobs order by id",vec![]).unwrap();
+        for fault in [
+            "create trigger recovery_fault after update on jobs when new.id=1 begin update jobs set d=json_remove(d,'$.ci_infra_attempts') where id=1; end;",
+            "create trigger recovery_fault after update on jobs when new.id=2 begin update jobs set d=json_remove(d,'$.ci_infra_attempts') where id=1; end;",
+            "create trigger recovery_fault after update on jobs when new.id=2 begin update jobs set d=json_remove(d,'$.ap') where id=3; end;",
+            "create trigger recovery_fault after update on jobs when new.id=2 begin update jobs set prio=0 where id=1; end;",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(recover(&a).is_err());
+            assert_eq!(a.db.try_all("select * from jobs order by id",vec![]).unwrap(),before);
+            a.db.run("drop trigger recovery_fault",pa![]);
+        }
+        recover(&a).unwrap();
+        let job = a.db.jg(1).unwrap();
+        assert_eq!(job.st,"ready");
+        assert_eq!(job.d["rs"],true);
+        assert_eq!(ci_budget_count(&job.d),Some(2));
+        assert_eq!(pr_ci_debt(&a.db.0.lock().unwrap(),&job).unwrap(),(2,2));
+        assert_eq!(a.db.jg(3).unwrap().st,"submit");
+        assert_eq!(a.db.jg(3).unwrap().d["ap"],true);
+        recover(&a).unwrap();
+        assert_eq!(a.db.jg(1).unwrap().d,job.d);
+    }
+
+    #[test]
     fn coderabbit_review_prompt_never_claims_maintainer_authority() {
         let mut job = Job::of(json!({"kind":"review","d":{"coderabbit_source":"coderabbit"}}));
         let (authority, action) = review_prompt_policy(&job);
