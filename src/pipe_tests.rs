@@ -908,6 +908,75 @@ mod t {
     }
 
     #[test]
+    fn shared_pr_ci_budget_serializes_independent_connections() {
+        let path = std::env::temp_dir().join(format!("apollo-ci-race-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let db = crate::db::Db::open(&file).unwrap();
+        let first = db.jnew("o/r",1,"review","PR","","ci","",json!({}),Some(7),0.0);
+        let second = db.jnew("o/r",2,"mergecheck","PR","","ci","",json!({}),Some(7),0.0);
+        let third = db.jnew("O/R",3,"rebase","PR","","ci","",json!({}),Some(7),0.0);
+        for _ in 0..2 {
+            let mut j = db.jg(first).unwrap();
+            let raw = ci_job_data_raw(&db,&j).unwrap();
+            reserve_ci_budget(&mut j.d).unwrap();
+            assert!(persist_ci_job_data(&db,&j,&raw).unwrap());
+        }
+        let left = crate::db::Db::open(&file).unwrap();
+        let right = crate::db::Db::open(&file).unwrap();
+        let mut a = left.jg(second).unwrap();
+        let mut b = right.jg(third).unwrap();
+        let raw_a = ci_job_data_raw(&left,&a).unwrap();
+        let raw_b = ci_job_data_raw(&right,&b).unwrap();
+        reserve_ci_budget(&mut a.d).unwrap();
+        reserve_ci_budget(&mut b.d).unwrap();
+
+        // Deterministically force a genuine SQLite write-lock conflict,
+        // rather than relying on scheduling or a shared Rust mutex.
+        left.0.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        {
+            let mut lock = db.0.lock().unwrap();
+            let tx = lock.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            let error = persist_ci_job_data(&left,&a,&raw_a).unwrap_err();
+            assert!(matches!(error,rusqlite::Error::SqliteFailure(e,_) if e.code==rusqlite::ErrorCode::DatabaseBusy));
+            tx.rollback().unwrap();
+        }
+        assert_eq!(ci_job_data_raw(&left,&a).unwrap(),raw_a);
+        assert_eq!(pr_ci_debt(&left.0.lock().unwrap(),&a).unwrap(),(2,0));
+        left.0.lock().unwrap().busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+
+        // Both contenders have read their old snapshots before either writes.
+        let barrier = std::sync::Barrier::new(2);
+        let (won_a,won_b) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                barrier.wait();
+                persist_ci_job_data(&left,&a,&raw_a).unwrap()
+            });
+            let two = scope.spawn(|| {
+                barrier.wait();
+                persist_ci_job_data(&right,&b,&raw_b).unwrap()
+            });
+            (one.join().unwrap(),two.join().unwrap())
+        });
+        assert_ne!(won_a,won_b);
+        std::mem::drop(left);
+        std::mem::drop(right);
+        std::mem::drop(db);
+        {
+            let reopened = crate::db::Db::open(&file).unwrap();
+            let a = reopened.jg(second).unwrap();
+            let b = reopened.jg(third).unwrap();
+            assert_eq!(ci_budget_count(&a.d),Some(u64::from(won_a)));
+            assert_eq!(ci_budget_count(&b.d),Some(u64::from(won_b)));
+            assert_eq!(pr_ci_debt(&reopened.0.lock().unwrap(),&a).unwrap(),(3,i64::from(won_a)));
+            assert_eq!(pr_ci_debt(&reopened.0.lock().unwrap(),&b).unwrap(),(3,i64::from(won_b)));
+            assert!(matches!(ensure_pr_ci_budget(&reopened,&a),Err(X::Drop(_))));
+            assert!(matches!(ensure_pr_ci_budget(&reopened,&b),Err(X::Drop(_))));
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn interrupted_ci_reservations_survive_database_reopen() {
         let path = std::env::temp_dir().join(format!("apollo-ci-budget-{}", rand::random::<u64>()));
         std::fs::create_dir(&path).unwrap();
