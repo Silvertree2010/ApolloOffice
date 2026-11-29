@@ -16,7 +16,8 @@ Primeira recolha: 29/11/2026. Baseline do fork: `7e67e5a3e338953e31a38052f667e08
 ## Evidência adicional — reconciliação de merges (F03/F04)
 
 - KB-007/008/009: [#300](https://github.com/croquete1/ApolloOffice/pull/300), HEAD `b8690c337bee9992987566e0128a1796e08021c5`, [CI 46296008433](https://github.com/croquete1/ApolloOffice/actions/runs/46296008433) verde em Ubuntu/Windows, integrada em `75d84c5404aca18e6bf3f8d3a6544473858c840f`. O processo real com GitHub simulado perdeu a resposta após PUT, bloqueou a confirmação até reiniciar e reconciliou com exatamente um PUT. Não prova identidade do ator remoto, atomicidade distribuída ou resolução de uma tentativa que nunca chegou ao GitHub. Pós-merge ainda não observado nesta recolha.
-- Lacuna de autorização/recuperação: revogar auto-merge deve impedir novos efeitos sem impedir leitura de resultados de tentativas anteriores. Teste de aceitação adicional proposto neste lote; não declarar validado antes do CI do HEAD final.
+- KB-007/015: [#301](https://github.com/croquete1/ApolloOffice/pull/301), HEAD `79f801a2c3a718af05569736207b05a710b4adf2`, [CI 46296699787](https://github.com/croquete1/ApolloOffice/actions/runs/46296699787) verde Ubuntu/Windows; integrada em `3fcfb87cac92bf2f3578ed0e6269fb0ba529c48c`. O processo recuperou o resultado após revogação de auto-merge, sem reativar a permissão e sem repetir PUT. [Pós-merge #300](https://github.com/croquete1/ApolloOffice/actions/runs/46296552602) verde. #301 pós-merge por validar.
+- Uma reserva que o processo sabe não ter enviado pode ser libertada por CAS do ticket único; uma tentativa com resultado remoto ambíguo nunca usa esta via. Teste proposto para revogação, rollback e ticket obsoleto; não declarar validado antes do CI.
 
 ## B. Lições de incidentes e documentação externa
 
