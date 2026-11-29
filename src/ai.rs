@@ -158,6 +158,7 @@ pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
             }
             Err(X::Back(e)) => return Err(X::Back(e)),
             Err(X::Drop(e)) => return Err(X::Drop(e)),
+            Err(X::Defer(e)) => return Err(X::Defer(e)),
             Err(e) => {
                 feedback = format!(
                     "\nPrevious attempt failed: {}",
@@ -243,7 +244,27 @@ pub fn cost(a: &Ax, o: &Ask, u: [i64; 4], usd: Option<f64>) {
     }
 }
 
+// Recheck owner policy for each actual provider attempt, not just at the
+// beginning of a multi-provider plan. A local deferral is not a provider fault.
+fn owner_admission(a: &Ax, job: Option<i64>) -> R<()> {
+    a.tick();
+    {
+        let live = a.lv.lock().unwrap();
+        if live.o.man {
+            return Err(X::Defer("office manually paused".into()));
+        }
+        if !live.o.pause.is_empty() {
+            return Err(X::Defer(live.o.pause.clone()));
+        }
+    }
+    if let Some(reason) = rbud(a, job) {
+        return Err(X::Defer(reason));
+    }
+    Ok(())
+}
+
 pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
+    owner_admission(a, o.job)?;
     crate::routing::validate(a, &o.md)?;
     if let Some(reason) = a.provider_limit(&o.md) {
         return Err(X::Lim(reason));
@@ -1070,6 +1091,75 @@ mod t {
             2
         );
         assert!(by_id(&json!({"1": {}}), &ids).is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_attempt_rechecks_owner_limits_before_recovery_admission() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = crate::db::now();
+        let key = "provider:cooldown:codex";
+        let cooldown = json!({"kind":"network","at":at-120_000,"count":1,"until":at-60_000});
+        a.db.ks(key, &cooldown);
+        a.db.run("insert into rp(full,bud) values('o/r',1.0)", vec![]);
+        let job = a.db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let mut request = Ask::new("guard", "codex:".into(), "fixture".into(), "fixture".into());
+        request.job = Some(job);
+        assert!(owner_admission(&a, request.job).is_ok());
+
+        a.lv.lock().unwrap().o.man = true;
+        assert!(matches!(
+            ask1(&a, request.clone()).await,
+            Err(X::Defer(reason)) if reason == "office manually paused"
+        ));
+        assert_eq!(a.db.kg(key), cooldown);
+        a.lv.lock().unwrap().o.man = false;
+
+        a.db.ks("set", &json!({"tokday":1}));
+        a.tok("fixture", 1, 0);
+        assert!(matches!(
+            ask1(&a, request.clone()).await,
+            Err(X::Defer(reason)) if reason.contains("daily token limit")
+        ));
+        assert_eq!(a.db.kg(key), cooldown);
+
+        a.db.ks("set", &json!({"budday":0.5}));
+        a.db.run(
+            "insert into cost(day,repo,sub,usd) values(?,'o/r',0,1.0)",
+            crate::pa![crate::db::day()],
+        );
+        assert!(matches!(
+            ask1(&a, request.clone()).await,
+            Err(X::Defer(reason)) if reason.contains("daily budget")
+        ));
+        assert_eq!(a.db.kg(key), cooldown);
+
+        a.db.ks("set", &json!({}));
+        assert!(matches!(
+            ask1(&a, request.clone()).await,
+            Err(X::Defer(reason)) if reason.contains("o/r reached its daily budget")
+        ));
+        assert_eq!(a.db.kg(key), cooldown);
+
+        a.db.run("delete from cost", vec![]);
+        assert!(owner_admission(&a, request.job).is_ok());
+        assert_eq!(a.db.kg(key), cooldown);
     }
 
     #[test]
