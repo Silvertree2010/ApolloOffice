@@ -1889,35 +1889,22 @@ async fn watch_pr(
     if gap > 0 && !has_pending {
         let sk = format!("ws:{r}#{n}");
         if !lu.contains_key(&r) {
-            let m: std::collections::HashMap<i64, String> = ghj(
-                &[
-                    "pr",
-                    "list",
-                    "-R",
-                    &r,
-                    "--state",
-                    "open",
-                    "--author",
-                    "@me",
-                    "--limit",
-                    "1000",
-                    "--json",
-                    "number,updatedAt",
-                ],
-                120,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .map(|x| {
-                (
-                    x["number"].as_i64().unwrap_or(0),
-                    x["updatedAt"].as_str().unwrap_or("").to_string(),
-                )
-            })
-            .collect();
+            let m = match crate::gh::open_pr_updates(&r).await {
+                Ok(updates) => updates,
+                Err(error) => {
+                    // No partial inventory may suppress a per-PR observation.
+                    // Cache an empty hint for this cycle, not a closed-PR decision.
+                    a.say(
+                        "watcher",
+                        &format!(
+                            "{r}: PR inventory unavailable; checking individually: {}",
+                            crate::sh::head(&error, 180)
+                        ),
+                        None,
+                    );
+                    std::collections::HashMap::new()
+                }
+            };
             lu.insert(r.clone(), m);
         }
         let ch = lu

@@ -187,6 +187,46 @@ fn reconcile_open_issues(before: Vec<Value>, after: Vec<Value>) -> Result<Vec<Va
     Ok(after)
 }
 
+/// Complete timestamp inventory for the Watcher's polling optimization.
+pub async fn open_pr_updates(repo: &str) -> Result<std::collections::HashMap<i64, String>, String> {
+    let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
+    reconcile_open_pr_updates(apip(&endpoint).await?, apip(&endpoint).await?)
+}
+
+fn normalize_open_pr_updates(
+    rows: Vec<Value>,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    let mut updates = std::collections::HashMap::new();
+    for row in rows {
+        let number = row["number"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or("PR inventory contains an invalid number")?;
+        let updated = row["updated_at"]
+            .as_str()
+            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+            .ok_or("PR inventory contains an invalid timestamp")?;
+        if row["state"] != "open" || updates.insert(number, updated.to_string()).is_some() {
+            return Err(format!(
+                "PR #{number} changed state or was duplicated during pagination"
+            ));
+        }
+    }
+    Ok(updates)
+}
+
+fn reconcile_open_pr_updates(
+    before: Vec<Value>,
+    after: Vec<Value>,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    let before = normalize_open_pr_updates(before)?;
+    let after = normalize_open_pr_updates(after)?;
+    if before != after {
+        return Err("Open PR timestamp inventory changed during scan".into());
+    }
+    Ok(after)
+}
+
 /// Complete lightweight inventory for Hunter. Do not use capped CLI lists.
 pub async fn open_pr_summaries(repo: &str) -> Result<Vec<Value>, String> {
     let rows = apip(&format!(
@@ -295,6 +335,31 @@ mod issue_listing_tests {
         assert_eq!(result.len(), 501);
         assert_eq!(result[500]["number"], 501);
         assert_eq!(result[0]["author"]["login"], "reporter");
+    }
+
+    #[test]
+    fn watcher_pr_updates_require_complete_stable_inventory() {
+        let row = |n| json!({"number":n,"state":"open","updated_at":"2026-01-02T00:00:00Z"});
+        let rows: Vec<Value> = (1..=1001).map(row).collect();
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        let updates = reconcile_open_pr_updates(rows.clone(), reversed).unwrap();
+        assert_eq!(updates.len(), 1001);
+        assert_eq!(updates[&1001], "2026-01-02T00:00:00Z");
+        let mut missing = rows.clone();
+        missing.pop();
+        assert!(reconcile_open_pr_updates(rows.clone(), missing).is_err());
+        let mut changed = rows.clone();
+        changed[1000]["updated_at"] = json!("2026-01-03T00:00:00Z");
+        assert!(reconcile_open_pr_updates(rows.clone(), changed).is_err());
+        assert!(normalize_open_pr_updates(vec![row(1), row(1)]).is_err());
+        assert!(normalize_open_pr_updates(vec![json!({"number":1,"state":"open"})]).is_err());
+        let mut closed = row(1);
+        closed["state"] = json!("closed");
+        assert!(normalize_open_pr_updates(vec![closed]).is_err());
+        assert!(reconcile_open_pr_updates(vec![], vec![])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
