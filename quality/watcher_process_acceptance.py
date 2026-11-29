@@ -48,9 +48,13 @@ def fake_gh():
             rows.append({"number": 502, "pull_request": {"url": "fixture"}})
             if scout_phase == "drift" and previous % 2 == 1:
                 rows[500]["title"] = "Changed during inventory"
+            if scout_phase == "duplicate" and previous % 2 == 1:
+                rows[500] = dict(rows[0])
             for offset in range(0, len(rows), 100):
-                if scout_phase == "page-failure" and previous % 2 == 1 and offset == 500:
-                    print("fixture: last issue page failed", file=sys.stderr)
+                if scout_phase in ("page-failure", "rate-limit") and previous % 2 == 1 and offset == 500:
+                    message = ("gh: API rate limit exceeded (HTTP 403)" if scout_phase == "rate-limit"
+                               else "fixture: last issue page failed")
+                    print(message, file=sys.stderr)
                     return 1
                 print(json.dumps(rows[offset:offset + 100]))
             return 0
@@ -69,9 +73,13 @@ def fake_gh():
             rows = [{"number": n, "state": "open", "updated_at": old} for n in range(1, 1002)]
             if phase == "drift" and previous % 2 == 1:
                 rows[-1]["updated_at"] = "2020-01-02T00:00:00Z"
+            if phase == "duplicate" and previous % 2 == 1:
+                rows[-1] = dict(rows[0])
             for offset in range(0, len(rows), 100):
-                if phase == "page-failure" and previous % 2 == 1 and offset == 1000:
-                    print("fixture: last page failed", file=sys.stderr)
+                if phase in ("page-failure", "rate-limit") and previous % 2 == 1 and offset == 1000:
+                    message = ("gh: API rate limit exceeded (HTTP 403)" if phase == "rate-limit"
+                               else "fixture: last page failed")
+                    print(message, file=sys.stderr)
                     return 1
                 print(json.dumps(rows[offset:offset + 100]))
             return 0
@@ -425,7 +433,7 @@ def pagination_scenario(source_binary):
                 row = db.execute("select v from kv where k=?", (f"ws:o/r#{number}",)).fetchone()
                 return json.loads(row[0]) if row else 0
 
-        for phase in ("stable", "page-failure", "drift"):
+        for phase in ("stable", "page-failure", "drift", "duplicate", "rate-limit"):
             seed = int(time.time() * 1000) - 1000
             with closing(db_connection(root)) as db, db:
                 for number in (1001, 1002):
@@ -484,7 +492,7 @@ def scout_pagination_scenario(source_binary):
             with closing(db_connection(root)) as db:
                 return json.loads(db.execute("select v from kv where k='iscan:o/r'").fetchone()[0])
 
-        for phase in ("page-failure", "drift", "stable"):
+        for phase in ("page-failure", "drift", "duplicate", "rate-limit", "stable"):
             # Clear only diagnostics so each negative phase must produce a
             # fresh failure receipt; retain the prior successful observation.
             with closing(db_connection(root)) as db, db:
@@ -514,7 +522,12 @@ def scout_pagination_scenario(source_binary):
                     assert receipt()["error"] is None
                 else:
                     assert opened == [(900,)], phase
-                    assert receipt()["at"] == 1 and receipt()["count"] == 1
+                    scan = receipt()
+                    assert scan["at"] == 1 and scan["count"] == 1
+                    if phase == "rate-limit":
+                        assert "rate limit" in scan["error"].lower(), scan
+                    if phase == "duplicate":
+                        assert "duplicate" in scan["error"].lower(), scan
             print(f"F09 Scout pagination: {phase}, exact issue snapshot and no job/mutation", flush=True)
 
 
