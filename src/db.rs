@@ -958,10 +958,22 @@ impl Db {
         let ticket = hex::encode(rand::random::<[u8; 16]>());
         value["probe_ticket"] = json!(ticket);
         value["probe_until"] = json!(at.saturating_add(lease_ms));
-        tx.execute(
-            "update kv set v=? where k=?",
-            rusqlite::params![value.to_string(), key],
+        let encoded = value.to_string();
+        if tx.execute(
+            "update kv set v=?1 where k=?2 and v=?3",
+            rusqlite::params![encoded, key, raw],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from kv where k=?1 and v=?2)",
+            rusqlite::params![key, encoded],
+            |row| row.get(0),
         )?;
+        if !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.commit()?;
         Ok(ProviderAdmission::Probe(ticket))
     }
@@ -3826,6 +3838,42 @@ mod late_followup_tests {
 #[cfg(test)]
 mod provider_cooldown_tests {
     use super::*;
+
+    #[test]
+    fn recovery_probe_requires_durable_exclusive_ticket() {
+        let db = Db::mem();
+        let at = 100_000;
+        db.provider_failure("codex", "network", at).unwrap();
+        let original = db.kg("provider:cooldown:codex");
+        for fault in [
+            "create trigger probe_fault before update on kv when new.k='provider:cooldown:codex' begin select raise(ignore); end;",
+            "create trigger probe_fault after update on kv when new.k='provider:cooldown:codex' begin delete from kv where k=new.k; end;",
+            "create trigger probe_fault after update on kv when new.k='provider:cooldown:codex' begin update kv set v=json_remove(v,'$.probe_ticket') where k=new.k; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(db.provider_admission("codex", at + 30_000, 1000).is_err());
+            assert_eq!(db.kg("provider:cooldown:codex"), original);
+            assert!(matches!(
+                db.provider_admission("cc", at + 30_000, 1000).unwrap(),
+                ProviderAdmission::Ready
+            ));
+            db.0.lock().unwrap().execute_batch("drop trigger probe_fault").unwrap();
+        }
+        let ProviderAdmission::Probe(ticket) =
+            db.provider_admission("codex", at + 30_000, 1000).unwrap()
+        else {
+            panic!("expected recovery probe");
+        };
+        assert_eq!(db.kg("provider:cooldown:codex")["probe_ticket"], ticket);
+        assert!(matches!(
+            db.provider_admission("codex", at + 30_001, 1000).unwrap(),
+            ProviderAdmission::Blocked
+        ));
+        assert!(db
+            .finish_provider_probe("codex", &ticket, at + 30_002, true)
+            .unwrap());
+    }
+
     #[test]
     fn cooldown_is_persistent_isolated_and_expires_without_extending_on_read() {
         let db = Db::mem();

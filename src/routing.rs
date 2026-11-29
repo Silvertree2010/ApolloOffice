@@ -715,6 +715,44 @@ mod adaptive_tests {
     }
 
     #[test]
+    fn codex_cooldown_routes_support_only_to_configured_claude() {
+        let a = std::sync::Arc::new(App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        a.db.ks("set", &json!({"md":{"guard":"codex:","fixer":"cc:sonnet"}}));
+        let at = crate::db::now();
+        a.db.provider_failure("codex", "network", at).unwrap();
+        // Existing configurations must not gain a new fallback implicitly.
+        assert!(adaptive_support(&a, "guard", "codex:").unwrap().is_none());
+        a.db.ks(
+            "set",
+            &json!({"adaptive_support_routing":true,"md":{"guard":"codex:","fixer":"cc:sonnet"}}),
+        );
+        let route = adaptive_support(&a, "guard", "codex:").unwrap().unwrap();
+        assert_eq!(route["model"], "cc:sonnet");
+        assert_eq!(route["preferred"], "codex:");
+        assert!(adaptive_support(&a, "reviewer", "codex:")
+            .unwrap()
+            .is_none());
+        a.db.provider_failure("cc", "quota", at).unwrap();
+        assert!(matches!(
+            adaptive_support(&a, "guard", "codex:"),
+            Err(X::Lim(_))
+        ));
+        a.db.kd("provider:cooldown:cc");
+        a.db.ks("set", &json!({"adaptive_support_routing":true,"free_first":true,"md":{"guard":"codex:","fixer":"cc:sonnet"}}));
+        assert!(adaptive_support(&a, "guard", "codex:").unwrap().is_none());
+        a.db.ks("set", &json!({"adaptive_support_routing":true,"md":{"guard":"codex:","fixer":"ollama:qwen3:8b","big":"openai:gpt-6"}}));
+        assert!(matches!(
+            adaptive_support(&a, "guard", "codex:"),
+            Err(X::Lim(_))
+        ));
+    }
+
+    #[test]
     fn only_explicit_available_subscription_routes_and_no_qwen() {
         let db = crate::db::Db::mem();
         let a = std::sync::Arc::new(App::new(
