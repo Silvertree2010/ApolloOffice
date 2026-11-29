@@ -104,6 +104,7 @@ create table if not exists rp(id integer primary key, full text unique, iss int 
 create table if not exists hs(id text primary key, ssh text default '', dk int default 0, ln int default 1, ci int default 1, gb int default 50, raw int default 0, on_ int default 1, t0 int);
 create table if not exists jobs(id integer primary key autoincrement, repo text, num int, kind text default 'fix', title text, url text, st text, why text default '', d text default '{}', pr int, prio real default 0, t0 int, t1 int);
 create index if not exists jobs_st on jobs(st);
+create table if not exists ci_pr_budget(repo text not null, number integer not null check(number>0), job integer not null, charged integer not null check(typeof(charged)='integer' and charged between 0 and 3), primary key(repo,number,job));
 create table if not exists job_schedule(job integer primary key, manual_priority integer check(manual_priority between 0 and 3), retry_after integer not null default 0, retry_reason text not null default '', admitted_at integer not null default 0);
 create table if not exists job_dependencies(job integer not null, prerequisite integer not null, primary key(job,prerequisite), check(job<>prerequisite));
 create index if not exists job_dependencies_prerequisite on job_dependencies(prerequisite);
@@ -134,7 +135,7 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 pub(crate) type CiMarkerRow = (String, String, String);
 
@@ -638,6 +639,23 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
           on conflict(repo,number) do update set cycles=cycles+1;
         end;
     ")?;
+    if version < 13 {
+        // Retain each legacy job's debt; invalid counters consume its full
+        // allowance. Do not clamp the combined PR total or discard history.
+        tx.execute_batch(
+            "insert into ci_pr_budget(repo,number,job,charged)
+             select lower(repo),pr,id,case
+               when d is null or not json_valid(d) then 3
+               when json_type(d)<>'object' then 3
+               when json_type(d,'$.ci_infra_attempts') is null then 0
+               when json_type(d,'$.ci_infra_attempts')='integer'
+                 and json_extract(d,'$.ci_infra_attempts') between 0 and 3
+                 then json_extract(d,'$.ci_infra_attempts')
+               else 3 end
+             from jobs where pr>0 and repo is not null and repo<>''
+             on conflict(repo,number,job) do update set charged=max(charged,excluded.charged);",
+        )?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -3198,6 +3216,48 @@ mod strict_db_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn ci_pr_budget_migration_preserves_legacy_debt_once() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCH).unwrap();
+        c.execute_batch(
+            "pragma user_version=12;
+             insert into jobs(id,repo,pr,d) values
+                (1,'O/R',7,'{\"ci_infra_attempts\":2}'),
+                (2,'o/r',7,'{\"ci_infra_attempts\":3}'),
+                (3,'o/r',7,'{\"ci_infra_attempts\":null}'),
+                (4,'o/r',8,'{}'),
+                (5,'o/r',null,'{\"ci_infra_attempts\":3}'),
+                (6,'o/r',9,null);",
+        )
+        .unwrap();
+        init(&mut c).unwrap();
+        let charged = |c: &Connection| -> i64 {
+            c.query_row(
+                "select sum(charged) from ci_pr_budget where repo='o/r' and number=7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(charged(&c), 8);
+        c.execute("delete from jobs where id=1", []).unwrap();
+        init(&mut c).unwrap();
+        assert_eq!(charged(&c), 8);
+        let rows: i64 = c
+            .query_row("select count(*) from ci_pr_budget", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 5);
+        let null_debt: i64 = c
+            .query_row(
+                "select charged from ci_pr_budget where repo='o/r' and number=9",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(null_debt, 3);
     }
 
     #[test]
