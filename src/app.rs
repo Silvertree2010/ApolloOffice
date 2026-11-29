@@ -84,6 +84,8 @@ pub struct App {
     pub runs: Mutex<HashMap<String, Rn>>,
     pub cache: Mutex<HashMap<String, (i64, Value)>>,
     pub(crate) head_observations: Mutex<HashMap<String, crate::gh::HeadObservation>>,
+    // Keep a provider unavailable until its failed cooldown write is repaired.
+    pending_provider_failures: Mutex<HashMap<String, (String, i64)>>,
     pub codex_usage: Mutex<Value>,
     codex_background: tokio::sync::Semaphore,
     pub vtk: Mutex<HashSet<i64>>,
@@ -244,6 +246,7 @@ impl App {
             runs: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             head_observations: Mutex::new(HashMap::new()),
+            pending_provider_failures: Mutex::new(HashMap::new()),
             codex_usage: Mutex::new(json!({"status":"loading"})),
             codex_background: tokio::sync::Semaphore::new(1),
             vtk: Mutex::new(HashSet::new()),
@@ -480,8 +483,44 @@ impl App {
         self.tick();
     }
 
+    pub(crate) fn record_provider_failure(
+        &self,
+        provider: &str,
+        kind: &str,
+        at: i64,
+    ) -> rusqlite::Result<()> {
+        let mut pending = self.pending_provider_failures.lock().unwrap();
+        // An older in-flight call must not replace a newer pending observation.
+        if pending
+            .get(provider)
+            .is_some_and(|(_, previous)| *previous > at)
+        {
+            return Ok(());
+        }
+        pending.insert(provider.to_string(), (kind.to_string(), at));
+        self.db.provider_failure(provider, kind, at)?;
+        pending.remove(provider);
+        Ok(())
+    }
+
+    /// Check and repair the process-local storage hold under the same lock
+    /// as failure publication. Never admit a call while repair is uncertain.
+    fn repair_provider_failure(&self, provider: &str) -> rusqlite::Result<()> {
+        let mut pending = self.pending_provider_failures.lock().unwrap();
+        if let Some((kind, at)) = pending.get(provider) {
+            // Start the full cooldown when persistence recovers, rather than
+            // allowing a long storage outage to consume the entire delay.
+            self.db.provider_failure(provider, kind, now().max(*at))?;
+            pending.remove(provider);
+        }
+        Ok(())
+    }
+
     pub fn provider_limit(&self, model: &str) -> Option<String> {
         let provider = crate::prov::parse(model).0;
+        if self.repair_provider_failure(provider).is_err() {
+            return Some(format!("{provider} cooldown storage repair pending"));
+        }
         let at = now();
         if provider == "cc" {
             let l = self.lv.lock().unwrap();
@@ -511,6 +550,21 @@ impl App {
             Ok(None) => None,
             Err(_) => Some(format!("{provider} cooldown ledger unavailable")),
         }
+    }
+
+    /// Final provider admission serializes with failure publication, without
+    /// retaining a mutex across the asynchronous provider request itself.
+    pub(crate) fn admit_provider(
+        &self,
+        provider: &str,
+        at: i64,
+        lease_ms: i64,
+    ) -> rusqlite::Result<crate::db::ProviderAdmission> {
+        let pending = self.pending_provider_failures.lock().unwrap();
+        if pending.contains_key(provider) {
+            return Ok(crate::db::ProviderAdmission::Blocked);
+        }
+        self.db.provider_admission(provider, at, lease_ms)
     }
 
     /// Reserve observed capacity for high-priority fixes and independent reviews.
@@ -663,6 +717,58 @@ mod provider_limit_tests {
 #[cfg(test)]
 mod quota_reservation_tests {
     use super::*;
+    #[test]
+    fn failed_provider_persistence_blocks_only_that_provider_until_repaired() {
+        use crate::db::ProviderAdmission;
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        let at = now();
+        a.db.run(
+            "create trigger cooldown_fault before insert on kv when new.k='provider:cooldown:codex' begin select raise(ignore); end;",
+            vec![],
+        );
+        assert!(a.record_provider_failure("codex", "network", at).is_err());
+        assert!(a.db.kg("provider:cooldown:codex").is_null());
+        assert!(a
+            .provider_limit("codex:")
+            .unwrap()
+            .contains("storage repair pending"));
+        assert!(a.provider_limit("cc:sonnet").is_none());
+        assert!(matches!(
+            a.admit_provider("codex", at + 1, 1000).unwrap(),
+            ProviderAdmission::Blocked
+        ));
+        assert!(matches!(
+            a.admit_provider("cc", at + 1, 1000).unwrap(),
+            ProviderAdmission::Ready
+        ));
+        // A stale observation cannot replace the held failure.
+        a.record_provider_failure("codex", "quota", at - 1).unwrap();
+        assert_eq!(
+            a.pending_provider_failures.lock().unwrap()["codex"].0,
+            "network"
+        );
+        a.db.run("drop trigger cooldown_fault", vec![]);
+        assert!(a.provider_limit("codex:").is_some());
+        let stored = a.db.kg("provider:cooldown:codex");
+        assert_eq!(stored["kind"], "network");
+        assert!(stored["until"].as_i64().unwrap() >= at + 30_000);
+        assert!(a.pending_provider_failures.lock().unwrap().is_empty());
+        assert!(matches!(
+            a.admit_provider("codex", at + 1, 1000).unwrap(),
+            ProviderAdmission::Blocked
+        ));
+        let ready = stored["until"].as_i64().unwrap();
+        let ProviderAdmission::Probe(ticket) = a.admit_provider("codex", ready, 1000).unwrap()
+        else {
+            panic!("expected recovery probe");
+        };
+        assert!(a
+            .db
+            .finish_provider_probe("codex", &ticket, ready + 1, true)
+            .unwrap());
+        assert!(a.provider_limit("codex:").is_none());
+    }
+
     #[test]
     fn codex_background_slot_preserves_foreground_and_other_providers() {
         let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());

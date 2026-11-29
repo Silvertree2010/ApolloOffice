@@ -266,10 +266,7 @@ pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
         o.t.saturating_mul(1000)
             .saturating_add(60_000)
             .min(3_660_000) as i64;
-    let probe = match a
-        .db
-        .provider_admission(provider, crate::db::now(), lease_ms)
-    {
+    let probe = match a.admit_provider(provider, crate::db::now(), lease_ms) {
         Ok(crate::db::ProviderAdmission::Ready) => None,
         Ok(crate::db::ProviderAdmission::Probe(ticket)) => Some(ticket),
         Ok(crate::db::ProviderAdmission::Blocked) => {
@@ -296,7 +293,7 @@ pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
         _ => None,
     };
     if let Some(kind) = kind {
-        if let Err(error) = a.db.provider_failure(provider, kind, crate::db::now()) {
+        if let Err(error) = a.record_provider_failure(provider, kind, crate::db::now()) {
             eprintln!("provider cooldown persistence failed: {error}");
         }
     } else if let Some(ticket) = probe {
