@@ -1760,6 +1760,72 @@ mod t {
         assert!(hunter_findings(&json!({"finds":[valid.clone(),valid]})).is_err());
     }
 
+    #[tokio::test]
+    async fn picker_balances_repositories_without_overriding_manual_p0() {
+        let db=crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1),('other','fixture-other',1,0,1)",pa![]);
+        // Explicit unlimited PR quotas avoid any GitHub calls. There are
+        // no CI holds, no remote workers and no provider invocations.
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0)",pa![]);
+        let make=|repo:&str,num:i64,prio:f64| db.jnew(repo,num,"fix","fixture","","ready","",json!({"issue_priority":2}),None,prio);
+        let a1=make("o/a",1,0.0);
+        let a2=make("o/a",2,0.0);
+        let a3=make("o/a",3,0.0);
+        let b1=make("o/b",1,99.0);
+        let b2=make("o/b",2,99.0);
+        let b3=make("o/b",3,99.0);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        // Freeze equivalent effective priorities, independently of clock age.
+        for id in [a1,a2,a3,b1,b2,b3] {
+            a.db.set_job_schedule(id,Some(2),&[]).unwrap();
+        }
+        let release=|id:i64,repo:&str| {
+            assert!(a.lk.lock().unwrap().remove(&id));
+            assert!(a.act.lock().unwrap().remove(&format!("{repo} local")));
+            assert!(a.db.n("select admitted_at from job_schedule where job=?",pa![id])>0);
+            a.db.jset(id,&[("st",json!("done"))]);
+        };
+
+        // A's other active checkout is on a distinct host: A remains
+        // eligible but B should receive the next lane at equal priority.
+        a.act.lock().unwrap().insert("o/a other".into());
+        assert_eq!(pick(&a,"local",false).await,Some(b1));
+        release(b1,"o/b");
+        a.act.lock().unwrap().remove("o/a other");
+        assert_eq!(pick(&a,"local",false).await,Some(a1));
+        release(a1,"o/a");
+
+        // Supply strictly ordered historical receipts instead of assuming
+        // consecutive real admissions have distinct millisecond timestamps.
+        a.db.run("update job_schedule set admitted_at=10 where job=?",pa![b1]);
+        a.db.run("update job_schedule set admitted_at=20 where job=?",pa![a1]);
+        assert_eq!(pick(&a,"local",false).await,Some(b2));
+        release(b2,"o/b");
+
+        // A healthy repository cannot be starved by an ineligible candidate.
+        a.db.run("update job_schedule set retry_after=? where job=?",pa![now().saturating_add(3_600_000),a2]);
+        a.db.run("update job_schedule set retry_after=? where job=?",pa![now().saturating_add(3_600_000),a3]);
+        assert_eq!(pick(&a,"local",false).await,Some(b3));
+        release(b3,"o/b");
+        assert_eq!(pick(&a,"local",false).await,None);
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert!(a.act.lock().unwrap().is_empty());
+
+        // Restore two candidates and give the more recently served repo P0.
+        let b4=a.db.jnew("o/b",4,"fix","fixture","","ready","",json!({"issue_priority":2}),None,0.0);
+        a.db.run("update job_schedule set retry_after=0 where job in (?,?)",pa![a2,a3]);
+        a.db.run("update job_schedule set admitted_at=1 where job in (?,?,?)",pa![b1,b2,b3]);
+        a.db.set_job_schedule(a3,Some(0),&[]).unwrap();
+        assert_eq!(pick(&a,"local",false).await,Some(a3));
+        assert!(!a.lk.lock().unwrap().contains(&b4));
+        release(a3,"o/a");
+        assert_eq!(pick(&a,"local",false).await,Some(b4));
+        release(b4,"o/b");
+        assert_eq!(pick(&a,"local",false).await,Some(a2));
+        release(a2,"o/a");
+        assert_eq!(pick(&a,"local",false).await,None);
+    }
+
     #[test]
     fn aging_promotes_automatic_fixes_only_and_never_crosses_critical_priority() {
         let at=1+4*86_400_000;
