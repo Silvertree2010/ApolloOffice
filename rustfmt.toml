@@ -1,0 +1,3 @@
+# Match the current Cargo.toml edition; keep the default formatting heuristics.
+edition = "2021"
+style_edition = "2021"

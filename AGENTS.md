@@ -33,7 +33,7 @@ Usar a toolchain e as versões configuradas no CI, incluindo rustfmt e clippy. P
 
 Executar também os gates aplicáveis: cargo build --release --locked; node --test; python3 -m unittest discover -s quality -p 'test_*.py'; python3 -m unittest discover -s adapters/opencode -p 'test_*.py'; Chromium desktop/mobile e Docker/SSH isolados conforme workflow e risco. A matriz CI real é a referência; distinguir checks não aplicáveis de aprovados.
 
-Se faltar toolchain, ambiente ou acesso, preferir execução noutro ambiente autorizado; declarar a exceção, manter draft, não afirmar validação local. Formatação manual não substitui Rustfmt. Nunca suprimir avisos, ignorar testes, reduzir gates ou alterar workflow para obter verde. Corrigir todos os hunks do formatador, inclusive fixtures, closures e chamadas; não confundir aprovação de uma plataforma com a matriz.
+Se faltar toolchain, ambiente ou acesso, preferir execução noutro ambiente autorizado; declarar a exceção, manter draft, não afirmar validação local. Formatação manual não substitui Rustfmt. Confirmar a versão efetiva de rustc/Rustfmt e as edições declaradas em rustfmt.toml; repetir fmt após sincronizar a base. Não tratar contagem de colunas ou heurísticas aprendidas como validação. Sem formatador disponível, privilegiar aceitação não Rust e auditoria até obter ambiente autorizado; qualquer exceção Rust deve ficar em draft com a limitação explícita. Ver KB-FMT-001–004 no registo de aprendizagem. Nunca suprimir avisos, ignorar testes, reduzir gates ou alterar workflow para obter verde. Corrigir todos os hunks do formatador, inclusive fixtures, closures e chamadas; não confundir aprovação de uma plataforma com a matriz.
 
 ## 4. Regras de código e testes
 
