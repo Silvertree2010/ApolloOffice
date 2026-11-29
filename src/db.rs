@@ -6,6 +6,12 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct Db(pub Arc<Mutex<Connection>>);
 
+pub struct RetryObservation {
+    pub job: Job,
+    raw_data: String,
+    updated_at: i64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HunterFinding {
     Queued,
@@ -1087,28 +1093,82 @@ impl Db {
         Ok(())
     }
 
-    /// Keep the existing host-retry policy, but persist the next eligible time
-    /// in the same transaction as the queue state (including approved submit).
+    /// Capture the exact stored metadata and state before preparing a retry.
+    pub fn observe_retry(&self, id: i64) -> rusqlite::Result<RetryObservation> {
+        let row = self
+            .try_all(
+                "select *,d as retry_raw_data from jobs where id=?",
+                crate::pa![id],
+            )?
+            .into_iter()
+            .next()
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if !row["d"].is_object() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let raw_data = row["retry_raw_data"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .to_string();
+        let updated_at = row["t1"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+        Ok(RetryObservation {
+            job: Job::of(row),
+            raw_data,
+            updated_at,
+        })
+    }
+
+    /// Keep the retry deadline and queue transition atomic; reject stale
+    /// observations rather than replacing a newer job or its CI budget.
     pub fn defer_host_retry(
         &self,
+        observed: &RetryObservation,
         job: &Job,
         retry_after: i64,
         reason: &str,
     ) -> rusqlite::Result<()> {
         let mut c = self.0.lock().unwrap();
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old = &observed.job;
         let st = if job.st == "submit" {
             "submit"
         } else {
             "ready"
         };
-        let changed = tx.execute("update jobs set st=?,d=?,t1=? where id=? and st not in ('done','drop','approve','park')",
-            rusqlite::params![st,job.d.to_string(),now(),job.id])?;
+        if job.id != old.id
+            || job.repo != old.repo
+            || job.kind != old.kind
+            || job.num != old.num
+            || job.pr != old.pr
+            || job.t0 != old.t0
+            || !job.d.is_object()
+            || job.d.get("ci_infra_attempts") != old.d.get("ci_infra_attempts")
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let data = job.d.to_string();
+        let at = now();
+        let changed = tx.execute(
+            "update jobs set st=?1,d=?2,t1=?3 where id=?4 and repo=?5 and kind=?6 and num=?7 and pr is ?8 and t0=?9 and st=?10 and t1=?11 and d=?12 and st not in ('done','drop','approve','park')",
+            rusqlite::params![st,data,at,old.id,old.repo,old.kind,old.num,old.pr,old.t0,old.st,observed.updated_at,observed.raw_data],
+        )?;
         if changed != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        tx.execute("insert into job_schedule(job,retry_after,retry_reason) values(?,?,?) on conflict(job) do update set retry_after=excluded.retry_after,retry_reason=excluded.retry_reason",
-            rusqlite::params![job.id,retry_after,reason])?;
+        if tx.execute(
+            "insert into job_schedule(job,retry_after,retry_reason) values(?,?,?) on conflict(job) do update set retry_after=excluded.retry_after,retry_reason=excluded.retry_reason",
+            rusqlite::params![job.id,retry_after,reason],
+        )? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let persisted: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and kind=?3 and num=?4 and pr is ?5 and t0=?6 and st=?7 and t1=?8 and d=?9) and exists(select 1 from job_schedule where job=?1 and retry_after=?10 and retry_reason=?11)",
+            rusqlite::params![old.id,old.repo,old.kind,old.num,old.pr,old.t0,st,at,data,retry_after,reason],
+            |row| row.get(0),
+        )?;
+        if !persisted {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.commit()?;
         crate::app::chg();
         Ok(())
@@ -2800,16 +2860,61 @@ mod schedule_tests {
                 ("d", json!({"ap":true,"h":"local","ir":1})),
             ],
         );
-        let j = db.jg(id).unwrap();
-        db.defer_host_retry(&j, 1000, "host unavailable").unwrap();
+        let observed = db.observe_retry(id).unwrap();
+        db.defer_host_retry(&observed, &observed.job, 1000, "host unavailable")
+            .unwrap();
         assert!(!db.schedule_eligible(id, "o/r", 999).unwrap());
         assert!(db.schedule_eligible(id, "o/r", 1000).unwrap());
         assert_eq!(db.jg(id).unwrap().st, "submit");
         assert_eq!(db.jg(id).unwrap().d["ap"], true);
         assert_eq!(db.n("select manual_priority from job_schedule", vec![]), 1);
         db.jset(id, &[("st", json!("drop"))]);
-        assert!(db.defer_host_retry(&j, 2000, "late retry").is_err());
+        assert!(db
+            .defer_host_retry(&observed, &observed.job, 2000, "late retry")
+            .is_err());
         assert!(!db.schedule_eligible(id, "o/r", 3000).unwrap());
+    }
+    #[test]
+    fn retry_rejects_stale_budget_and_rolls_back_incomplete_writes() {
+        let db = Db::mem();
+        let id = job(&db, 1);
+        db.jset(
+            id,
+            &[("st", json!("ci")), ("d", json!({"ci_infra_attempts":1}))],
+        );
+        let stale = db.observe_retry(id).unwrap();
+        let mut proposed = stale.job.clone();
+        proposed.d["deferred_count"] = json!(1);
+        db.jset(id, &[("d", json!({"ci_infra_attempts":2}))]);
+        assert!(db
+            .defer_host_retry(&stale, &proposed, 1000, "stale")
+            .is_err());
+        assert_eq!(db.jg(id).unwrap().d["ci_infra_attempts"], 2);
+        assert_eq!(db.n("select count(*) from job_schedule", vec![]), 0);
+
+        let current = db.observe_retry(id).unwrap();
+        let mut proposed = current.job.clone();
+        proposed.d["deferred_count"] = json!(1);
+        for fault in [
+            "create trigger retry_fault after update on jobs begin update jobs set d=old.d where id=new.id; end;",
+            "create trigger retry_fault before insert on job_schedule begin select raise(ignore); end;",
+            "create trigger retry_fault after insert on job_schedule begin update job_schedule set retry_after=0 where job=new.job; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(db
+                .defer_host_retry(&current, &proposed, 1000, "retry")
+                .is_err());
+            assert_eq!(db.jg(id).unwrap().st, "ci");
+            assert_eq!(db.jg(id).unwrap().d, current.job.d);
+            assert_eq!(db.n("select count(*) from job_schedule", vec![]), 0);
+            db.run("drop trigger retry_fault", vec![]);
+        }
+        db.defer_host_retry(&current, &proposed, 1000, "retry")
+            .unwrap();
+        assert_eq!(db.jg(id).unwrap().st, "ready");
+        assert_eq!(db.jg(id).unwrap().d, proposed.d);
+        assert!(!db.schedule_eligible(id, "o/r", 999).unwrap());
+        assert!(db.schedule_eligible(id, "o/r", 1000).unwrap());
     }
 }
 

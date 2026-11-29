@@ -16,6 +16,8 @@ fn category(reason: &str) -> &'static str {
         "deliberado"
     } else if s.starts_with("guard") || s.starts_with("vet") {
         "triagem"
+    } else if s.starts_with("ci retry budget") {
+        "investigar"
     } else if s.starts_with("machine kept failing") || crate::app::netish(reason) {
         "transitorio"
     } else {
@@ -257,6 +259,9 @@ fn retry_snapshot_with_head(
         None
     };
     if let Some(map) = data.as_object_mut() {
+        if !automatic {
+            map.remove("ci_infra_attempts");
+        }
         for key in [
             "h",
             "rs",
@@ -639,6 +644,23 @@ mod tests {
         let j = a.db.jg(id).unwrap();
         assert_eq!(j.st, "vet");
         assert!(j.d["br"].is_null());
+    }
+
+    #[test]
+    fn ci_budget_exhaustion_requires_owner_and_manual_retry_resets_budget() {
+        let a = setup();
+        let id = dropped(
+            &a,
+            "CI retry budget exhausted; owner intervention required (ECONNRESET)",
+            json!({"ci_infra_attempts":3}),
+        );
+        assert_eq!(
+            retry(&a, id, true),
+            Err("Drop não elegível para recuperação segura")
+        );
+        assert_eq!(a.db.jg(id).unwrap().d["ci_infra_attempts"], 3);
+        assert_eq!(retry(&a, id, false), Ok(true));
+        assert!(a.db.jg(id).unwrap().d.get("ci_infra_attempts").is_none());
     }
 
     #[test]
