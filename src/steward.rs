@@ -493,32 +493,55 @@ async fn route_tracked_rebases(a: &Ax, repo: &str, listed: &[Value]) -> Result<(
     Ok(())
 }
 
+struct ScanPolicy {
+    merge_enabled: bool,
+    repair_enabled: bool,
+    coderabbit_request_enabled: bool,
+    coderabbit_repair_enabled: bool,
+    local_merge_enabled: bool,
+}
+
+fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
+    let rows = db
+        .try_all(
+            "select auto_merge,steward_repair,coderabbit_review,coderabbit_repair,local_merge
+             from rp where full=? and on_=1",
+            pa![repo.to_string()],
+        )
+        .map_err(|error| format!("Steward policy unavailable: {error}"))?;
+    let [row] = rows.as_slice() else {
+        return Err("Steward repository is not uniquely active".into());
+    };
+    let flag = |name: &str| match row[name].as_i64() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(format!("Invalid Steward policy flag: {name}")),
+    };
+    let merge_enabled = flag("auto_merge")?;
+    let local_merge = flag("local_merge")?;
+    Ok(ScanPolicy {
+        merge_enabled,
+        repair_enabled: flag("steward_repair")?,
+        coderabbit_request_enabled: flag("coderabbit_review")?,
+        coderabbit_repair_enabled: flag("coderabbit_repair")?,
+        local_merge_enabled: merge_enabled && local_merge,
+    })
+}
+
 pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let data = complete_open_prs(repo).await?;
     let list = data.as_slice();
     let report = assess(list);
-    // Só recuperar falhas transitórias depois de obter PRs atuais do GitHub.
+    let ScanPolicy {
+        merge_enabled,
+        repair_enabled,
+        coderabbit_request_enabled,
+        coderabbit_repair_enabled,
+        local_merge_enabled,
+    } = scan_policy(&a.db, repo)?;
+    // Só recuperar falhas transitórias depois de obter PRs atuais do GitHub
+    // e confirmar que a política local pode ser lida.
     crate::drop_recovery::scan(a, repo, list).await;
-    let merge_enabled = a.db.n(
-        "select auto_merge from rp where full=? and on_=1",
-        pa![repo.to_string()],
-    ) == 1;
-    let repair_enabled = a.db.n(
-        "select steward_repair from rp where full=? and on_=1",
-        pa![repo.to_string()],
-    ) == 1;
-    let coderabbit_request_enabled = a.db.n(
-        "select coderabbit_review from rp where full=? and on_=1",
-        pa![repo.to_string()],
-    ) == 1;
-    let coderabbit_repair_enabled = a.db.n(
-        "select coderabbit_repair from rp where full=? and on_=1",
-        pa![repo.to_string()],
-    ) == 1;
-    let local_merge_enabled = a.db.n(
-        "select local_merge from rp where full=? and on_=1 and auto_merge=1",
-        pa![repo.to_string()],
-    ) == 1;
     let summary = json!({
         "review_requested": report.iter().filter(|p| p["review"] == "CHANGES_REQUESTED").count(),
         "ci_failed": report.iter().filter(|p| p["checks"] == "falhou").count(),
@@ -642,6 +665,51 @@ mod tests {
             "statusCheckRollup":[{"name":"test-suite","conclusion":"SUCCESS"}],
             "files":[{"path":path}]
         })
+    }
+
+    #[test]
+    fn scan_policy_distinguishes_disabled_flags_from_unavailable_policy() {
+        let db = crate::db::Db::mem();
+        assert!(scan_policy(&db, "o/r").is_err());
+        db.run(
+            "insert into rp(full,on_,auto_merge,steward_repair,coderabbit_review,coderabbit_repair,local_merge)
+             values('o/r',1,0,0,0,0,1)",
+            pa![],
+        );
+        let policy = scan_policy(&db, "o/r").unwrap();
+        assert!(!policy.merge_enabled);
+        assert!(!policy.repair_enabled);
+        assert!(!policy.coderabbit_request_enabled);
+        assert!(!policy.coderabbit_repair_enabled);
+        assert!(!policy.local_merge_enabled);
+        db.run(
+            "update rp set auto_merge=1,steward_repair=1,coderabbit_review=1,coderabbit_repair=1",
+            pa![],
+        );
+        let policy = scan_policy(&db, "o/r").unwrap();
+        assert!(policy.merge_enabled);
+        assert!(policy.repair_enabled);
+        assert!(policy.coderabbit_request_enabled);
+        assert!(policy.coderabbit_repair_enabled);
+        assert!(policy.local_merge_enabled);
+        for flag in [
+            "auto_merge",
+            "steward_repair",
+            "coderabbit_review",
+            "coderabbit_repair",
+            "local_merge",
+        ] {
+            db.run(&format!("update rp set {flag}=2"), pa![]);
+            assert!(scan_policy(&db, "o/r").is_err(), "{flag}");
+            db.run(&format!("update rp set {flag}=1"), pa![]);
+        }
+        db.run("update rp set on_=0", pa![]);
+        assert!(scan_policy(&db, "o/r").is_err());
+        db.run("alter table rp rename to unavailable_rp", pa![]);
+        assert!(scan_policy(&db, "o/r")
+            .err()
+            .unwrap()
+            .contains("policy unavailable"));
     }
 
     #[test]
