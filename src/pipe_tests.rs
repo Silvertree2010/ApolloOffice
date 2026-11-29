@@ -458,6 +458,85 @@ mod t {
     }
 
     #[test]
+    fn concurrent_dependency_edits_and_admission_survive_reopen() {
+        let path = std::env::temp_dir().join(format!("apollo-dependency-race-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let db = crate::db::Db::open(&file).unwrap();
+        db.run("insert into rp(full,on_,ci) values('o/r',1,'true')", pa![]);
+        let first = db.jnew("o/r",1,"fix","first","","ready","",json!({}),None,0.0);
+        let second = db.jnew("o/r",2,"fix","second","","ready","",json!({}),None,0.0);
+        let left = crate::db::Db::open(&file).unwrap();
+        let right = crate::db::Db::open(&file).unwrap();
+
+        // Two independent connections, not merely one shared Rust mutex.
+        left.0.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        {
+            let mut connection = db.0.lock().unwrap();
+            let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            let error = left.set_job_schedule(first, Some(0), &[second]).unwrap_err();
+            assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+            transaction.rollback().unwrap();
+        }
+        assert_eq!(db.n("select count(*) from job_dependencies",pa![]),0);
+        assert_eq!(db.n("select count(*) from job_schedule",pa![]),0);
+        left.0.lock().unwrap().busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (one,two) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                left.set_job_schedule(first, Some(0), &[second])
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                right.set_job_schedule(second, Some(0), &[first])
+            });
+            (a.join().unwrap(),b.join().unwrap())
+        });
+        let (target, prerequisite) = match (one,two) {
+            (Ok(()),Err(rusqlite::Error::InvalidQuery)) => (first,second),
+            (Err(rusqlite::Error::InvalidQuery),Ok(())) => (second,first),
+            other => panic!("expected one committed edit and one cycle rejection: {other:?}"),
+        };
+        std::mem::drop(left);
+        std::mem::drop(right);
+        std::mem::drop(db);
+
+        {
+            let db = crate::db::Db::open(&file).unwrap();
+            assert_eq!(db.n("select count(*) from job_dependencies",pa![]),1);
+            assert_eq!(db.n("select prerequisite from job_dependencies where job=?",pa![target]),prerequisite);
+            assert_eq!(db.n("select count(*) from job_schedule",pa![]),1);
+            let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+            let reserved = std::cell::Cell::new(0);
+            let attempt = || record_ci_admission(&a,"o/r","",target,||reserved.set(reserved.get()+1));
+            assert!(!a.db.schedule_eligible(target,"o/r",now()).unwrap());
+            assert!(!matches!(attempt(),Ok(true)));
+            a.db.jset(prerequisite,&[("st",json!("done")),("pr",json!(7))]);
+            a.db.run("insert into prs(repo,num,st) values('other/r',7,'merged'),('o/r',7,'open')",pa![]);
+            assert!(!matches!(attempt(),Ok(true)));
+            a.db.run("update prs set st='merged' where repo='o/r' and num=7",pa![]);
+            a.db.run("update job_schedule set retry_after=? where job=?",pa![now().saturating_add(3_600_000),target]);
+            assert!(!matches!(attempt(),Ok(true)));
+            assert_eq!(reserved.get(),0);
+            a.db.run("update job_schedule set retry_after=0 where job=?",pa![target]);
+            assert!(a.db.schedule_eligible(target,"o/r",now()).unwrap());
+            // A later write inside admission invalidates the prerequisite.
+            // The reservation callback must not run on this stale decision.
+            a.db.run("create trigger dependency_revoked after update on job_schedule begin update prs set st='open' where repo='o/r' and num=7; end;",pa![]);
+            assert!(attempt().is_err());
+            assert_eq!(reserved.get(),0);
+            assert_eq!(a.db.n("select count(*) from prs where repo='o/r' and num=7 and st='merged'",pa![]),1);
+            assert_eq!(a.db.n("select admitted_at from job_schedule where job=?",pa![target]),0);
+            a.db.run("drop trigger dependency_revoked",pa![]);
+            assert!(attempt().unwrap());
+            assert_eq!(reserved.get(),1);
+            assert!(a.db.n("select admitted_at from job_schedule where job=?",pa![target])>0);
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn disk_full_admission_does_not_reserve_lane_or_persist_history() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
