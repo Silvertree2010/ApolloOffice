@@ -932,18 +932,73 @@ fn update_retry_deferred(previous: &Value, head: &str, base: &str, now: i64) -> 
 
 /// A API GitHub disponibiliza checks obrigatórios em `contexts` e/ou `checks`.
 /// Ambos têm de indicar uma exigência concreta; listas vazias não autorizam merge.
-fn has_required_status_checks(protection: &Value) -> bool {
-    let required = &protection["required_status_checks"];
-    required["contexts"].as_array().is_some_and(|contexts| {
-        contexts
-            .iter()
-            .any(|x| x.as_str().is_some_and(|name| !name.trim().is_empty()))
-    }) || required["checks"].as_array().is_some_and(|checks| {
-        checks.iter().any(|x| {
-            x["context"]
+// Read both legacy contexts and modern app-bound checks. A modern entry
+// overrides the source requirement for the same legacy context. An incomplete
+// or contradictory inventory is not evidence of permission.
+fn required_status_checks(
+    protection: &Value,
+) -> Option<std::collections::BTreeMap<&str, Option<i64>>> {
+    let required = protection["required_status_checks"].as_object()?;
+    let mut result = std::collections::BTreeMap::new();
+    if let Some(contexts) = required.get("contexts") {
+        for context in contexts.as_array()? {
+            let name = context.as_str().filter(|name| !name.trim().is_empty())?;
+            if result.insert(name, None).is_some() {
+                return None;
+            }
+        }
+    }
+    if let Some(checks) = required.get("checks") {
+        let mut names = std::collections::BTreeSet::new();
+        for check in checks.as_array()? {
+            let name = check["context"]
                 .as_str()
-                .is_some_and(|name| !name.trim().is_empty())
-        })
+                .filter(|name| !name.trim().is_empty())?;
+            if !names.insert(name) {
+                return None;
+            }
+            // GitHub returns null for an unbound check. -1 explicitly allows
+            // any app. A missing or malformed source is not an unbound check.
+            let app = match check.get("app_id")? {
+                Value::Null => None,
+                value => match value.as_i64()? {
+                    -1 => None,
+                    id if id > 0 => Some(id),
+                    _ => return None,
+                },
+            };
+            result.insert(name, app);
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
+
+fn has_required_status_checks(protection: &Value) -> bool {
+    required_status_checks(protection).is_some()
+}
+
+fn required_checks_satisfied(protection: &Value, checks: &Value, statuses: &Value) -> bool {
+    let Some(required) = required_status_checks(protection) else {
+        return false;
+    };
+    let (Some(runs), Some(contexts)) = (
+        checks["check_runs"].as_array(),
+        statuses["statuses"].as_array(),
+    ) else {
+        return false;
+    };
+    required.into_iter().all(|(name, app)| {
+        runs.iter().any(|run| {
+            run["name"] == name
+                && run["status"] == "completed"
+                && run["conclusion"] == "success"
+                && app.is_none_or(|id| run["app"]["id"].as_i64() == Some(id))
+        }) || (app.is_none()
+            && contexts
+                .iter()
+                .any(|status| status["context"] == name && status["state"] == "success"))
+        // The combined status API does not prove a GitHub App's identity;
+        // a legacy status alone cannot satisfy an app-bound requirement.
     })
 }
 
@@ -1194,10 +1249,19 @@ fn review_gate(reviews: &Value, expected: &ExpectedMerge<'_>) -> bool {
     }
 }
 
-fn check_gate(checks: &Value, statuses: &Value, mode: MergeMode) -> bool {
+fn check_gate(
+    checks: &Value,
+    statuses: &Value,
+    mode: MergeMode,
+    protection: Option<&Value>,
+) -> bool {
     match mode {
         MergeMode::Blocked => false,
-        MergeMode::Protected => ci_verified(checks, statuses),
+        MergeMode::Protected => {
+            ci_verified(checks, statuses)
+                && protection
+                    .is_some_and(|rules| required_checks_satisfied(rules, checks, statuses))
+        }
         MergeMode::Local => remote_checks_clean(checks, statuses),
     }
 }
@@ -1236,7 +1300,12 @@ fn final_gate(
         }
         && r.threads_resolved
         && review_gate(&r.reviews, expected)
-        && check_gate(&r.checks, &r.statuses, expected.mode))
+        && check_gate(
+            &r.checks,
+            &r.statuses,
+            expected.mode,
+            expected.protection.as_ref(),
+        ))
 }
 
 async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result<bool, String> {
@@ -1393,7 +1462,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         return Ok(false);
     }
     let (checks, statuses) = all_checks(repo, &head).await?;
-    if !check_gate(&checks, &statuses, mode) {
+    if !check_gate(&checks, &statuses, mode, protection.as_ref()) {
         return Ok(false);
     }
     let reviews =
@@ -1871,6 +1940,73 @@ mod tests {
             "user":{"login":"maintainer","type":"User"}
         }]);
         assert!(!final_gate(Ok(snapshot), &e).unwrap());
+    }
+
+    #[test]
+    fn protected_merge_requires_every_named_check_and_bound_app() {
+        let mut expected = sample_expected();
+        expected.mode = MergeMode::Protected;
+        expected.protection = Some(json!({"required_status_checks":{
+            "contexts":["test-suite","legacy"],
+            "checks":[{"context":"test-suite","app_id":123}]
+        }}));
+        let snapshot = || {
+            let mut reads = sample_final_reads();
+            reads.mode = expected.mode;
+            reads.branch["protected"] = json!(true);
+            reads.protection = expected.protection.clone();
+            reads.checks = json!({"total_count":1,"check_runs":[{
+                "name":"test-suite","status":"completed","conclusion":"success","app":{"id":123}
+            }]});
+            reads.statuses = json!({"state":"success","statuses":[
+                {"context":"legacy","state":"success"}
+            ]});
+            reads.reviews = json!([{
+                "state":"APPROVED","commit_id":expected.head,
+                "user":{"login":"maintainer","type":"User"}
+            }]);
+            reads
+        };
+        assert!(final_gate(Ok(snapshot()), &expected).unwrap());
+        let mut reads = snapshot();
+        reads.checks["check_runs"][0]["name"] = json!("other-test");
+        assert!(!final_gate(Ok(reads), &expected).unwrap());
+        let mut reads = snapshot();
+        reads.checks["check_runs"][0]["app"]["id"] = json!(456);
+        assert!(!final_gate(Ok(reads), &expected).unwrap());
+        let mut reads = snapshot();
+        reads.checks["check_runs"][0]["app"] = Value::Null;
+        reads.statuses["statuses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"context":"test-suite","state":"success"}));
+        assert!(!final_gate(Ok(reads), &expected).unwrap());
+        let mut reads = snapshot();
+        reads.statuses["statuses"] = json!([]);
+        assert!(!final_gate(Ok(reads), &expected).unwrap());
+
+        for rules in [
+            json!({"contexts":["test-suite",null]}),
+            json!({"contexts":["test-suite"],"checks":[{"context":"test-suite"}]}),
+            json!({"checks":[{"context":"test-suite","app_id":"123"}]}),
+            json!({"checks":[{"context":"test-suite","app_id":0}]}),
+            json!({"checks":[{"context":"test-suite","app_id":123},{"context":"test-suite","app_id":456}]}),
+        ] {
+            assert!(!has_required_status_checks(
+                &json!({"required_status_checks":rules})
+            ));
+        }
+        for app in [Value::Null, json!(-1)] {
+            let protection = json!({"required_status_checks":{
+                "checks":[{"context":"test-suite","app_id":app}]
+            }});
+            let reads = snapshot();
+            assert!(required_checks_satisfied(
+                &protection,
+                &reads.checks,
+                &reads.statuses
+            ));
+        }
     }
 
     #[test]
