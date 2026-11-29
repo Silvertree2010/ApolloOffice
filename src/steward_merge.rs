@@ -1262,12 +1262,63 @@ fn pr_current(pr: &Value, expected: &ExpectedMerge<'_>) -> bool {
         && (expected.mode != MergeMode::Local || pr["head"]["repo"]["full_name"] == expected.repo)
 }
 
-fn merge_confirmed(pr: &Value, expected: &ExpectedMerge<'_>) -> bool {
+fn merge_confirmed(pr: &Value, expected: &ExpectedMerge<'_>, merge_sha: &str) -> bool {
     expected.number > 0
+        && valid_sha(merge_sha)
         && pr["number"] == expected.number
+        && pr["state"] == "closed"
         && pr["merged"] == true
+        && pr["merge_commit_sha"] == merge_sha
+        && pr["merged_at"]
+            .as_str()
+            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
         && pr["head"]["sha"] == expected.head
+        && pr["base"]["ref"] == expected.base
         && pr["base"]["repo"]["full_name"] == expected.repo
+        && pr["user"]["login"] == expected.author
+}
+
+// Store the independently confirmed remote receipt even for untracked PRs.
+// Never announce a locally completed merge if the transaction failed.
+fn persist_merge_receipt(
+    db: &crate::db::Db,
+    expected: &ExpectedMerge<'_>,
+    merge_sha: &str,
+    confirm: &Value,
+) -> rusqlite::Result<()> {
+    if !merge_confirmed(confirm, expected, merge_sha) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let merged_at = confirm["merged_at"].as_str().unwrap_or_default();
+    let key = format!("steward:merged:{}#{}", expected.repo, expected.number);
+    let receipt = json!({
+        "head":expected.head,"base":expected.base,"base_sha":expected.base_sha,
+        "merge_sha":merge_sha,"merged_at":merged_at,"author":expected.author
+    })
+    .to_string();
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
+        "insert into kv(k,v) values(?1,?2) on conflict(k) do nothing",
+        rusqlite::params![key, receipt],
+    )?;
+    tx.execute(
+        "update prs set st='merged',merged=?1 where repo=?2 and num=?3 and st='open'",
+        rusqlite::params![merged_at, expected.repo, expected.number],
+    )?;
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from kv where k=?1 and v=?2)
+         and not exists(select 1 from prs where repo=?3 and num=?4
+           and (st is not 'merged' or merged is not ?5))",
+        rusqlite::params![key, receipt, expected.repo, expected.number, merged_at],
+        |row| row.get(0),
+    )?;
+    if !exact {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
 }
 
 fn review_gate(reviews: &Value, expected: &ExpectedMerge<'_>) -> bool {
@@ -1654,16 +1705,18 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if merged["merged"] != true {
         return Err(format!("GitHub não confirmou o merge de {repo}#{number}"));
     }
+    let merge_sha = merged["sha"]
+        .as_str()
+        .filter(|sha| valid_sha(sha))
+        .ok_or("GitHub merge response missing valid commit SHA")?;
     let confirm = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
-    if !merge_confirmed(&confirm, &expected) {
+    if !merge_confirmed(&confirm, &expected, merge_sha) {
         return Err(format!(
             "Merge de {repo}#{number} não confirmado por leitura"
         ));
     }
-    a.db.run(
-        "update prs set st='merged',merged=? where repo=? and num=?",
-        pa![chrono::Utc::now().to_rfc3339(), repo.to_string(), number],
-    );
+    persist_merge_receipt(&a.db, &expected, merge_sha, &confirm)
+        .map_err(|error| format!("GitHub merge confirmed but local receipt failed: {error}"))?;
     a.say(
         "submit",
         &format!("PR integrada e verificada: {repo}#{number}"),
@@ -1884,19 +1937,71 @@ mod tests {
         assert!(!final_gate(Ok(snapshot), &e).unwrap());
 
         let mut pr = sample_final_reads().pr;
+        let merge_sha = "e".repeat(40);
         pr["merged"] = json!(true);
-        assert!(merge_confirmed(&pr, &e));
+        pr["state"] = json!("closed");
+        pr["merge_commit_sha"] = json!(merge_sha);
+        pr["merged_at"] = json!("2026-01-01T00:00:00Z");
+        assert!(merge_confirmed(&pr, &e, &merge_sha));
+        assert!(!merge_confirmed(&pr, &e, "invalid"));
         for (path, value) in [
             ("/number", json!(43)),
             ("/number", Value::Null),
             ("/merged", json!(false)),
+            ("/state", json!("open")),
+            ("/merge_commit_sha", json!("f".repeat(40))),
+            ("/merged_at", Value::Null),
+            ("/merged_at", json!("invalid")),
+            ("/base/ref", json!("release")),
+            ("/user/login", json!("other")),
             ("/head/sha", json!("c".repeat(40))),
             ("/base/repo/full_name", json!("other/repo")),
         ] {
             let mut changed = pr.clone();
             *changed.pointer_mut(path).unwrap() = value;
-            assert!(!merge_confirmed(&changed, &e));
+            assert!(!merge_confirmed(&changed, &e, &merge_sha));
         }
+    }
+
+    #[test]
+    fn merge_receipt_is_atomic_idempotent_and_rejects_conflicts() {
+        let db = crate::db::Db::mem();
+        let e = sample_expected();
+        let sha = "e".repeat(40);
+        let mut pr = sample_final_reads().pr;
+        pr["merged"] = json!(true);
+        pr["state"] = json!("closed");
+        pr["merge_commit_sha"] = json!(sha);
+        pr["merged_at"] = json!("2026-01-01T00:00:00Z");
+        let key = format!("steward:merged:{}#{}", e.repo, e.number);
+        db.run(
+            "insert into prs(repo,num,st,d) values(?,?,'open','{}')",
+            pa![e.repo.to_string(), e.number],
+        );
+        for sql in [
+            "create trigger merge_bad before update of st on prs
+             when new.st='merged' begin select raise(ignore); end",
+            "create trigger merge_bad after insert on kv
+             when new.k like 'steward:merged:%' begin
+               update kv set v='{}' where k=new.k;
+             end",
+        ] {
+            db.0.lock().unwrap().execute_batch(sql).unwrap();
+            assert!(persist_merge_receipt(&db, &e, &sha, &pr).is_err());
+            assert!(db.kg(&key).is_null());
+            assert_eq!(db.n("select count(*) from prs where st='open'", pa![]), 1);
+            db.run("drop trigger merge_bad", pa![]);
+        }
+        persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
+        let receipt = db.kg(&key);
+        assert_eq!(receipt["merge_sha"], sha);
+        assert_eq!(receipt["merged_at"], "2026-01-01T00:00:00Z");
+        persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
+        let other_sha = "f".repeat(40);
+        pr["merge_commit_sha"] = json!(other_sha);
+        assert!(persist_merge_receipt(&db, &e, &other_sha, &pr).is_err());
+        assert_eq!(db.kg(&key), receipt);
+        assert_eq!(db.n("select count(*) from prs where st='merged'", pa![]), 1);
     }
 
     #[test]

@@ -37,7 +37,8 @@ def github():
         (root / "merged").touch()
         return out({"merged": True, "sha": "e" * 40})
     if args == ["api", "repos/o/r/pulls/1"] and (root / "merged").exists():
-        return out(dict(fixture["rest"], state="closed", merged=True))
+        return out(dict(fixture["rest"], state="closed", merged=True,
+                        merge_commit_sha="e" * 40, merged_at="2026-01-01T00:00:00Z"))
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
         return out([])
     if args == ["api", "repos/o/r/branches/main"]:
@@ -152,6 +153,12 @@ def scenario(source_binary):
         assert len(list(root.glob("positive-branch-*"))) >= 2
         assert len(list(root.glob("positive-protection-*"))) >= 2
         assert (root / "merged").exists()
+        with closing(db_connection(root)) as db:
+            assert db.execute("select merged from prs where repo='o/r' and num=1").fetchone() == (
+                "2026-01-01T00:00:00Z",)
+        receipt = read_value(root, "steward:merged:o/r#1")
+        assert receipt["head"] == HEAD and receipt["merge_sha"] == "e" * 40
+        assert receipt["merged_at"] == "2026-01-01T00:00:00Z"
         assert read_value(root, "steward:merge_error:o/r") is None
         print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
 
