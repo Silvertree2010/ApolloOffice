@@ -941,6 +941,34 @@ mod t {
     }
 
     #[test]
+    fn gate_requires_current_tree_and_regression_proof_after_rebase() {
+        let head = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let snapshot = (head.clone(), tree.clone());
+        let mut job = Job::of(json!({"kind":"fix","d":{
+            "ci_tree":tree,"ci_verified_at":100,
+            "proof":{"b_exit":0,"fix_commit":head}
+        }}));
+        assert!(gate_ci_current(&job, &snapshot));
+        assert!(!gate_ci_current(&job, &("c".repeat(40), tree.clone())));
+        assert!(!gate_ci_current(&job, &(head.clone(), "c".repeat(40))));
+        job.d["proof"]["b_exit"] = json!(1);
+        assert!(!gate_ci_current(&job, &snapshot));
+        job.d["proof"]["b_exit"] = json!(0);
+        job.d["sq"] = json!(true);
+        assert!(gate_ci_current(&job, &("c".repeat(40), tree.clone())));
+        invalidate_gate_ci(&mut job.d);
+        assert!(!gate_ci_current(&job, &snapshot));
+        assert!(job.d["ci_evidence"].is_null());
+        assert_eq!(job.d["known"], json!([]));
+        job.d["ci_tree"] = json!(tree);
+        assert!(!gate_ci_current(&job, &snapshot));
+        job.d["ci_verified_at"] = json!(101);
+        assert!(gate_ci_current(&job, &snapshot));
+        assert!(!gate_ci_current(&job, &("invalid".into(), tree)));
+    }
+
+    #[test]
     fn publication_refspec_requires_recorded_and_imported_tree_identity() {
         let sha = "a".repeat(40);
         let tree = "b".repeat(40);

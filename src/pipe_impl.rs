@@ -3640,6 +3640,53 @@ async fn race(a: &Ax, j: &Job, at: &str) -> R<()> {
     Ok(())
 }
 
+fn ci_tree_verified(data: &Value, tree: &str) -> bool {
+    crate::db::valid_git_sha(tree)
+        && data["ci_tree"].as_str() == Some(tree)
+        && data["ci_verified_at"].as_i64().is_some_and(|at| at > 0)
+}
+
+fn gate_ci_current(j: &Job, snapshot: &(String, String)) -> bool {
+    crate::db::valid_git_sha(&snapshot.0)
+        && ci_tree_verified(&j.d, &snapshot.1)
+        && (j.d["sq"] == true
+            || (j.d["proof"]["b_exit"] == 0
+                && j.d["proof"]["fix_commit"].as_str() == Some(snapshot.0.as_str())))
+}
+
+fn invalidate_gate_ci(data: &mut Value) {
+    for key in ["ci_tree", "ci_verified_at", "ci_evidence"] {
+        data[key] = Value::Null;
+    }
+    data["known"] = json!([]);
+}
+
+async fn revalidate_gate_ci(a: &Ax, j: &mut Job) -> R<()> {
+    // A squashed candidate cannot reproduce the original two-commit proof.
+    if j.d["sq"] == true {
+        return drop("Missing current CI evidence for squashed candidate; owner intervention required");
+    }
+    let expected = ci_snapshot(a, j).await?;
+    let f = j.d["f"].clone();
+    let v = verify(a, j, &f).await?;
+    if !v.is_empty() {
+        return drop(format!("gate verification: {}", v.lines().next().unwrap_or("")));
+    }
+    require_ci_snapshot(&expected, &ci_snapshot(a, j).await?)?;
+    if j.d["proof"]["fix_commit"].as_str() != Some(expected.0.as_str()) {
+        return drop("Gate regression proof does not match candidate");
+    }
+    let c = ci_with_policy(a, j, false).await?;
+    if !c.is_empty() {
+        return drop(rbw(j, &c));
+    }
+    require_ci_snapshot(&expected, &ci_snapshot(a, j).await?)?;
+    if !gate_ci_current(j, &expected) {
+        return drop("Gate CI evidence missing or stale after validation");
+    }
+    Ok(())
+}
+
 async fn gate(a: &Ax, j: &mut Job) -> R<()> {
     a.db.jset(j.id, &[("st", json!("gate"))]);
     a.st("submit", "work", Some(j.id), "");
@@ -3706,6 +3753,15 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         }
     }
     if nb == j.s("base") {
+        let snapshot = ci_snapshot(a, j).await?;
+        if !gate_ci_current(j, &snapshot) {
+            a.say(
+                "submit",
+                "current candidate requires fresh regression and CI validation",
+                Some(j.id),
+            );
+            return revalidate_gate_ci(a, j).await;
+        }
         let result = crate::quality::check(a, j).await?;
         if !result.is_empty() {
             return drop(result);
@@ -3727,22 +3783,12 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         x(a, j, "git rebase --abort", 60).await;
         return drop("rebase conflict with the current default branch");
     }
-    let ob = j.s("base");
     j.d["base"] = json!(nb);
+    // Publish the new base without the previous CI proof, even when the
+    // rebase happens to preserve the tree. A retry must validate again.
+    invalidate_gate_ci(&mut j.d);
     a.db.jd(j);
-    let f = j.d["f"].clone();
-    let v = verify(a, j, &f).await?;
-    if !v.is_empty() {
-        j.d["base"] = json!(ob);
-        return drop(format!("after rebase: {}", v.lines().next().unwrap_or("")));
-    }
-    // Once the gate rebases, its new base and proof may already be persisted.
-    // Never defer here and later mistake that base for an already-green gate.
-    let c = ci_with_policy(a, j, false).await?;
-    if !c.is_empty() {
-        return drop(rbw(j, &c));
-    }
-    Ok(())
+    revalidate_gate_ci(a, j).await
 }
 
 async fn tmpl(r: &str) -> Option<String> {
@@ -4065,10 +4111,8 @@ fn submit_branch_lease(kind: &str, branch: &str, remote: Option<&str>, candidate
 // push. A commit amend/squash may change the OID, but not the tested tree.
 fn tested_publication_refspec(j: &Job, candidate: &str, tree: &str, branch: &str) -> R<String> {
     if !crate::db::valid_git_sha(candidate)
-        || !crate::db::valid_git_sha(tree)
-        || j.d["ci_tree"].as_str() != Some(tree)
+        || !ci_tree_verified(&j.d, tree)
         || j.d["publish_tree"].as_str() != Some(tree)
-        || !j.d["ci_verified_at"].as_i64().is_some_and(|at| at > 0)
     {
         return drop("Publication tree differs from recorded CI evidence or evidence missing; no push; fresh validation required");
     }
