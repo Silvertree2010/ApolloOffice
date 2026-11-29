@@ -334,6 +334,8 @@ fn commit_retry(
 ) -> rusqlite::Result<bool> {
     let mut connection = a.db.0.lock().unwrap();
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let updated = now();
+    let serialized = data.to_string();
     let changed = tx.execute(
         "update jobs set st=?1,why=?2,d=?3,t1=?4
          where id=?5 and st='drop' and kind='fix' and pr is null
@@ -359,8 +361,8 @@ fn commit_retry(
         rusqlite::params![
             next_state,
             message,
-            data.to_string(),
-            now(),
+            &serialized,
+            updated,
             job.id,
             snapshot.updated,
             job.why,
@@ -380,8 +382,42 @@ fn commit_retry(
         return Ok(false);
     }
     // Only an explicit manual retry can clear a previous owner cancellation.
+    let kill = format!("kill:{}", job.id);
     if !automatic {
-        tx.execute("delete from kv where k=?", [format!("kill:{}", job.id)])?;
+        tx.execute("delete from kv where k=?", [&kill])?;
+    }
+    // A successful UPDATE or DELETE can still be changed or ignored by a
+    // trigger. Verify the persisted result before publishing any recovery.
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from jobs
+         where id=?1 and st=?2 and why=?3 and d=?4 and t1=?5
+           and repo=?6 and num=?7 and t0=?8 and title=?9 and url=?10
+           and kind='fix' and pr is null
+           and not exists(select 1 from kv where k='submit_publication:' || jobs.id)
+           and not exists(select 1 from kv where k=?11 and (?12=0 or v is not 'false'))
+           and exists(select 1 from rp where full=jobs.repo and on_=1
+             and recovery_activation=?13 and ci=?14
+             and (?12=0 or auto_recover_drops=1)))",
+        rusqlite::params![
+            job.id,
+            next_state,
+            message,
+            serialized,
+            updated,
+            job.repo,
+            job.num,
+            job.t0,
+            job.title,
+            job.url,
+            kill,
+            automatic,
+            snapshot.activation,
+            snapshot.ci
+        ],
+        |row| row.get(0),
+    )?;
+    if !exact {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
     crate::app::chg();
@@ -835,6 +871,37 @@ mod tests {
         a.db.run("update jobs set d='{}' where id=?", pa![id]);
         assert!(commit().unwrap());
         assert!(!commit().unwrap());
+    }
+
+    #[test]
+    fn recovery_rolls_back_ignored_cancel_delete_and_changed_job() {
+        let a = setup();
+        let id = dropped(&a, "machine kept failing: timed out", json!({}));
+        let kill = format!("kill:{id}");
+        a.db.ks(&kill, &json!(true));
+        let (job, snapshot) = recovery_job(&a, id).unwrap();
+        for sql in [
+            "create trigger recovery_bad before delete on kv
+             when old.k like 'kill:%' begin select raise(ignore); end",
+            "create trigger recovery_bad after update on jobs
+             when new.st='ready' begin
+               update jobs set d=json_set(new.d,'$.ap',1) where id=new.id;
+             end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(sql).unwrap();
+            assert!(retry_snapshot(&a, &job, &snapshot, false).is_err());
+            let (current, current_snapshot) = recovery_job(&a, id).unwrap();
+            assert_eq!(current.st, "drop");
+            assert_eq!(current.d, job.d);
+            assert_eq!(current.why, job.why);
+            assert_eq!(current_snapshot.updated, snapshot.updated);
+            assert_eq!(a.db.kg(&kill), true);
+            a.db.run("drop trigger recovery_bad", pa![]);
+        }
+        assert_eq!(retry_snapshot(&a, &job, &snapshot, false), Ok(true));
+        assert_eq!(a.db.jg(id).unwrap().st, "ready");
+        assert!(a.db.kg(&kill).is_null());
+        assert_eq!(retry_snapshot(&a, &job, &snapshot, false), Ok(false));
     }
 
     #[test]
