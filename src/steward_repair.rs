@@ -185,6 +185,14 @@ fn admit_review(
         .as_str()
         .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
         .ok_or(rusqlite::Error::InvalidQuery)?;
+    let base_sha = body["steward_base_sha"]
+        .as_str()
+        .filter(|value| crate::db::valid_git_sha(value))
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let base_ref = body["steward_base_ref"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(rusqlite::Error::InvalidQuery)?;
     let key = format!("steward:repair:{repo}#{number}:{head}:{rid}");
     let activation = body["steward_activation"]
         .as_str()
@@ -195,11 +203,13 @@ fn admit_review(
     let eligible: bool = tx.query_row(
         "select exists(select 1 from rp where full=?1 and on_=1 and steward_repair=1 and steward_activation=?7)
          and exists(select 1 from prs where repo=?1 and num=?2 and st='open'
-           and upd=?8 and json_extract(d,'$.watcher_head')=?4)
+           and upd=?8 and json_extract(d,'$.watcher_head')=?4
+           and json_extract(d,'$.watcher_base_sha')=?9 and json_extract(d,'$.base')=?10)
          and exists(select 1 from kv,json_each(kv.v,'$.prs') p where kv.k=?3
            and json_extract(p.value,'$.number')=?2
            and json_extract(p.value,'$.head_sha')=?4
            and json_extract(p.value,'$.updated_at')=?8
+           and json_extract(p.value,'$.base_sha')=?9 and json_extract(p.value,'$.base')=?10
            and json_extract(p.value,'$.state')='revisao_pendente'
            and json_type(p.value,'$.overlaps')='array' and json_array_length(p.value,'$.overlaps')=0
            and json_type(p.value,'$.possible_duplicates')='array' and json_array_length(p.value,'$.possible_duplicates')=0)
@@ -207,38 +217,81 @@ fn admit_review(
          and not exists(select 1 from jobs where repo=?1 and pr=?2
            and ((kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
                 or (kind='review' and t0>=?6)))",
-        rusqlite::params![repo, number, format!("steward:{repo}"), head, key, since, activation, updated],
+        rusqlite::params![repo, number, format!("steward:{repo}"), head, key, since, activation, updated, base_sha, base_ref],
         |row| row.get(0),
     )?;
     if !eligible {
         return Ok(false);
     }
     let at = now();
-    tx.execute(
+    let why = format!("Revisão humana #{rid} no HEAD atual");
+    let data = body.to_string();
+    let receipt = json!({"at":at,"review_id":rid,"head":head}).to_string();
+    let inserted = tx.execute(
         "insert into jobs(repo,num,kind,title,url,st,why,d,pr,prio,t0,t1)
          values(?,?,'review',?,?,'ready',?,?,?,-1.0,?,?)",
-        rusqlite::params![
-            repo,
-            number,
-            title,
-            url,
-            format!("Revisão humana #{rid} no HEAD atual"),
-            body.to_string(),
-            number,
-            at,
-            at
-        ],
+        rusqlite::params![repo, number, title, url, why, data, number, at, at],
     )?;
-    tx.execute(
+    if inserted != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let job = tx.last_insert_rowid();
+    let recorded = tx.execute(
         "insert into kv(k,v) values(?,?)",
-        rusqlite::params![
-            key,
-            json!({"at":at,"review_id":rid,"head":head}).to_string()
-        ],
+        rusqlite::params![key, receipt],
     )?;
+    // Read both writes after the last statement: a trigger can ignore a
+    // write, mutate the receipt or change the previously inserted job.
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and pr=?3
+           and kind='review' and st='ready' and title=?4 and url=?5 and why=?6
+           and d=?7 and prio=-1.0 and t0=?8 and t1=?8)
+         and exists(select 1 from kv where k=?9 and v=?10)
+         and exists(select 1 from rp where full=?2 and on_=1 and steward_repair=1
+           and steward_activation=?11)
+         and exists(select 1 from prs where repo=?2 and num=?3 and st='open'
+           and upd=?12 and json_extract(d,'$.watcher_head')=?13
+           and json_extract(d,'$.watcher_base_sha')=?14 and json_extract(d,'$.base')=?15)
+         and exists(select 1 from kv,json_each(kv.v,'$.prs') p where kv.k=?16
+           and json_extract(p.value,'$.number')=?3
+           and json_extract(p.value,'$.head_sha')=?13
+           and json_extract(p.value,'$.updated_at')=?12
+           and json_extract(p.value,'$.base_sha')=?14 and json_extract(p.value,'$.base')=?15
+           and json_extract(p.value,'$.state')='revisao_pendente'
+           and json_type(p.value,'$.overlaps')='array' and json_array_length(p.value,'$.overlaps')=0
+           and json_type(p.value,'$.possible_duplicates')='array' and json_array_length(p.value,'$.possible_duplicates')=0)",
+        rusqlite::params![job, repo, number, title, url, why, data, at, key, receipt, activation, updated, head, base_sha, base_ref, format!("steward:{repo}")],
+        |row| row.get(0),
+    )?;
+    if recorded != 1 || !retained {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(true)
+}
+
+// Both remote observations must identify the exact inventoried PR and base.
+fn repair_snapshot_matches(listed: &Value, detail: &Value, number: i64) -> bool {
+    number > 0
+        && listed["number"] == number
+        && detail["number"] == number
+        && listed["headRefOid"]
+            .as_str()
+            .is_some_and(crate::db::valid_git_sha)
+        && listed["baseRefOid"]
+            .as_str()
+            .is_some_and(crate::db::valid_git_sha)
+        && listed["baseRefName"]
+            .as_str()
+            .is_some_and(|name| !name.trim().is_empty())
+        && listed["updatedAt"]
+            .as_str()
+            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+        && detail["head"]["sha"] == listed["headRefOid"]
+        && detail["base"]["sha"] == listed["baseRefOid"]
+        && detail["base"]["ref"] == listed["baseRefName"]
+        && detail["updated_at"] == listed["updatedAt"]
 }
 
 async fn enqueue(
@@ -283,12 +336,7 @@ async fn enqueue(
     let owner = detail["head"]["repo"]["owner"]["login"]
         .as_str()
         .unwrap_or("");
-    if !crate::db::valid_git_sha(head)
-        || head != pr["headRefOid"].as_str().unwrap_or("")
-        || detail["updated_at"] != pr["updatedAt"]
-        || !detail["updated_at"]
-            .as_str()
-            .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+    if !repair_snapshot_matches(pr, &detail, number)
         || detail["user"]["login"].as_str() != Some(me)
         || detail["base"]["repo"]["full_name"] != repo
         || detail["state"] != "open"
@@ -344,15 +392,13 @@ async fn enqueue(
         return Ok(false);
     }
     let fresh = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 45).await?;
-    if fresh["head"]["sha"] != head
+    if !repair_snapshot_matches(pr, &fresh, number)
         || fresh["state"] != "open"
         || fresh["draft"] != false
         || fresh["head"]["ref"] != branch
         || fresh["head"]["repo"]["full_name"] != repo
         || fresh["base"]["repo"]["full_name"] != repo
-        || fresh["base"]["ref"] != detail["base"]["ref"]
         || fresh["user"]["login"].as_str() != Some(me)
-        || fresh["updated_at"] != detail["updated_at"]
         || a.hold("watcher")
     {
         return Ok(false);
@@ -370,7 +416,9 @@ async fn enqueue(
         "steward_activation": activation,
         "steward_head": head,
         "source_head": head,
-        "source_updated_at": detail["updated_at"]
+        "source_updated_at": detail["updated_at"],
+        "steward_base_sha": detail["base"]["sha"],
+        "steward_base_ref": detail["base"]["ref"]
     });
     let inserted = admit_review(&a.db, (repo, number, head), (rid, since), title, url, &body)
         .map_err(|error| error.to_string())?;
@@ -612,6 +660,30 @@ mod tests {
     }
 
     #[test]
+    fn human_repair_requires_exact_remote_number_and_base() {
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+        let at = "2026-11-29T05:00:00Z";
+        let listed = json!({"number":1,"headRefOid":head,"baseRefOid":base,
+            "baseRefName":"main","updatedAt":at});
+        let detail = json!({"number":1,"head":{"sha":head},"base":{"sha":base,"ref":"main"},
+            "updated_at":at});
+        assert!(repair_snapshot_matches(&listed, &detail, 1));
+        let mut wrong = detail.clone();
+        wrong["number"] = json!(2);
+        assert!(!repair_snapshot_matches(&listed, &wrong, 1));
+        wrong = detail.clone();
+        wrong["base"]["sha"] = json!("c".repeat(40));
+        assert!(!repair_snapshot_matches(&listed, &wrong, 1));
+        wrong = detail.clone();
+        wrong["base"]["ref"] = json!("other");
+        assert!(!repair_snapshot_matches(&listed, &wrong, 1));
+        wrong = detail.clone();
+        wrong["base"]["sha"] = Value::Null;
+        assert!(!repair_snapshot_matches(&listed, &wrong, 1));
+    }
+
+    #[test]
     fn admission_rechecks_report_authorization_and_commits_deduplication() {
         let db = crate::db::Db::mem();
         let repo = "o/r";
@@ -621,20 +693,21 @@ mod tests {
             vec![],
         );
         let updated = "2026-11-26T12:00:00Z";
+        let base = "b".repeat(40);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)",
             pa![
                 updated.to_string(),
-                json!({"watcher_head":head}).to_string()
+                json!({"watcher_head":head,"watcher_base_sha":base,"base":"main"}).to_string()
             ],
         );
         let policy = db.one("select steward_activation from rp", vec![]).unwrap();
-        let mut body = json!({"source_head":head,"steward_head":head,"source_updated_at":updated,"steward_activation":policy["steward_activation"]});
+        let mut body = json!({"source_head":head,"steward_head":head,"source_updated_at":updated,"steward_base_sha":base,"steward_base_ref":"main","steward_activation":policy["steward_activation"]});
         let admit = |body: &Value| admit_review(&db, (repo, 1, head), (91, 0), "PR", "url", body);
         assert!(!admit(&body).unwrap());
-        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"updated_at":updated,"state":"revisao_pendente","overlaps":[2],"possible_duplicates":[]}]}));
+        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"base_sha":base,"base":"main","updated_at":updated,"state":"revisao_pendente","overlaps":[2],"possible_duplicates":[]}]}));
         assert!(!admit(&body).unwrap());
-        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"updated_at":updated,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
+        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"base_sha":base,"base":"main","updated_at":updated,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
         // A newer local Watcher observation invalidates the older report,
         // even if the remote preflight previously matched it.
         let newer = "2026-11-26T12:01:00Z";
@@ -650,10 +723,25 @@ mod tests {
             "update prs set d=json_set(d,'$.watcher_head',?)",
             pa![head.to_string()],
         );
-        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"updated_at":newer,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
+        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"base_sha":base,"base":"main","updated_at":newer,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
         assert!(!admit(&body).unwrap());
-        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"updated_at":updated,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
+        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"base_sha":base,"base":"main","updated_at":updated,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
+        db.run(
+            "update prs set d=json_set(d,'$.watcher_base_sha',?)",
+            pa!["c".repeat(40)],
+        );
+        assert!(!admit(&body).unwrap());
+        db.run(
+            "update prs set d=json_set(d,'$.watcher_base_sha',?)",
+            pa![base.clone()],
+        );
+        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"base_sha":"c".repeat(40),"base":"main","updated_at":updated,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
+        assert!(!admit(&body).unwrap());
+        db.ks("steward:o/r", &json!({"prs":[{"number":1,"head_sha":head,"base_sha":base,"base":"main","updated_at":updated,"state":"revisao_pendente","overlaps":[],"possible_duplicates":[]}]}));
         let mut mismatched = body.clone();
+        mismatched["steward_base_sha"] = Value::Null;
+        assert!(admit(&mismatched).is_err());
+        mismatched = body.clone();
         mismatched["source_head"] = json!("b".repeat(40));
         assert!(admit(&mismatched).is_err());
         mismatched = body.clone();
@@ -677,6 +765,31 @@ mod tests {
             .unwrap()
             .execute_batch("drop trigger fail_repair_ledger")
             .unwrap();
+        for fault in [
+            "create trigger repair_fault before insert on jobs begin select raise(ignore); end;",
+            "create trigger repair_fault after insert on jobs begin update jobs set d='{}' where id=new.id; end;",
+            "create trigger repair_fault before insert on kv begin select raise(ignore); end;",
+            "create trigger repair_fault after insert on kv begin update kv set v='{}' where k=new.k; end;",
+            "create trigger repair_fault after insert on kv begin delete from jobs; end;",
+            "create trigger repair_fault after insert on kv begin update rp set steward_repair=0; end;",
+            "create trigger repair_fault after insert on kv begin update prs set d=json_set(d,'$.watcher_base_sha','changed'); end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(admit(&body).is_err());
+            assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
+            assert!(db
+                .kg(&format!("steward:repair:{repo}#1:{head}:91"))
+                .is_null());
+            assert_eq!(db.n("select steward_repair from rp", vec![]), 1);
+            assert_eq!(
+                db.one("select d from prs", vec![]).unwrap()["d"]["watcher_base_sha"],
+                base
+            );
+            db.0.lock()
+                .unwrap()
+                .execute_batch("drop trigger repair_fault")
+                .unwrap();
+        }
         assert!(admit(&body).unwrap());
         db.run("update jobs set st='done'", vec![]);
         assert!(!admit(&body).unwrap());
