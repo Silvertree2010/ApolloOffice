@@ -73,6 +73,16 @@ jobs:
             ip link set lo up
             exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$3" "$4"
           ' _ "$(id -u)" "$(id -g)" "$PWD/quality/scheduler_process_acceptance.py" "$PWD/target/release/apollo-office"
+      - name: Provider failover process acceptance (isolated network)
+        if: runner.os == 'Linux'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$3" "$4"
+          ' _ "$(id -u)" "$(id -g)" "$PWD/quality/provider_process_acceptance.py" "$PWD/target/release/apollo-office"
       - name: Control Room frontend tests (Node.js)
         run: node --test
       - name: Control Room browser smoke test (Chromium)

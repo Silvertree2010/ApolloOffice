@@ -1,0 +1,137 @@
+"""F06: run real Watcher/Guard calls via isolated fake subscription CLIs."""
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from watcher_inbox_acceptance import github, query, pending, run_stage, event
+from watcher_process_acceptance import HEAD, db_connection, isolated_network
+
+
+def provider(name):
+    root = Path(os.environ["WATCHER_FIXTURE"])
+    args = sys.argv[2:]
+    # Codex usage polling is not inference. Refuse unsupported CLI modes.
+    if name == "codex" and (not args or args[0] != "exec"):
+        return 99
+    stage = (root / "stage").read_text()
+    (root / f"{stage}-call-{name}-{uuid.uuid4().hex}").touch()
+    message = sys.stdin.read()
+    if name == "cc":
+        prompt = Path(args[args.index("--system-prompt-file") + 1]).read_text()
+    else:
+        prompt = message
+    if prompt.startswith("You are Guard") and "i201" in message:
+        role = "guard"
+        result = {"i201": {"inj": False, "why": "fixture"}}
+    elif prompt.startswith("You are Watcher") and "Fixture requested change" in message:
+        role = "watcher"
+        result = {"act": True, "change": "Correct fixture bug", "draft": "", "reply": ""}
+    else:
+        return 98
+    (root / f"{stage}-{name}-{role}").touch()
+    if name == "cc":
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                          "result": json.dumps(result), "usage": {}}), flush=True)
+    else:
+        print(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+                          "text": json.dumps(result)}}), flush=True)
+        print(json.dumps({"type": "turn.completed", "usage": {}}), flush=True)
+    return 0
+
+
+def scenario(source_binary, primary, alternate):
+    with tempfile.TemporaryDirectory(prefix="apollo-provider-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        for name, mode in [("gh", "--fake-gh"), ("claude", "--fake-cc"), ("codex", "--fake-codex")]:
+            cli = root / name
+            cli.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} {mode} \"$@\"\n")
+            cli.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "WATCHER_FIXTURE": str(root),
+               "APOLLO_OFFICE_GH": str(root / "gh"), "APOLLO_OFFICE_CLAUDE": str(root / "claude"),
+               "APOLLO_OFFICE_CODEX": str(root / "codex"), "APOLLO_OFFICE_OPENCODE": "/bin/false",
+               "APOLLO_OFFICE_FAST": "1"}
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pr = {"number": 1, "baseRefOid": "b" * 40, "state": "OPEN", "mergedAt": None,
+              "updatedAt": timestamp, "title": "Fixture", "url": "https://github.com/o/r/pull/1",
+              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "tester"},
+              "headRepository": {"name": "r"}, "baseRefName": "main", "reviewDecision": "APPROVED",
+              "headRefOid": HEAD, "body": "Fixture", "files": [{"path": "fixture.txt"}], "changedFiles": 1}
+        (root / "fixture.json").write_text(json.dumps({"accepted": False, "pr": pr}))
+        (root / "remote.json").write_text(json.dumps([{"id": 201, "user": {"login": "maintainer", "id": 2},
+            "author_association": "MEMBER", "body": "Fixture requested change", "created_at": timestamp,
+            "updated_at": timestamp}]))
+        (root / "stage").write_text("init")
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        models = {"cc": "cc:sonnet", "codex": "codex:"}
+        settings = {"md": {"guard": models[primary], "watcher": models[primary], "fixer": models[alternate]}}
+        now = int(time.time() * 1000)
+        cooldown = json.dumps({"kind": "network", "at": now, "count": 1, "until": now + 3_600_000})
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(
+                ("scout", "vet", "hunter", "repro", "fixer", "ci", "reviewer", "submit"), True)),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,auto_merge) values('o/r',1,0,0)")
+            db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)",
+                       (timestamp, json.dumps({"seen": True, "comment_seen_at": "previous", "watcher_head": HEAD})))
+            db.execute("insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps(settings),))
+            db.execute("insert into kv(k,v) values(?,?)", (f"provider:cooldown:{primary}", cooldown))
+
+        def no_dispatch(stage):
+            run_stage(binary, root, env, stage,
+                      lambda: pending(root) and event(root, "processing deferred")
+                      and query(root, "select analysis_ticket from watcher_retry") == [(None,)])
+            assert not list(root.glob(f"{stage}-call-*"))
+            assert query(root, "select count(*) from jobs") == [(0,)]
+            assert query(root, "select count(*) from cm") == [(0,)]
+            assert query(root, "select count(*) from watcher_outbox") == [(0,)]
+
+        no_dispatch("legacy")
+        settings["adaptive_support_routing"] = True
+        with closing(db_connection(root)) as db, db:
+            db.execute("update kv set v=? where k='set'", (json.dumps(settings),))
+            db.execute("insert into kv(k,v) values(?,?)", (f"provider:cooldown:{alternate}", cooldown))
+        no_dispatch("both-blocked")
+        with closing(db_connection(root)) as db, db:
+            db.execute("delete from kv where k=?", (f"provider:cooldown:{alternate}",))
+        run_stage(binary, root, env, "fallback",
+                  lambda: query(root, "select state from watcher_inbox") == [("done",)])
+        assert len(list(root.glob(f"fallback-call-{alternate}-*"))) == 2
+        assert not list(root.glob(f"fallback-call-{primary}-*"))
+        assert (root / f"fallback-{alternate}-guard").exists()
+        assert (root / f"fallback-{alternate}-watcher").exists()
+        for role in ("guard", "watcher"):
+            route = json.loads(query(root, "select v from kv where k=?", (f"adaptive:support:{role}",))[0][0])
+            assert route["preferred"] == models[primary] and route["model"] == models[alternate], route
+        assert query(root, "select v from kv where k=?", (f"provider:cooldown:{primary}",)) == [(cooldown,)]
+        assert query(root, "select kind,json_extract(d,'$.source_head') from jobs") == [("review", HEAD)]
+        assert query(root, "select id from cm") == [("o/r:i201",)]
+        assert not list(root.glob("post-*"))
+        assert query(root, "select count(*) from cost where sub=0") == [(0,)]
+        print(f"F06 provider process: {primary} -> {alternate}; legacy and both-blocked dispatch nothing", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--fake-gh":
+        raise SystemExit(github())
+    if len(sys.argv) > 1 and sys.argv[1] in ("--fake-cc", "--fake-codex"):
+        raise SystemExit(provider(sys.argv[1].removeprefix("--fake-")))
+    isolated_network()
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: provider_process_acceptance.py /path/to/apollo-office")
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    scenario(binary, "cc", "codex")
+    scenario(binary, "codex", "cc")
