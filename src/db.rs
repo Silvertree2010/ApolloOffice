@@ -830,9 +830,24 @@ impl Db {
             [repo],
             |row| row.get(0),
         )?;
-        if !enabled {
+        if !enabled || at <= 0 {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        let key = format!("iscan:{repo}");
+        let previous: Option<String> =
+            tx.query_row("select (select v from kv where k=?1)", [&key], |row| {
+                row.get(0)
+            })?;
+        if let Some(raw) = previous {
+            let prior: Value =
+                serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            match prior.get("at") {
+                Some(Value::Null) => {}
+                Some(value) if value.as_i64().is_some_and(|t| t >= 0 && t < at) => {}
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            }
+        }
+        let mut expected = std::collections::BTreeMap::new();
         for issue in issues {
             let number = issue["number"]
                 .as_i64()
@@ -850,25 +865,85 @@ impl Db {
                 .iter()
                 .map(|x| x["login"].as_str().ok_or(rusqlite::Error::InvalidQuery))
                 .collect::<Result<_, _>>()?;
-            tx.execute(
-                "insert into github_issues(repo,num,title,url,author,updated,labels,assignees,seen_at,is_open,skip_reason) values(?,?,?,?,?,?,?,?,?,1,'') on conflict(repo,num) do update set title=excluded.title,url=excluded.url,author=excluded.author,labels=excluded.labels,assignees=excluded.assignees,seen_at=excluded.seen_at,is_open=1,skip_reason=case when github_issues.updated<>excluded.updated then '' else github_issues.skip_reason end,updated=excluded.updated",
-                rusqlite::params![repo, number,
-                    issue["title"].as_str().ok_or(rusqlite::Error::InvalidQuery)?,
-                    issue["url"].as_str().ok_or(rusqlite::Error::InvalidQuery)?,
-                    issue["author"]["login"].as_str().unwrap_or(""),
-                    issue["updatedAt"].as_str().ok_or(rusqlite::Error::InvalidQuery)?,
-                    json!(labels).to_string(), json!(assignees).to_string(), at],
+            let title = issue["title"]
+                .as_str()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let url = issue["url"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+            let author = issue["author"]["login"].as_str().unwrap_or("");
+            let updated = issue["updatedAt"]
+                .as_str()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let labels = json!(labels).to_string();
+            let assignees = json!(assignees).to_string();
+            let skip: String = tx.query_row(
+                "select coalesce((select case when updated<>?3 then '' else skip_reason end
+                 from github_issues where repo=?1 and num=?2),'')",
+                rusqlite::params![repo, number, updated],
+                |row| row.get(0),
             )?;
+            if expected
+                .insert(
+                    number,
+                    json!([title, url, author, updated, labels, assignees, at, skip]),
+                )
+                .is_some()
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if tx.execute(
+                "insert into github_issues(repo,num,title,url,author,updated,labels,assignees,seen_at,is_open,skip_reason) values(?,?,?,?,?,?,?,?,?,1,'') on conflict(repo,num) do update set title=excluded.title,url=excluded.url,author=excluded.author,labels=excluded.labels,assignees=excluded.assignees,seen_at=excluded.seen_at,is_open=1,skip_reason=case when github_issues.updated<>excluded.updated then '' else github_issues.skip_reason end,updated=excluded.updated",
+                rusqlite::params![repo, number,title,url,author,updated,labels,assignees,at],
+            )? != 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         }
+        // Membership, not wall-clock equality, determines absence from a
+        // completed inventory. A future seen_at must not retain a missing row.
+        let numbers = json!(expected.keys().copied().collect::<Vec<_>>()).to_string();
         tx.execute(
-            "update github_issues set is_open=0 where repo=? and seen_at<? and is_open=1",
-            rusqlite::params![repo, at],
+            "update github_issues set is_open=0 where repo=?1 and is_open=1
+             and num not in (select value from json_each(?2))",
+            rusqlite::params![repo, numbers],
         )?;
-        let scan = json!({"at":at,"count":issues.len(),"limit":null,"truncated":false,"error":null,"error_at":null});
-        tx.execute(
+        let scan = json!({"at":at,"count":issues.len(),"limit":null,"truncated":false,"error":null,"error_at":null}).to_string();
+        if tx.execute(
             "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
-            rusqlite::params![format!("iscan:{repo}"), scan.to_string()],
+            rusqlite::params![key, scan],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let observed = {
+            let mut stmt = tx.prepare(
+                "select num,title,url,author,updated,labels,assignees,seen_at,skip_reason
+                 from github_issues where repo=? and is_open=1",
+            )?;
+            let rows = stmt.query_map([repo], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    json!([
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?
+                    ]),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?
+        };
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from kv where k=?1 and v=?2)
+             and exists(select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')",
+            rusqlite::params![key, scan, repo],
+            |row| row.get(0),
         )?;
+        if observed != expected || !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.commit()?;
         crate::app::chg();
         Ok(())
@@ -3036,6 +3111,79 @@ mod issue_snapshot_tests {
             1
         );
         assert_eq!(db.kg("iscan:o/r")["at"], 20);
+    }
+
+    #[test]
+    fn issue_snapshot_requires_exact_membership_metadata_and_receipt() {
+        let db = Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.replace_issue_snapshot("o/r", &[issue(1), issue(2)], 10)
+            .unwrap();
+        db.run(
+            "update github_issues set skip_reason='preserve' where num=1",
+            vec![],
+        );
+        db.run("update github_issues set seen_at=999 where num=2", vec![]);
+        let before = db.all("select * from github_issues order by num", vec![]);
+        let receipt = db.kg("iscan:o/r");
+        let rows = (1..=502).filter(|n| *n != 2).map(issue).collect::<Vec<_>>();
+        for fault in [
+            "create trigger snapshot_fault before insert on github_issues when new.num=502 begin select raise(ignore); end",
+            "create trigger snapshot_fault after insert on github_issues when new.num=502 begin update github_issues set title='corrupt' where num=1; end",
+            "create trigger snapshot_fault before update on github_issues when old.num=2 and new.is_open=0 begin select raise(ignore); end",
+            "create trigger snapshot_fault after update on kv when new.k='iscan:o/r' begin delete from github_issues where num=502; end",
+            "create trigger snapshot_fault after update on kv when new.k='iscan:o/r' begin update kv set v='{}' where k=new.k; end",
+            "create trigger snapshot_fault after update on kv when new.k='iscan:o/r' begin update rp set on_=0; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(db.replace_issue_snapshot("o/r", &rows, 20).is_err(), "{fault}");
+            assert_eq!(db.all("select * from github_issues order by num", vec![]), before);
+            assert_eq!(db.kg("iscan:o/r"), receipt);
+            assert_eq!(db.n("select on_ from rp", vec![]), 1);
+            db.run("drop trigger snapshot_fault", vec![]);
+        }
+        assert!(db
+            .replace_issue_snapshot("o/r", &[issue(1), issue(1)], 20)
+            .is_err());
+        assert!(db.replace_issue_snapshot("o/r", &[], 10).is_err());
+        assert!(db.replace_issue_snapshot("o/r", &[], 9).is_err());
+        assert_eq!(
+            db.all("select * from github_issues order by num", vec![]),
+            before
+        );
+        db.replace_issue_snapshot("o/r", &rows, 20).unwrap();
+        assert_eq!(
+            db.n("select count(*) from github_issues where is_open=1", vec![]),
+            501
+        );
+        assert_eq!(
+            db.n("select is_open from github_issues where num=2", vec![]),
+            0
+        );
+        assert_eq!(
+            db.n("select is_open from github_issues where num=502", vec![]),
+            1
+        );
+        assert_eq!(
+            db.one("select skip_reason from github_issues where num=1", vec![])
+                .unwrap()["skip_reason"],
+            "preserve"
+        );
+        assert_eq!(db.kg("iscan:o/r")["count"], 501);
+        let mut edited = issue(1);
+        edited["updatedAt"] = json!("2026-01-02T00:00:00Z");
+        db.replace_issue_snapshot("o/r", &[edited], 30).unwrap();
+        assert_eq!(
+            db.one("select skip_reason from github_issues where num=1", vec![])
+                .unwrap()["skip_reason"],
+            ""
+        );
+        db.replace_issue_snapshot("o/r", &[], 40).unwrap();
+        assert_eq!(
+            db.n("select count(*) from github_issues where is_open=1", vec![]),
+            0
+        );
+        assert_eq!(db.kg("iscan:o/r")["count"], 0);
     }
 
     #[test]

@@ -34,6 +34,29 @@ def fake_gh():
     if args == ["api", "repos/o/r"]:
         print(json.dumps({"full_name": "o/r", "default_branch": "main", "permissions": {"push": True}}))
         return 0
+    scout_phase = os.environ.get("SCOUT_PAGINATION_PHASE")
+    if scout_phase:
+        endpoint = "repos/o/r/issues?state=open&sort=created&direction=asc&per_page=100"
+        if args == ["api", "--paginate", "-H", "Accept: application/vnd.github+json", endpoint]:
+            previous = len(list(root.glob(f"scout-{scout_phase}-scan-*")))
+            (root / f"scout-{scout_phase}-scan-{uuid.uuid4().hex}").touch()
+            rows = [{"number": n, "state": "open", "title": f"Issue {n}", "body": None,
+                     "html_url": f"https://github.com/o/r/issues/{n}", "user": {"login": "tester"},
+                     "updated_at": "2026-01-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
+                     "labels": [], "assignees": []} for n in range(1, 502)]
+            # REST issues includes PRs; the PR must not be published as an issue.
+            rows.append({"number": 502, "pull_request": {"url": "fixture"}})
+            if scout_phase == "drift" and previous % 2 == 1:
+                rows[500]["title"] = "Changed during inventory"
+            for offset in range(0, len(rows), 100):
+                if scout_phase == "page-failure" and previous % 2 == 1 and offset == 500:
+                    print("fixture: last issue page failed", file=sys.stderr)
+                    return 1
+                print(json.dumps(rows[offset:offset + 100]))
+            return 0
+        if any(arg in ("--method", "-X") for arg in args) or args[:2] == ["pr", "comment"]:
+            (root / f"scout-{scout_phase}-mutation-{uuid.uuid4().hex}").touch()
+            return 98
     phase = os.environ.get("WATCHER_PAGINATION_PHASE")
     if phase:
         endpoint = "repos/o/r/pulls?state=open&sort=created&direction=asc&per_page=100"
@@ -431,6 +454,70 @@ def pagination_scenario(source_binary):
             print(f"Watcher pagination: {phase}, PR 1001/1002 handled without truncation or mutation", flush=True)
 
 
+def scout_pagination_scenario(source_binary):
+    """Actual Scout scan, atomic SQLite snapshot, no available worker lanes."""
+    with tempfile.TemporaryDirectory(prefix="apollo-scout-pagination-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        gh = root / "gh"
+        gh.write_text(f"#!{sys.executable}\nimport runpy,sys\nsys.argv.insert(1, '--fake-gh')\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n")
+        gh.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "WATCHER_FIXTURE": str(root),
+               "APOLLO_OFFICE_GH": str(gh), "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+               "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        (root / "fixture.json").write_text(json.dumps({"pr": {}}))
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"], env=env,
+                       cwd=root, check=True, capture_output=True, timeout=20)
+        with closing(db_connection(root)) as db, db:
+            roles = ("guard", "vet", "hunter", "repro", "fixer", "ci", "reviewer", "submit", "watcher")
+            db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,iss,ci,auto_merge) values('o/r',1,0,1,'true',0)")
+            db.execute("insert into github_issues(repo,num,title,url,seen_at,is_open) values('o/r',900,'Existing','fixture',1,1)")
+            db.execute("insert into kv(k,v) values('iscan:o/r',?)",
+                       (json.dumps({"at": 1, "count": 1, "limit": None, "truncated": False, "error": None}),))
+
+        def receipt():
+            with closing(db_connection(root)) as db:
+                return json.loads(db.execute("select v from kv where k='iscan:o/r'").fetchone()[0])
+
+        for phase in ("page-failure", "drift", "stable"):
+            # Clear only diagnostics so each negative phase must produce a
+            # fresh failure receipt; retain the prior successful observation.
+            with closing(db_connection(root)) as db, db:
+                db.execute("update kv set v=json_set(v,'$.error',null,'$.error_at',null) where k='iscan:o/r'")
+            with running(binary, root, {**env, "SCOUT_PAGINATION_PHASE": phase}) as process:
+                deadline = time.monotonic() + 45
+                while True:
+                    assert process.poll() is None, f"Scout daemon exited during {phase}"
+                    scan = receipt()
+                    if phase == "stable":
+                        if scan["count"] == 501 and scan["at"] > 1:
+                            break
+                    elif scan.get("error"):
+                        break
+                    if time.monotonic() > deadline:
+                        log = (root / "process.log").read_text(errors="replace")
+                        raise AssertionError(f"Scout {phase}: {scan}; log tail: {log[-4000:]}")
+                    time.sleep(0.1)
+            assert len(list(root.glob(f"scout-{phase}-scan-*"))) >= 2, phase
+            assert not list(root.glob(f"scout-{phase}-mutation-*")), phase
+            with closing(db_connection(root)) as db:
+                opened = db.execute("select num from github_issues where repo='o/r' and is_open=1 order by num").fetchall()
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                if phase == "stable":
+                    assert opened == [(n,) for n in range(1, 502)], phase
+                    assert db.execute("select is_open from github_issues where num=900").fetchone() == (0,)
+                    assert receipt()["error"] is None
+                else:
+                    assert opened == [(900,)], phase
+                    assert receipt()["at"] == 1 and receipt()["count"] == 1
+            print(f"F09 Scout pagination: {phase}, exact issue snapshot and no job/mutation", flush=True)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake-gh":
         raise SystemExit(fake_gh())
@@ -441,3 +528,4 @@ if __name__ == "__main__":
         scenario(Path(sys.argv[1]).resolve(strict=True), accepted)
     scenario(Path(sys.argv[1]).resolve(strict=True), True, cursor_restart=True)
     pagination_scenario(Path(sys.argv[1]).resolve(strict=True))
+    scout_pagination_scenario(Path(sys.argv[1]).resolve(strict=True))
