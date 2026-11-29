@@ -85,6 +85,13 @@ if a[0] == "api":
         out([{**i, "state": "open", "html_url": i["url"], "user": i.get("author"),
               "created_at": i.get("createdAt", i["updatedAt"]), "updated_at": i["updatedAt"]}
              for i in ld("issues.json", [])])
+    if p.startswith(f"repos/{R}/pulls?state=all&"):
+        if "--paginate" not in a:
+            sys.stderr.write("expected paginated related PR inventory")
+            sys.exit(1)
+        out([{**rest_pr(pr), "merged_at": pr.get("merged_at"),
+              "user": pr.get("user", {"login": "tester"})}
+             for pr in ld("prs.json", [])])
     if p.startswith(f"repos/{R}/pulls?state=open&"):
         out([rest_pr(pr) for pr in ld("prs.json", []) if pr.get("state", "open") == "open"])
     if p.startswith(f"repos/{R}/pulls/"):

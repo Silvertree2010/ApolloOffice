@@ -458,40 +458,110 @@ pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
             });
         }
     }
-    let s = ghj(
-        &[
-            "pr",
-            "list",
-            "-R",
-            r,
-            "--state",
-            "all",
-            "--search",
-            &n.to_string(),
-            "--json",
-            "number,state,title,body,author",
-            "--limit",
-            "40",
-        ],
-        60,
-    )
-    .await?;
-    let re = regex::Regex::new(&format!(r"#{n}(\D|$)|issues/{n}(\D|$)")).unwrap();
-    for p in s.as_array().cloned().unwrap_or_default() {
-        if re.is_match(&format!(
-            "{} {}",
-            p["title"].as_str().unwrap_or(""),
-            p["body"].as_str().unwrap_or("")
-        )) {
-            o.push(Rf {
-                n: p["number"].as_i64().unwrap_or(0),
-                rp: r.into(),
-                st: p["state"].as_str().unwrap_or("").to_lowercase(),
-                by: p["author"]["login"].as_str().unwrap_or("").into(),
-            });
+    // GitHub search has a bounded result set. A missing related PR must
+    // not authorize duplicate work merely because the search was truncated.
+    let endpoint = format!("repos/{r}/pulls?state=all&sort=created&direction=asc&per_page=100");
+    let before = related_pr_inventory(apip(&endpoint).await?)?;
+    let after = related_pr_inventory(apip(&endpoint).await?)?;
+    if before != after {
+        return Err("Related PR inventory changed during scan".into());
+    }
+    o.extend(related_pr_matches(r, n, &after));
+
+    Ok(o)
+}
+
+// Compare only the fields consumed by reference detection, not volatile
+// metadata unrelated to the decision. Reject duplicate numbers and malformed
+// rows even when they do not match the requested issue.
+type RelatedPrInventory = std::collections::BTreeMap<i64, (String, String, String, String)>;
+
+fn related_pr_inventory(rows: Vec<Value>) -> Result<RelatedPrInventory, String> {
+    let mut inventory = RelatedPrInventory::new();
+    for row in rows {
+        let number = row["number"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or("Related PR inventory has invalid number")?;
+        if row.get("merged_at").is_none() || row.get("body").is_none() {
+            return Err(format!("PR #{number} has missing merge or body metadata"));
+        }
+        let state = match (row["state"].as_str(), row["merged_at"].as_str()) {
+            (Some("open"), None) if row["merged_at"].is_null() => "open",
+            (Some("closed"), None) if row["merged_at"].is_null() => "closed",
+            (Some("closed"), Some(at)) if chrono::DateTime::parse_from_rfc3339(at).is_ok() => {
+                "merged"
+            }
+            _ => return Err(format!("PR #{number} has invalid state or merge timestamp")),
+        };
+        let title = row["title"].as_str().ok_or("Invalid PR title")?;
+        let body = match row["body"].as_str() {
+            Some(body) => body,
+            None if row["body"].is_null() => "",
+            _ => return Err("Invalid PR body".into()),
+        };
+        let author = row["user"]["login"]
+            .as_str()
+            .filter(|login| !login.is_empty())
+            .ok_or("Invalid PR author")?;
+        if inventory
+            .insert(
+                number,
+                (state.into(), title.into(), body.into(), author.into()),
+            )
+            .is_some()
+        {
+            return Err(format!("Duplicate related PR inventory number #{number}"));
         }
     }
-    Ok(o)
+    Ok(inventory)
+}
+
+fn related_pr_matches(repo: &str, issue: i64, inventory: &RelatedPrInventory) -> Vec<Rf> {
+    let re = regex::Regex::new(&format!(r"#{issue}(\D|$)|issues/{issue}(\D|$)")).unwrap();
+    inventory
+        .iter()
+        .filter(|(_, (_, title, body, _))| re.is_match(&format!("{title} {body}")))
+        .map(|(&number, (state, _, _, author))| Rf {
+            n: number,
+            rp: repo.into(),
+            st: state.clone(),
+            by: author.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn related_pr_inventory_finds_matches_beyond_search_cap() {
+    let row = |n, body: &str| json!({"number":n,"state":"open","merged_at":null,"title":"Fixture","body":body,"user":{"login":"owner"}});
+    let mut rows: Vec<Value> = (1..=1001).map(|n| row(n, "")).collect();
+    rows[1000]["body"] = json!("Fixes #7");
+    rows[999]["body"] = json!("Fixes #70");
+    rows[998]["body"] = json!("See issues/7");
+    rows[998]["state"] = json!("closed");
+    rows[998]["merged_at"] = json!("2026-01-02T00:00:00Z");
+    let before = related_pr_inventory(rows.clone()).unwrap();
+    rows.reverse();
+    assert_eq!(before, related_pr_inventory(rows.clone()).unwrap());
+    let matches = live(related_pr_matches("o/r", 7, &before));
+    assert_eq!(
+        matches.iter().map(|r| r.n).collect::<Vec<_>>(),
+        vec![999, 1001]
+    );
+    assert_eq!(matches[0].st, "merged");
+    rows.pop();
+    assert_ne!(before, related_pr_inventory(rows).unwrap());
+    assert!(related_pr_inventory(vec![row(1, ""), row(1, "")]).is_err());
+    assert!(related_pr_inventory(vec![json!({"number":1})]).is_err());
+    for field in ["merged_at", "body"] {
+        let mut incomplete = row(1, "Fixes #7");
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(related_pr_inventory(vec![incomplete]).is_err());
+    }
+    let mut explicit_null = row(1, "");
+    explicit_null["body"] = Value::Null;
+    assert!(related_pr_inventory(vec![explicit_null]).is_ok());
 }
 
 pub fn live(x: Vec<Rf>) -> Vec<Rf> {
