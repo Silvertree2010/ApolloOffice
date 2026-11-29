@@ -67,8 +67,16 @@ def fake_gh():
     if args == ["api", "repos/o/r/pulls/1"]:
         return out(fixture["rest"])
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&"):
+        record("inventory")
+        if stage == "inventory-unavailable":
+            print("fixture: GitHub inventory unavailable", file=sys.stderr)
+            return 1
         return out([fixture["rest"]])
     if args[:4] == ["pr", "list", "-R", "o/r"]:
+        record("details")
+        if stage == "inventory-head-changed":
+            # REST observed OLD, but enrichment now observes another HEAD.
+            return out([dict(fixture["detail"], headRefOid=HEAD)])
         return out([fixture["detail"]])
     if args[:5] == ["pr", "view", "1", "-R", "o/r"]:
         return out(fixture["detail"])
@@ -155,6 +163,33 @@ def scenario(source_binary, submit=False):
                             "merge_activation": activation, "error": "fixture: ambiguous prior attempt"}
                 db.execute("insert into kv(k,v) values(?,?)", (KEY, json.dumps(previous, separators=(",", ":"), sort_keys=True)))
         if submit:
+            # Exercise the actual Steward scan before the eligible update.
+            # Neither an inconsistent HEAD nor a failed inventory may create
+            # a job, publish a successful report or reserve a remote effect.
+            scan_error = "steward:error:o/r"
+            with closing(db_connection(root)) as db:
+                before_jobs = db.execute("select * from jobs order by id").fetchall()
+            for fault, marker in (("inventory-head-changed", "details"),
+                                  ("inventory-unavailable", "inventory")):
+                with closing(db_connection(root)) as db, db:
+                    db.execute("delete from kv where k=?", (scan_error,))
+                (root / "stage").write_text(fault)
+                with running(binary, root, env) as process:
+                    wait_for(root, process, lambda: read_value(root, scan_error) is not None
+                             and any(root.glob(f"{fault}-{marker}-*")), fault)
+                diagnostic = read_value(root, scan_error)
+                assert diagnostic["error"], diagnostic
+                if fault == "inventory-head-changed":
+                    assert "inconsistent or duplicate details" in diagnostic["error"], diagnostic
+                assert read_value(root, KEY) is None
+                assert read_value(root, "steward:o/r") is None
+                assert not list(root.glob(f"{fault}-mutation-*"))
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select * from jobs order by id").fetchall() == before_jobs
+            print("Steward daemon: changed HEAD and unavailable inventory rejected before reservation or mutation", flush=True)
+            # Positive control: same opted-in fixture must now reach the
+            # original ambiguous PUT when the complete inventory is restored.
+            (root / "stage").write_text("submit")
             with running(binary, root, env) as process:
                 wait_for(root, process, lambda: (read_value(root, KEY) or {}).get("status") == "uncertain"
                          and any(root.glob("submit-reserved-before-put-*")), "ambiguous branch PUT")
