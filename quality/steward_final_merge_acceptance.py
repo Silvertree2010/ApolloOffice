@@ -78,7 +78,14 @@ def github():
             contexts.append("new-required-test")
         return out({"required_status_checks": {"contexts": contexts}})
     if args == ["api", "repos/o/r/pulls/1/files?per_page=100"]:
-        return out([{"filename": "src/fixture.rs", "status": "modified"}])
+        previous = len(list(root.glob(f"{stage}-files-*")))
+        record("files")
+        file = {"filename": "src/fixture.rs", "status": "modified"}
+        if stage == "missing-file-status":
+            del file["status"]
+        elif stage == "late-file-drift" and previous % 2 == 1:
+            file["filename"] = "src/other.rs"
+        return out([file])
     if args[:2] == ["api", "--paginate"]:
         endpoint = args[-1]
         if endpoint == f"repos/o/r/commits/{HEAD}/check-runs?per_page=100":
@@ -139,6 +146,18 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
+
+        for stage in (() if lost or failure else ("missing-file-status", "late-file-drift")):
+            (root / "stage").write_text(stage)
+            with running(binary, root, env) as process:
+                wait_for(root, process, lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
+                         and len(list(root.glob(f"{stage}-files-*"))) >= (
+                             1 if stage == "missing-file-status" else 2
+                         ), stage)
+            assert not list(root.glob(f"{stage}-mutation-*"))
+            assert not (root / "merged").exists()
+            assert read_value(root, "steward:merge_attempt:o/r#1") is None
+            print(f"F03 final merge: {stage} rejected before reservation and PUT", flush=True)
 
         for stage in (() if lost or failure else ("late-ci", "late-review", "late-protection-rules",
                       "late-protection-removed", "late-protection-missing")):

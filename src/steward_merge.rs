@@ -6,6 +6,9 @@ use crate::sh::{apip_counted, apip_unique, ghj};
 use serde_json::{json, Value};
 
 fn allowed_file(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
     let p = path.to_ascii_lowercase();
     if p.starts_with(".github/")
         || p.starts_with("server/")
@@ -47,6 +50,13 @@ fn allowed_file(path: &str) -> bool {
 }
 
 fn safe_changed_file(file: &Value) -> bool {
+    let status = file["status"].as_str().unwrap_or_default();
+    if !matches!(
+        status,
+        "added" | "removed" | "modified" | "renamed" | "copied" | "changed" | "unchanged"
+    ) {
+        return false;
+    }
     file["filename"].as_str().is_some_and(allowed_file)
         && if file["status"] == "renamed"
             || file["status"] == "copied"
@@ -56,6 +66,20 @@ fn safe_changed_file(file: &Value) -> bool {
         } else {
             true
         }
+}
+
+fn safe_file_inventory(files: &Value, count: u64) -> bool {
+    let Some(paths) = files.as_array() else {
+        return false;
+    };
+    let mut names = std::collections::BTreeSet::new();
+    paths.len() as u64 == count
+        && paths.iter().all(|file| {
+            safe_changed_file(file)
+                && file["filename"]
+                    .as_str()
+                    .is_some_and(|name| names.insert(name))
+        })
 }
 
 async fn all_checks(repo: &str, head: &str) -> Result<(Value, Value), String> {
@@ -1727,10 +1751,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         45,
     )
     .await?;
-    let Some(paths) = files.as_array() else {
-        return Ok(false);
-    };
-    if paths.len() as u64 != changed || !paths.iter().all(safe_changed_file) {
+    if !safe_file_inventory(&files, changed) {
         return Ok(false);
     }
     let (checks, statuses) = all_checks(repo, &head).await?;
@@ -1828,6 +1849,18 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     {
         return Ok(false);
     }
+    // Reject changed or incomplete file evidence before the final remote gates.
+    let current_files = ghj(
+        &[
+            "api",
+            &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
+        ],
+        45,
+    )
+    .await?;
+    if !safe_file_inventory(&current_files, changed) || current_files != files {
+        return Ok(false);
+    }
     // Ler novamente revisões, threads, checks, base e PR antes do PUT.
     // Uma resposta incompleta ou erro da API aborta o merge.
     let read: Result<FinalReads, String> = async {
@@ -1838,6 +1871,9 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         let branch = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
         let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
         let pr = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
+        if pr["changed_files"].as_u64() != Some(changed) {
+            return Err("PR file count changed before merge".into());
+        }
         Ok(FinalReads {
             pr,
             branch,
@@ -3681,6 +3717,19 @@ mod complete_inventory_tests {
         reviews[100]["state"] = json!("CHANGES_REQUESTED");
         assert!(!reviewed(&reviews, "author", &head));
     }
+    #[test]
+    fn merge_file_inventory_rejects_incomplete_or_duplicate_rows() {
+        let file = json!({"filename":"src/ui.ts","status":"modified"});
+        let missing = json!({"filename":"src/ui.ts"});
+        let unknown = json!({"filename":"src/ui.ts","status":"unknown"});
+        let empty = json!({"filename":"","status":"modified"});
+        assert!(safe_file_inventory(&json!([file.clone()]), 1));
+        assert!(!safe_file_inventory(&json!([file.clone(), file]), 2));
+        assert!(!safe_file_inventory(&json!([missing]), 1));
+        assert!(!safe_file_inventory(&json!([unknown]), 1));
+        assert!(!safe_file_inventory(&json!([empty]), 1));
+    }
+
     #[test]
     fn renamed_sensitive_file_still_blocks_merge() {
         assert!(!safe_changed_file(
