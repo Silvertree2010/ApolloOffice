@@ -452,6 +452,74 @@ mod t {
         assert!(admit(&a,"o/r","other",second));
     }
 
+    #[tokio::test]
+    async fn concurrent_pr_cap_admission_preserves_other_repository_progress() {
+        let db=crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1),('other','fixture-other',1,0,1)",pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,1,0),('o/b','true',1,1,0)",pa![]);
+        let first=db.jnew("o/a",1,"fix","fixture","","ready","",json!({}),None,0.0);
+        let second=db.jnew("o/a",2,"fix","fixture","","ready","",json!({}),None,0.0);
+        let healthy=db.jnew("o/b",1,"fix","fixture","","ready","",json!({}),None,99.0);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        for id in [first,second] {
+            a.db.set_job_schedule(id,Some(0),&[]).unwrap();
+        }
+        let barrier=std::sync::Barrier::new(2);
+        let (left,right)=std::thread::scope(|scope| {
+            let one=scope.spawn(|| {
+                barrier.wait();
+                admit(&a,"o/a","local",first)
+            });
+            let two=scope.spawn(|| {
+                barrier.wait();
+                admit(&a,"o/a","other",second)
+            });
+            (one.join().unwrap(),two.join().unwrap())
+        });
+        assert_ne!(left,right,"exactly one lane may claim the remaining PR capacity");
+        let (winner,winner_host,loser,free_host)=if left {
+            (first,"local",second,"other")
+        } else {
+            (second,"other",first,"local")
+        };
+        assert_eq!(a.db.jg(winner).unwrap().st,"ready");
+        assert_eq!(a.db.jg(loser).unwrap().st,"ready");
+        assert_eq!(a.db.n("select count(*) from job_schedule where admitted_at>0",pa![]),1);
+        assert_eq!(a.db.n("select count(*) from job_schedule where job=? and admitted_at>0",pa![loser]),0);
+        assert!(a.lk.lock().unwrap().contains(&winner));
+        assert!(!a.lk.lock().unwrap().contains(&loser));
+
+        // Even a manual P0 candidate on a saturated repo cannot monopolize
+        // the picker. The independent repo may use the other lane.
+        assert_eq!(pick(&a,free_host,false).await,Some(healthy));
+        assert!(!a.lk.lock().unwrap().contains(&loser));
+        let release=|id:i64,repo:&str,host:&str| {
+            assert!(a.lk.lock().unwrap().remove(&id));
+            assert!(a.act.lock().unwrap().remove(&format!("{repo} {host}")));
+            a.db.jset(id,&[("st",json!("done"))]);
+        };
+        release(healthy,"o/b",free_host);
+        assert_eq!(pick(&a,free_host,false).await,None);
+
+        // Completing work while publishing a PR still consumes the open cap.
+        a.db.run("insert into prs(repo,num,st,t0) values('o/a',7,'open',?)",pa![crate::db::day0()]);
+        release(winner,"o/a",winner_host);
+        assert_eq!(pick(&a,free_host,false).await,None);
+        // Closing frees the open cap but not today's published-PR count.
+        a.db.run("update prs set st='merged' where repo='o/a' and num=7",pa![]);
+        a.db.run("update rp set maxd=1 where full='o/a'",pa![]);
+        assert_eq!(pick(&a,free_host,false).await,None);
+        // Owner explicitly removes the daily cap. The previously denied
+        // P0 job is still eligible and has never been admitted twice.
+        a.db.run("update rp set maxd=0 where full='o/a'",pa![]);
+        assert_eq!(pick(&a,free_host,false).await,Some(loser));
+        assert_eq!(a.db.n("select count(*) from job_schedule where admitted_at>0",pa![]),3);
+        release(loser,"o/a",free_host);
+        assert_eq!(pick(&a,free_host,false).await,None);
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert!(a.act.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn final_admission_requires_durable_receipt_and_unchanged_decision() {
         let a = std::sync::Arc::new(crate::app::App::new(
