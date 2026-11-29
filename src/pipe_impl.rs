@@ -1644,10 +1644,11 @@ async fn ci_with_policy(a: &Ax, j: &mut Job, allow_defer:bool) -> R<String> {
         &format!("[{}] waiting for the build slot", j.h()),
         Some(j.id),
     );
-    if allow_defer && (verified_checkpoint(j) || j.kind=="mergecheck") {
+    let restartable = allow_defer && (verified_checkpoint(j) || j.kind=="mergecheck");
+    if restartable {
         // The candidate is committed and can be rechecked. Do not keep the
         // lane while another build occupies all CI slots.
-        a.db.jset(j.id,&[("st",json!("ci"))]);
+        begin_ci_state(a, j)?;
         if !try_slot(a,&j.h(),true) { return Err(X::Defer("CI capacity unavailable or resource pressure".into())); }
     } else {
         slot(a,&j.h()).await;
@@ -1659,7 +1660,16 @@ async fn ci_with_policy(a: &Ax, j: &mut Job, allow_defer:bool) -> R<String> {
         }
     }
     let _guard = SlotGuard(a.clone(), j.h());
+    if !restartable {
+        begin_ci_state(a, j)?;
+    }
     ci0(a, j).await
+}
+
+fn begin_ci_state(a: &Ax, j: &Job) -> R<()> {
+    kill(a, j)?;
+    a.db.begin_ci_state(j)
+        .map_err(|error| X::Defer(format!("CI entry unavailable or job changed: {error}")))
 }
 
 // A revalidation proves the exact PR head and tree, not a Fixer's commit.
@@ -1929,7 +1939,7 @@ fn reserve_ci_attempt(a: &Ax, j: &mut Job, previous: &mut String) -> R<()> {
 }
 
 async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
-    a.db.jset(j.id, &[("st", json!("ci"))]);
+    kill(a, j)?;
     a.st("ci", "work", Some(j.id), "");
     a.flow("fixer", "ci", &j.tag());
     let c = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
@@ -1940,13 +1950,10 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     if ci_budget_count(&observed).is_none() || ci_budget_count(&j.d).is_none() {
         return drop("CI retry budget invalid; owner intervention required");
     }
-    if ci_budget_count(&observed) != ci_budget_count(&j.d) {
-        return Err(X::Defer("CI retry budget observation changed".into()));
+    if observed != j.d {
+        return Err(X::Defer("CI job metadata observation changed".into()));
     }
-    j.d["known"] = json!([]);
-    j.d["ci_tree"] = Value::Null;
-    j.d["ci_verified_at"] = Value::Null;
-    j.d["ci_evidence"] = Value::Null;
+    crate::db::invalidate_gate_ci(&mut j.d);
     store_ci_job_data(a, j, &mut previous_job_data)?;
     // Exhausted jobs must not start another remote candidate observation.
     available_ci_budget(&j.d)?;

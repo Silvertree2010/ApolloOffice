@@ -1181,6 +1181,54 @@ impl Db {
         Ok(())
     }
 
+    /// Enter CI only for the same active job and metadata observed by the
+    /// worker. Never revive a terminal job or overwrite a newer snapshot.
+    pub fn begin_ci_state(&self, job: &Job) -> rusqlite::Result<()> {
+        let observed = self.observe_retry(job.id)?;
+        let old = &observed.job;
+        if old.repo != job.repo
+            || old.kind != job.kind
+            || old.num != job.num
+            || old.pr != job.pr
+            || old.t0 != job.t0
+            || old.d != job.d
+            || !matches!(old.st.as_str(), "repro" | "fix" | "review" | "gate" | "ci")
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = format!("kill:{}", old.id);
+        let not_cancelled = || -> rusqlite::Result<bool> {
+            let raw: String = tx.query_row(
+                "select coalesce((select v from kv where k=?),'false')",
+                [&key],
+                |row| row.get(0),
+            )?;
+            serde_json::from_str::<bool>(&raw)
+                .map(|cancelled| !cancelled)
+                .map_err(|_| rusqlite::Error::InvalidQuery)
+        };
+        let at = now();
+        if !not_cancelled()? || tx.execute(
+            "update jobs set st='ci',t1=?1 where id=?2 and repo=?3 and kind=?4 and num=?5 and pr is ?6 and t0=?7 and st=?8 and t1=?9 and d=?10",
+            rusqlite::params![at,old.id,old.repo,old.kind,old.num,old.pr,old.t0,old.st,observed.updated_at,observed.raw_data],
+        )? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let persisted: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and kind=?3 and num=?4 and pr is ?5 and t0=?6 and st='ci' and t1=?7 and d=?8)",
+            rusqlite::params![old.id,old.repo,old.kind,old.num,old.pr,old.t0,at,observed.raw_data],
+            |row| row.get(0),
+        )?;
+        if !persisted || !not_cancelled()? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
     /// Commit the new base and invalidate old CI evidence together. The
     /// observation was captured before rebase; no stale metadata is copied.
     pub fn persist_gate_rebase(
@@ -2977,6 +3025,47 @@ mod schedule_tests {
         assert!(!db.schedule_eligible(id, "o/r", 999).unwrap());
         assert!(db.schedule_eligible(id, "o/r", 1000).unwrap());
     }
+    #[test]
+    fn ci_entry_rejects_terminal_cancelled_or_changed_job() {
+        let db = Db::mem();
+        let id = job(&db, 1);
+        let original = json!({"ci_infra_attempts":1,"ap":true});
+        db.jset(id, &[("st", json!("fix")), ("d", original.clone())]);
+        let stale = db.jg(id).unwrap();
+        db.jset(id, &[("d", json!({"ci_infra_attempts":1,"ap":false}))]);
+        assert!(db.begin_ci_state(&stale).is_err());
+        assert_eq!(db.jg(id).unwrap().d["ap"], false);
+        db.jset(id, &[("d", original.clone())]);
+        for state in ["done", "drop", "approve", "park", "ready"] {
+            db.jset(id, &[("st", json!(state))]);
+            assert!(db.begin_ci_state(&stale).is_err());
+            assert_eq!(db.jg(id).unwrap().st, state);
+        }
+        db.jset(id, &[("st", json!("fix"))]);
+        let key = format!("kill:{id}");
+        db.ks(&key, &json!(true));
+        assert!(db.begin_ci_state(&stale).is_err());
+        assert_eq!(db.jg(id).unwrap().st, "fix");
+        db.run("delete from kv where k=?", crate::pa![key.clone()]);
+        for trigger in [
+            "create trigger ci_fault before update on jobs begin select raise(ignore); end;",
+            "create trigger ci_fault after update on jobs begin update jobs set d='{}' where id=new.id; end;",
+            "create trigger ci_fault after update on jobs begin insert into kv(k,v) values('kill:'||new.id,'true'); end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(db.begin_ci_state(&stale).is_err());
+            let saved = db.jg(id).unwrap();
+            assert_eq!(saved.st, "fix");
+            assert_eq!(saved.d, original);
+            assert!(db.kg(&key).is_null());
+            db.run("drop trigger ci_fault", vec![]);
+        }
+        db.begin_ci_state(&stale).unwrap();
+        let saved = db.jg(id).unwrap();
+        assert_eq!(saved.st, "ci");
+        assert_eq!(saved.d, original);
+    }
+
     #[test]
     fn gate_rebase_commits_base_and_invalidation_only_for_current_job() {
         let db = Db::mem();
