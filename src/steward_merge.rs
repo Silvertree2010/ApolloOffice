@@ -260,32 +260,59 @@ fn remote_checks_clean(checks: &Value, status: &Value) -> bool {
         || (status["state"] == "success" && contexts.iter().all(|r| r["state"] == "success"))
 }
 
+fn review_login(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|login| !login.is_empty() && !login.chars().any(char::is_whitespace))
+}
+
+fn review_inventory(reviews: &Value) -> Option<&[Value]> {
+    let rows = reviews.as_array()?;
+    rows.iter()
+        .all(|row| {
+            matches!(
+                row["state"].as_str(),
+                Some("APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED" | "PENDING")
+            )
+        })
+        .then_some(rows.as_slice())
+}
+
+fn review_time(row: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(row["submitted_at"].as_str()?).ok()
+}
+
 fn no_outstanding_reviews(reviews: &Value, head: &str) -> bool {
-    let Some(rows) = reviews.as_array() else {
+    let Some(rows) = review_inventory(reviews) else {
         return false;
     };
     rows.iter()
         .filter(|r| r["state"] == "CHANGES_REQUESTED")
         .all(|request| {
-            let Some(author) = request["user"]["login"].as_str() else {
+            let Some(author) = review_login(&request["user"]["login"]) else {
                 return false;
             };
-            let Some(at) = request["submitted_at"].as_str() else {
+            let Some(at) = review_time(request) else {
                 return false;
             };
+            // Dismissing a different review does not withdraw this request.
+            // An actually dismissed request has state DISMISSED in the inventory.
             rows.iter().any(|r| {
-                r["user"]["login"] == author
-                    && (r["state"] == "APPROVED" || r["state"] == "DISMISSED")
+                review_login(&r["user"]["login"]).is_some_and(|login| login == author)
+                    && r["state"] == "APPROVED"
                     && r["commit_id"] == head
-                    && r["submitted_at"].as_str().is_some_and(|t| t > at)
+                    && review_time(r).is_some_and(|t| t > at)
             })
         })
 }
 
 fn reviewed(reviews: &Value, author: &str, head: &str) -> bool {
-    let Some(rows) = reviews.as_array() else {
+    let Some(rows) = review_inventory(reviews) else {
         return false;
     };
+    if author.is_empty() || author.chars().any(char::is_whitespace) {
+        return false;
+    }
     let mut approved = false;
     for r in rows {
         if r["state"] == "CHANGES_REQUESTED" {
@@ -294,11 +321,13 @@ fn reviewed(reviews: &Value, author: &str, head: &str) -> bool {
         if r["state"] != "APPROVED" || r["commit_id"] != head {
             continue;
         }
-        let Some(login) = r["user"]["login"].as_str() else {
+        let Some(login) = review_login(&r["user"]["login"]) else {
             continue;
         };
-        let t = r["user"]["type"].as_str().unwrap_or("");
-        if !login.eq_ignore_ascii_case(author) && t != "Bot" && !login.ends_with("[bot]") {
+        if !login.eq_ignore_ascii_case(author)
+            && r["user"]["type"] == "User"
+            && !login.to_ascii_lowercase().ends_with("[bot]")
+        {
             approved = true;
         }
     }
@@ -3110,6 +3139,54 @@ mod tests {
             "user":{"login":"coderabbitai[bot]","type":"Bot"}
         }]);
         assert!(!reviewed(&bot, "author", head));
+    }
+
+    #[test]
+    fn review_gate_rejects_unknown_identity_and_ambiguous_withdrawal() {
+        let head = "a".repeat(40);
+        let approval = json!({
+            "state":"APPROVED","commit_id":head,
+            "user":{"login":"maintainer","type":"User"}
+        });
+        assert!(reviewed(&json!([approval]), "author", &head));
+        for user in [
+            json!({"login":"maintainer"}),
+            json!({"login":"maintainer","type":"Organization"}),
+            json!({"login":"","type":"User"}),
+            json!({"login":" ","type":"User"}),
+            json!({"login":"maintainer[BOT]","type":"User"}),
+        ] {
+            let mut row = approval.clone();
+            row["user"] = user;
+            assert!(!reviewed(&json!([row]), "author", &head));
+        }
+        assert!(!reviewed(&json!([approval]), "", &head));
+        for state in [Value::Null, json!("UNKNOWN")] {
+            let rows = json!([approval, {"state":state}]);
+            assert!(!reviewed(&rows, "author", &head));
+            assert!(!no_outstanding_reviews(&rows, &head));
+        }
+
+        let request = json!({"state":"CHANGES_REQUESTED","commit_id":head,
+            "user":{"login":"maintainer"},"submitted_at":"2026-11-09T13:00:00Z"});
+        let later = json!({"state":"APPROVED","commit_id":head,
+            "user":{"login":"maintainer"},"submitted_at":"2026-11-09T14:00:00Z"});
+        assert!(no_outstanding_reviews(&json!([request, later]), &head));
+        for (field, value) in [
+            ("state", json!("DISMISSED")),
+            ("submitted_at", json!("invalid")),
+            ("submitted_at", json!("2026-11-09T14:00:00+02:00")),
+            ("submitted_at", json!("2026-11-09T13:00:00Z")),
+            ("commit_id", json!("b".repeat(40))),
+            ("user", json!({"login":"someone-else"})),
+        ] {
+            let mut row = later.clone();
+            row[field] = value;
+            assert!(!no_outstanding_reviews(&json!([request, row]), &head));
+        }
+        let mut dismissed = request.clone();
+        dismissed["state"] = json!("DISMISSED");
+        assert!(no_outstanding_reviews(&json!([dismissed]), &head));
     }
 
     #[test]
