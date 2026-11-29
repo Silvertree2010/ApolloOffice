@@ -17,3 +17,7 @@ Rust local indisponível; manter draft até CI oficial. Sem revisão independent
 ## Atualização
 
 A repetição do job Windows de #239 (141031278392) no mesmo HEAD passou. CI inicial #240 46162119141 também verde em Ubuntu e Windows. Isto não reproduz a falha nem prova estabilidade; nenhuma alteração dos limites. #239 integrada, sincronizar #240 e validar de novo.
+
+## Recorrência na #311 (29/11/2026)
+
+[CI 46320106470, job Windows 141525996738](https://github.com/croquete1/ApolloOffice/actions/runs/46320106470/job/141525996738): timeout exterior 5 s, elapsed_ms=5176, apenas marcador nested-enter observado aos 4926 ms. O primeiro marcador chegou quase no fim do orçamento; isso não demonstra se o atraso ocorreu no arranque, probes, escalonamento ou entrega de stdout. O job Windows repetido 141528084224 passou no mesmo HEAD; Ubuntu passou na primeira tentativa. Não alterar timeout ou suprimir teste. Próximo diagnóstico: medir separadamente arranque do wrapper, deteção de GNU timeout e entrada do shell interior numa reprodução Windows; correlacionar com carga e evitar registar scripts ou ambiente. Não considerar resolvido apenas por rerun.

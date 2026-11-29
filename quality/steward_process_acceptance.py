@@ -207,6 +207,37 @@ def scenario(source_binary, submit=False):
                 db.execute("drop trigger fixture_report_failure")
             print("F04: daemon report failure diagnosed; no routing, reservation or PUT", flush=True)
 
+            # Prove the diagnostic does not depend on SQLite accepting a write.
+            # ABORT and IGNORE both leave the report and diagnostic absent.
+            for mode in ("abort", "ignore"):
+                with closing(db_connection(root)) as db, db:
+                    db.execute("delete from kv where k=?", (scan_error,))
+                    db.execute("""create trigger fixture_report_failure before insert on kv
+                                  when new.k='steward:o/r'
+                                  begin select raise(abort,'fixture report failure'); end""")
+                    action = ("raise(abort,'fixture diagnostic failure')"
+                              if mode == "abort" else "raise(ignore)")
+                    db.execute("create trigger fixture_diagnostic_failure before insert on kv "
+                               "when new.k='steward:error:o/r' begin select " + action + "; end")
+                stage = "diagnostic-" + mode
+                (root / "stage").write_text(stage)
+                log_path = root / "process.log"
+                offset = len(log_path.read_bytes())
+                message = b"Steward diagnostic persistence failed for o/r: report persistence"
+                with running(binary, root, env) as process:
+                    wait_for(root, process, lambda: message in log_path.read_bytes()[offset:],
+                             stage)
+                assert any(root.glob(f"{stage}-details-*"))
+                assert read_value(root, scan_error) is None
+                assert read_value(root, KEY) is None
+                assert read_value(root, "steward:o/r") is None
+                assert not list(root.glob(f"{stage}-mutation-*"))
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("select * from jobs order by id").fetchall() == before_jobs
+                    db.execute("drop trigger fixture_report_failure")
+                    db.execute("drop trigger fixture_diagnostic_failure")
+                print(f"F04: diagnostic {mode} visible in process log; no reservation or PUT", flush=True)
+
             # Positive control: same opted-in fixture must now reach the
             # original ambiguous PUT when the complete inventory is restored.
             (root / "stage").write_text("submit")

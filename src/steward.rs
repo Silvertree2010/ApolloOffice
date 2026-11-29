@@ -556,6 +556,31 @@ fn persist_scan_report(db: &crate::db::Db, repo: &str, report: &Value) -> rusqli
     Ok(())
 }
 
+fn persist_scan_error(db: &crate::db::Db, repo: &str, error: &str) -> rusqlite::Result<()> {
+    let key = format!("steward:error:{repo}");
+    let serialized = json!({"at": now(), "error": crate::sh::head(error, 500)}).to_string();
+    let mut connection = db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.execute(
+        "insert into kv(k,v) values(?1,?2) on conflict(k) do update set v=excluded.v",
+        rusqlite::params![key, serialized],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from kv where k=?1 and v=?2)",
+        rusqlite::params![key, serialized],
+        |row| row.get(0),
+    )?;
+    if !exact {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
+}
+
 pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let data = complete_open_prs(repo).await?;
     let list = data.as_slice();
@@ -644,10 +669,19 @@ pub async fn run(a: Ax) {
                     continue;
                 };
                 if let Err(err) = scan(&a, repo).await {
-                    a.db.ks(
-                        &format!("steward:error:{repo}"),
-                        &json!({"at": now(), "error": crate::sh::head(&err, 500)}),
-                    );
+                    if let Err(storage_error) = persist_scan_error(&a.db, repo, &err) {
+                        // The database may be full or unavailable. Report the
+                        // failure independently, without logging remote text.
+                        let phase = if err.starts_with("Steward report persistence failed:") {
+                            "report persistence"
+                        } else {
+                            "scan"
+                        };
+                        eprintln!(
+                            "Steward diagnostic persistence failed for {repo}: {phase}; SQLite code {:?}",
+                            storage_error.sqlite_error_code()
+                        );
+                    }
                 }
             }
         }
@@ -721,6 +755,29 @@ mod tests {
         persist_scan_report(&db, "o/r", &next).unwrap();
         assert_eq!(db.kg(key), next);
         assert!(db.kg(error).is_null());
+    }
+
+    #[test]
+    fn scan_error_persistence_rejects_ignored_or_corrupted_writes() {
+        let db = crate::db::Db::mem();
+        let key = "steward:error:o/r";
+        persist_scan_error(&db, "o/r", "prior").unwrap();
+        let prior = db.kg(key);
+        for sql in [
+            "create trigger error_bad before update on kv
+             when old.k='steward:error:o/r' begin select raise(ignore); end",
+            "create trigger error_bad after update on kv
+             when new.k='steward:error:o/r' begin
+               update kv set v='{}' where k=new.k;
+             end",
+        ] {
+            db.0.lock().unwrap().execute_batch(sql).unwrap();
+            assert!(persist_scan_error(&db, "o/r", "next").is_err());
+            assert_eq!(db.kg(key), prior);
+            db.run("drop trigger error_bad", pa![]);
+        }
+        persist_scan_error(&db, "o/r", "next").unwrap();
+        assert_eq!(db.kg(key)["error"], "next");
     }
 
     #[test]
