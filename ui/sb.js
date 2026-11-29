@@ -152,4 +152,11 @@
   const go = () => document.body.appendChild(L);
   if (document.body) go(); else document.addEventListener("DOMContentLoaded", go);
   window.SB = { show: (e) => show(e) };
+  const fd = (e) => { if (e?.classList?.contains("bd")) e.classList.toggle("fdb", e.scrollHeight - e.scrollTop - e.clientHeight > 2); };
+  let fq = 0;
+  const fa = () => { if (fq) return; fq = requestAnimationFrame(() => { fq = 0; document.querySelectorAll(".bd").forEach(fd); }); };
+  document.addEventListener("scroll", (e) => fd(e.target), true);
+  window.addEventListener("resize", fa);
+  const fo = () => new MutationObserver(fa).observe(document.body, { childList: true, subtree: true });
+  if (document.body) fo(); else document.addEventListener("DOMContentLoaded", fo);
 })();

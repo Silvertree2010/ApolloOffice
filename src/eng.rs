@@ -863,9 +863,18 @@ async fn poll(a: &Ax, fid: &str, n: &Value, pr: bool) {
         let Ok(v) = crate::sh::ghj(&[if pr { "pr" } else { "issue" }, "list", "-R", &r, "--state", "open", "--limit", "20", "--json", "number,title,body,url,labels,createdAt,author,assignees"], 60).await else { continue };
         let me = crate::gh::login(a).await;
         let mut have: Vec<i64> = seen[&r].as_array().map(|x| x.iter().filter_map(|n| n.as_i64()).collect()).unwrap_or_default();
+        let rr = a.db.one("select maxo, maxd from rp where full=?", pa![r.clone()]).unwrap_or(json!({}));
+        let mo = rr["maxo"].as_i64().unwrap_or(3);
+        let md = rr["maxd"].as_i64().unwrap_or(5);
+        let kd = if pr { "pull request" } else { "issue" };
+        let mut on = a.db.n("select count(*) from runs where st not in ('done','fail','stop') and json_extract(d,'$.input.repo')=? and json_extract(d,'$.input.kind')='issue'", pa![r.clone()]) + crate::gh::opened(a, &r).await;
+        let mut dy = a.db.n("select count(*) from runs where t0>=? and json_extract(d,'$.input.repo')=? and json_extract(d,'$.input.kind')='issue'", pa![crate::db::day0(), r.clone()]) + crate::gh::today(a, &r).await;
         for it in v.as_array().cloned().unwrap_or_default() {
             let num = it["number"].as_i64().unwrap_or(0);
             if num == 0 || have.contains(&num) {
+                continue;
+            }
+            if !first && !pr && (on >= mo || dy >= md) {
                 continue;
             }
             have.push(num);
@@ -878,13 +887,19 @@ async fn poll(a: &Ax, fid: &str, n: &Value, pr: bool) {
             if pr && a.db.n("select count(*) from jobs where repo=? and pr=? and st<>'drop'", pa![r.clone(), num]) > 0 {
                 continue;
             }
+            if a.db.n("select count(*) from runs where st not in ('done','fail','stop') and json_extract(d,'$.input.repo')=? and json_extract(d,'$.input.number')=? and json_extract(d,'$.input.kind')=?", pa![r.clone(), num, kd]) > 0 {
+                continue;
+            }
             if !pr && it["assignees"].as_array().is_some_and(|x| x.iter().any(|y| y["login"].as_str() != Some(&me))) {
                 continue;
             }
             if !lb.is_empty() && !it["labels"].as_array().is_some_and(|ls| ls.iter().any(|l| l["name"].as_str().map(|x| x.to_lowercase()) == Some(lb.clone()))) {
                 continue;
             }
-            let _ = start(a, fid, n["id"].as_str(), json!({"repo": r, "number": num, "title": it["title"], "body": crate::sh::head(it["body"].as_str().unwrap_or(""), 8000), "url": it["url"], "author": it["author"]["login"], "kind": if pr { "pull request" } else { "issue" }}));
+            if start(a, fid, n["id"].as_str(), json!({"repo": r, "number": num, "title": it["title"], "body": crate::sh::head(it["body"].as_str().unwrap_or(""), 8000), "url": it["url"], "author": it["author"]["login"], "kind": kd})).is_ok() && !pr {
+                on += 1;
+                dy += 1;
+            }
         }
         let k = have.len().saturating_sub(500);
         have.drain(..k);

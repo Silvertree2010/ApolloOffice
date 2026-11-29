@@ -138,9 +138,9 @@
         <label>Setup command</label><input type="text" name="setup" value="${esc(r.setup)}" placeholder="optional, e.g. npm ci">
       </div></div></div>
       <div class="sec"><h4>Limits</h4><div class="box"><div class="fm">
-        <label>Open pull requests</label><input type="number" name="maxo" min="0" max="10000" value="${r.maxo}">
-        <label>New per day</label><input type="number" name="maxd" min="0" max="10000" value="${r.maxd}">
-        <label>USD per day</label><input type="number" name="bud" min="0" step="0.01" value="${r.bud || 0}">
+        <label>Open pull requests</label><div class="fld"><input type="number" name="maxo" min="0" max="10000" value="${r.maxo}"><div class="hint">New work waits while this many are open. Pipelines started by issues count too.</div></div>
+        <label>New per day</label><div class="fld"><input type="number" name="maxd" min="0" max="10000" value="${r.maxd}"><div class="hint">Pull requests and issue-started pipeline runs per day.</div></div>
+        <label>USD per day</label><div class="fld"><input type="number" name="bud" min="0" step="0.01" value="${r.bud || 0}"><div class="hint">For API keys only, 0 = no limit. Work on your login is not billed.</div></div>
       </div></div></div>
       <div class="sec"><h4>Your rules</h4><textarea name="rules" placeholder="optional, e.g. never touch the plugin API">${esc(r.rules)}</textarea></div>
       <div class="sbar"><button class="pri" data-op="set" disabled>All changes saved</button><button type="button" data-op="detect">Detect test command</button><span class="msg"></span><span class="sp"></span><button type="button" class="dng" data-op="del">Remove</button></div></form>`;

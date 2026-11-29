@@ -127,6 +127,7 @@ canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edge
 .card h2 { font: 600 11px/1 var(--m); text-transform: uppercase; letter-spacing: .1em; color: var(--t2); margin: 2px 0 8px; display: flex; gap: 8px; flex: none; white-space: nowrap; }
 .card h2 span { color: var(--t3); font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
 .bd { flex: 1; min-height: 0; overflow: hidden; overflow-y: auto; }
+.bd.fdb { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent); }
 .sub { color: var(--t3); margin: 8px 0 2px; }
 .row { display: grid; gap: 8px; align-items: baseline; padding: 5px 0; border-top: 1px solid var(--h); }
 .bd > .row:first-child, .sub + .row { border-top: 0; }
@@ -1273,3 +1274,5 @@ button.pri:disabled, button.go:disabled { background: transparent; border-color:
 .tiles { flex-wrap: wrap !important; max-height: none !important; overflow: visible !important; mask-image: none; row-gap: 6px; }
 .ndk.np { color: var(--t2); border-color: var(--l); }
 .ndk.np:hover { color: var(--t1); background: var(--f); }
+.fld { min-width: 0; width: 100%; }
+.fld > input { width: 100%; }

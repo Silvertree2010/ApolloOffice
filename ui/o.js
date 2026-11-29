@@ -100,12 +100,33 @@
     else if (p === "boards") for (let k = 0, y = y0; y < y0 + h; y += 5, k++) { r(x0, y + 4, w, 1, cb); for (let x = x0 - (k * 17) % 48; x < x0 + w; x += 48) r(x, y, 1, 4, cb); }
     g.restore();
   };
-  const floor = () => {
+  const win = (x, y, w, h, t, sd) => {
+    px(x - 1, y - 1, w + 2, h + 2, "#c3ccd7");
+    px(x, y, w, h, "#dcedf8");
+    px(x, y, w, h * 0.6, "#c6e3f6");
+    px(x, y, w, h * 0.3, "#b0d7f1");
+    c.save(); c.beginPath(); c.rect(x, y, w, h); c.clip();
+    for (let k = 0; k < 2; k++) {
+      const cx = x - 14 + ((t * (1.5 + k) + sd * 37 + k * 41) % (w + 28)), cy = y + 4 + k * 8;
+      px(cx, cy, 10, 2, "#ffffff"); px(cx + 2, cy - 2, 5, 2, "#ffffff");
+    }
+    c.restore();
+    if (w > 40) px(x + (w >> 1), y, 1, h, "#c3ccd7");
+    px(x - 3, y + h + 1, w + 6, 2, "#e4e9ef");
+  };
+  const wins = () => [[36, 110], [VW - 74, 66]].filter(([x, w]) => x + w <= VW - 4 && (x === 36 || x > 36 + 110 + 8));
+  const floor = (t) => {
     const [fa, fb] = scol("floor"), [wa, wb] = scol("wall");
     pat(c, SU.floor.p, fa, fb, 0, 35, VW, VH - 35);
     pat(c, SU.wall.p, wa, wb, 0, 0, VW, 30);
+    if (lt()) {
+      c.globalAlpha = 0.45;
+      for (const [x0, w] of wins()) for (let y = 35; y < 92; y++) px(x0 + (y - 35) * 0.7, y, w, 1, "#f7fafc");
+      c.globalAlpha = 1;
+    }
     c.fillStyle = wb; c.fillRect(0, 30, VW, 5);
     c.globalAlpha = 0.35; c.fillStyle = "#000"; c.fillRect(0, 34, VW, 1); c.globalAlpha = 1;
+    if (lt()) wins().forEach(([x, w], i) => win(x, 5, w, 22, t, i + 1));
   };
   const one = (k, f) => ({ p: PS[k].includes(f?.p) ? f.p : PS[k][0], a: HX.test(f?.a || "") ? f.a : "", b: HX.test(f?.b || "") ? f.b : "" });
   let GX = 50, GY = 28;
@@ -276,7 +297,10 @@
     hits.push({ k: "p:" + id, b: [x - 9, y - 30, x + 9, y - 4], p: id });
     if (st === "sleep" && !pt) { const z = ((t + sd) * 0.6) % 1; c.globalAlpha = 1 - z; tx("Z", x + 8 + z * 4, y - 26 - z * 8, "#75746f"); c.globalAlpha = 1; }
     if (st === "wait") tx("?", x + 9, y - 18 + (Math.floor(t * 2 + sd) % 2), "#e0675a");
+    const pn = sit && w ? (S?.q || []).filter((q) => JR[q.st] === id).length : 0;
+    if (pn > 1) { const m = "x" + pn, mw = K.textWidth(m); px(x + 6, y - 33, mw + 4, 9, "#0b0c0e"); tx(m, x + 8, y - 32, "#ecebe6"); }
   };
+  const JR = { repro: "repro", fix: "fixer", review: "reviewer", submit: "submit" };
   const pname = (id) => ((S?.crew || []).find((w) => w.id === id)?.n || id).slice(0, 10).toUpperCase();
   const fdraw = (t) => {
     const ord = FU.map((u, k) => [u, k]).sort((a, b) => fl(a[0].i) - fl(b[0].i) || a[0].y + FC[a[0].i].h - (b[0].y + FC[b[0].i].h));
@@ -358,7 +382,7 @@
         if (u.i === "chair") { const sid = u.w || (S?.seat?.seats || []).find((s) => s.c === k)?.w; if (sid) { const nm = pname(sid), wx = K.textWidth(nm); px(u.x * 8 + 7 - (wx >> 1), GO + u.y * 8 + 16, wx + 2, 7, "#0b0c0e"); tx(nm, u.x * 8 + 8 - (wx >> 1), GO + u.y * 8 + 17, u.w ? "#ecebe6" : "#b9bcc2"); } }
       });
     }
-    sm.wait.forEach((id, i) => { const x = 20 + i * 24, y = VH - 8; person(id, x, y, t, false); const nm = pname(id); tx(nm, x - (K.textWidth(nm) >> 1), y - 26, "#e0675a"); });
+    { let wx = 8, wy = VH - 8; sm.wait.forEach((id) => { const nm = pname(id), nw = Math.max(20, K.textWidth(nm) + 4); if (wx + nw > VW - 8 && wx > 8) { wx = 8; wy -= 36; } const x = wx + (nw >> 1), y = wy; wx += nw; person(id, x, y, t, false); tx(nm, x - (K.textWidth(nm) >> 1), y - 26, "#e0675a"); }); }
     const g = ghost();
     fbad = false;
     if (g) {
@@ -415,9 +439,7 @@
     if (ftool) {
       const g = ghost();
       if (g && free(g.i, g.x, g.y, -1)) { snap(); if (g.i === "workplace") { FU.push({ i: "desk", x: g.x, y: g.y + 2 }, { i: "chair", x: g.x + 1, y: g.y }); } else FU.push({ i: g.i, x: g.x, y: g.y }); ftool = null; fsel = FU.length - 1; commit(); return; }
-      const hit = pick(p);
-      if (hit < 0) return;
-      ftool = null;
+      return;
     }
     const k = pick(p);
     fsel = k; fch();
