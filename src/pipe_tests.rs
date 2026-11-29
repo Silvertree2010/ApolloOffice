@@ -957,7 +957,7 @@ mod t {
         job.d["proof"]["b_exit"] = json!(0);
         job.d["sq"] = json!(true);
         assert!(gate_ci_current(&job, &("c".repeat(40), tree.clone())));
-        invalidate_gate_ci(&mut job.d);
+        crate::db::invalidate_gate_ci(&mut job.d);
         assert!(!gate_ci_current(&job, &snapshot));
         assert!(job.d["ci_evidence"].is_null());
         assert_eq!(job.d["known"], json!([]));

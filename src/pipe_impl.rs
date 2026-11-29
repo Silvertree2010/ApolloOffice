@@ -3654,13 +3654,6 @@ fn gate_ci_current(j: &Job, snapshot: &(String, String)) -> bool {
                 && j.d["proof"]["fix_commit"].as_str() == Some(snapshot.0.as_str())))
 }
 
-fn invalidate_gate_ci(data: &mut Value) {
-    for key in ["ci_tree", "ci_verified_at", "ci_evidence"] {
-        data[key] = Value::Null;
-    }
-    data["known"] = json!([]);
-}
-
 async fn revalidate_gate_ci(a: &Ax, j: &mut Job) -> R<()> {
     // A squashed candidate cannot reproduce the original two-commit proof.
     if j.d["sq"] == true {
@@ -3731,6 +3724,9 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
     )
     .await?;
     let nb = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
+    if !crate::db::valid_git_sha(&nb) || !crate::db::valid_git_sha(&j.s("base")) {
+        return drop("Gate base identity unavailable");
+    }
     if !j.own() && j.num > 0 {
         let hit = ok(
             a,
@@ -3778,16 +3774,28 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         "default branch moved, rebasing and re-verifying everything",
         Some(j.id),
     );
-    let rb = x(a, j, &format!("git rebase -q origin/{}", q(&mn)), 600).await;
+    if j.d["sq"] == true {
+        return drop("Squashed candidate requires owner intervention before rebase");
+    }
+    kill(a, j)?;
+    let observed = a.db.observe_retry(j.id)
+        .map_err(|error| X::Defer(format!("Gate rebase observation unavailable: {error}")))?;
+    let old = &observed.job;
+    if old.st != "gate" || old.repo != j.repo || old.kind != j.kind
+        || old.num != j.num || old.pr != j.pr || old.t0 != j.t0 || old.d != j.d
+    {
+        return Err(X::Defer("Gate rebase observation changed".into()));
+    }
+    // Rebase onto the exact SHA observed above, not a mutable remote ref.
+    let rb = x(a, j, &format!("git rebase -q {}", q(&nb)), 600).await;
     if rb.c != 0 {
         x(a, j, "git rebase --abort", 60).await;
         return drop("rebase conflict with the current default branch");
     }
-    j.d["base"] = json!(nb);
-    // Publish the new base without the previous CI proof, even when the
-    // rebase happens to preserve the tree. A retry must validate again.
-    invalidate_gate_ci(&mut j.d);
-    a.db.jd(j);
+    kill(a, j)?;
+    j.d = a.db.persist_gate_rebase(&observed, &nb)
+        .map_err(|error| X::Defer(format!("Gate rebase persistence unavailable or observation changed: {error}")))?;
+    kill(a, j)?;
     revalidate_gate_ci(a, j).await
 }
 
