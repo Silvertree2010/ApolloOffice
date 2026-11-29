@@ -977,6 +977,62 @@ mod t {
     }
 
     #[test]
+    fn shared_pr_ci_reservation_survives_abrupt_process_exit() {
+        const CHILD_DB: &str = "APOLLO_TEST_CI_BUDGET_EXIT_DB";
+        const CHILD_JOB: &str = "APOLLO_TEST_CI_BUDGET_EXIT_JOB";
+        if let Some(file) = std::env::var_os(CHILD_DB) {
+            let id: i64 = std::env::var(CHILD_JOB).unwrap().parse().unwrap();
+            let db = crate::db::Db::open(std::path::Path::new(&file)).unwrap();
+            let mut job = db.jg(id).unwrap();
+            let raw = ci_job_data_raw(&db,&job).unwrap();
+            reserve_ci_budget(&mut job.d).unwrap();
+            assert!(persist_ci_job_data(&db,&job,&raw).unwrap());
+            // Exit before settlement, without running SQLite/Rust destructors.
+            // No network, daemon or remote CI command is involved.
+            std::process::exit(73);
+        }
+        let path = std::env::temp_dir().join(format!("apollo-ci-exit-{}",rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let (first,second) = {
+            let db = crate::db::Db::open(&file).unwrap();
+            let first = db.jnew("o/r",1,"review","PR","","ci","",json!({}),Some(7),0.0);
+            let second = db.jnew("o/r",2,"mergecheck","PR","","ci","",json!({}),Some(7),0.0);
+            for _ in 0..2 {
+                let mut job = db.jg(first).unwrap();
+                let raw = ci_job_data_raw(&db,&job).unwrap();
+                reserve_ci_budget(&mut job.d).unwrap();
+                assert!(persist_ci_job_data(&db,&job,&raw).unwrap());
+            }
+            (first,second)
+        };
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","pipe::t::shared_pr_ci_reservation_survives_abrupt_process_exit","--nocapture"])
+            .env(CHILD_DB,&file)
+            .env(CHILD_JOB,second.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(),Some(73),"child stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        {
+            let db = crate::db::Db::open(&file).unwrap();
+            let a = db.jg(first).unwrap();
+            let b = db.jg(second).unwrap();
+            assert_eq!(ci_budget_count(&a.d),Some(2));
+            assert_eq!(ci_budget_count(&b.d),Some(1));
+            assert_eq!(pr_ci_debt(&db.0.lock().unwrap(),&b).unwrap(),(3,1));
+            let third = db.jnew("O/R",3,"rebase","PR","","ci","",json!({}),Some(7),0.0);
+            let mut job = db.jg(third).unwrap();
+            let raw = ci_job_data_raw(&db,&job).unwrap();
+            assert!(matches!(ensure_pr_ci_budget(&db,&job),Err(X::Drop(_))));
+            reserve_ci_budget(&mut job.d).unwrap();
+            assert!(!persist_ci_job_data(&db,&job,&raw).unwrap());
+            assert_eq!(ci_job_data_raw(&db,&job).unwrap(),raw);
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn interrupted_ci_reservations_survive_database_reopen() {
         let path = std::env::temp_dir().join(format!("apollo-ci-budget-{}", rand::random::<u64>()));
         std::fs::create_dir(&path).unwrap();
