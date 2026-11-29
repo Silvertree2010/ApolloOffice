@@ -90,6 +90,7 @@ class Handler(SimpleHTTPRequestHandler):
     """Serve actual UI files and a controlled API snapshot."""
     state: dict = {}
     quota_mode = "normal"
+    expected_mobile = False
     result: str | None = None
 
     def __init__(self, *args, **kwargs):
@@ -101,6 +102,17 @@ class Handler(SimpleHTTPRequestHandler):
             probe = r"""
 <script>
 (function () {
+  // Sample the live raster, not merely the existence of a canvas element.
+  function canvasPainted(canvas) {
+    if (!canvas || !canvas.width || !canvas.height) return false;
+    var pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+    var colors = new Set();
+    for (var i = 0; i < pixels.length; i += 4 * 31) {
+      if (pixels[i + 3]) colors.add(pixels[i] + "," + pixels[i + 1] + "," + pixels[i + 2]);
+      if (colors.size >= 2) return true;
+    }
+    return false;
+  }
   function verify() {
     var errors = [];
     function assert(value, message) { if (!value) errors.push(message); }
@@ -112,7 +124,11 @@ class Handler(SimpleHTTPRequestHandler):
       var repoFilter = document.getElementById("aoRepoFilter");
       assert(Boolean(app), "O dashboard operacional não carregou");
       assert(canvas && office && canvas.parentElement === office, "O canvas pixelizado não está no escritório");
-      if (canvas && office && window.innerWidth <= 600) {
+      assert(canvasPainted(canvas), "O canvas não apresentou uma imagem renderizada");
+      var mobile = window.matchMedia("(max-width: 600px)").matches;
+      assert(mobile === window.__AO_SMOKE_MOBILE__,
+             "Viewport diferente do solicitado: " + window.innerWidth + "px");
+      if (canvas && office && window.__AO_SMOKE_MOBILE__) {
         var canvasRect = canvas.getBoundingClientRect();
         var officeRect = office.getBoundingClientRect();
         assert(getComputedStyle(document.querySelector(".ao-metrics")).gridTemplateColumns.split(" ").length === 2,
@@ -141,11 +157,17 @@ class Handler(SimpleHTTPRequestHandler):
       assert(!document.querySelector('link[href="premium.css"]') &&
              !document.querySelector('script[src="office-motion.js"]'),
              "Uma folha ou animação do redesign anterior continua ativa");
-      if (window.innerWidth <= 600) {
+      if (window.__AO_SMOKE_MOBILE__) {
         assert(document.documentElement.scrollWidth <= window.innerWidth,
                "O dashboard móvel tem overflow horizontal");
       }
-      var fixer = document.querySelector('.ao-station[data-role="fixer"]');
+      // The legacy station grid is intentionally hidden in the pixel dashboard.
+      // Exercise visible agent buttons, not hidden legacy controls.
+      var agentRows = Array.from(document.querySelectorAll("#aoAgentList .ao-agent-row"));
+      assert(agentRows.every(row => row.getClientRects().length > 0 && row.tabIndex >= 0),
+             "Os controlos visíveis dos agentes não estão acessíveis");
+      var fixer = document.querySelector('#aoAgentList .ao-agent-row[data-role="fixer"]');
+      assert(fixer && fixer.getClientRects().length > 0, "O controlo visível do Fixer não existe");
       if (window.__AO_SMOKE_ACTIVE__) {
         assert(document.getElementById("aoMetricWorkers").textContent.includes("1 / 10"),
                "A contagem de agentes ativos não reflete o Fixer");
@@ -189,11 +211,21 @@ class Handler(SimpleHTTPRequestHandler):
                "O filtro por projeto removeu indevidamente o projeto selecionado");
         repoFilter.value = "";
         repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
+        fixer.focus();
         fixer.click();
         var overlay = document.getElementById("aoAgentOverlay");
         assert(overlay && !overlay.hidden, "O detalhe do agente não abriu");
+        assert(document.activeElement === overlay.querySelector(".ao-agent-dialog"),
+               "O detalhe não recebeu foco");
+        document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Escape", bubbles: true, cancelable: true
+        }));
+        assert(overlay.hidden, "O detalhe do agente não fechou com Escape");
+        assert(document.activeElement === fixer, "O foco não regressou ao agente");
+        fixer.click();
         document.getElementById("aoDetailClose").click();
-        assert(overlay.hidden, "O detalhe do agente não fechou");
+        assert(overlay.hidden && document.activeElement === fixer,
+               "O botão de fechar não restaurou o foco");
       } else {
         assert(document.getElementById("aoMetricWorkers").textContent.includes("0 / 10"),
                "Um agente parado foi mostrado como ativo");
@@ -215,6 +247,7 @@ class Handler(SimpleHTTPRequestHandler):
     var ready = document.getElementById("aoControlRoom") &&
       document.getElementById("aoMetricWorkers") &&
       document.querySelector(".ao-office > #cv") &&
+      canvasPainted(document.getElementById("cv")) &&
       document.getElementById("aoMetricWorkers").textContent.trim() !== "—";
     if (ready || Date.now() - started >= 3500) verify();
     else setTimeout(waitForDashboard, 50);
@@ -223,7 +256,9 @@ class Handler(SimpleHTTPRequestHandler):
 </script>
 """
             state_json = json.dumps(self.state).replace("<", "\\u003c")
-            bootstrap = "<script>window.__AO_SMOKE_ACTIVE__=" + json.dumps(bool(self.state.get("q"))) + ";window.AO.apply(" + state_json + ");</script>"
+            bootstrap = ("<script>window.__AO_SMOKE_ACTIVE__=" + json.dumps(bool(self.state.get("q")))
+                         + ";window.__AO_SMOKE_MOBILE__=" + json.dumps(self.expected_mobile)
+                         + ";window.AO.apply(" + state_json + ");</script>")
             html = html.replace("</body>", bootstrap + probe + "</body>")
             payload = html.encode("utf-8")
             self.send_response(200)
@@ -283,6 +318,7 @@ def run_case(browser: str, active: bool, screenshot: Path | None = None,
              viewport: str = "1366,768", query: str = "", modern: bool = True,
              telemetry: str = "", codex: dict | None = None) -> None:
     Handler.state = fixture(active, telemetry, codex)
+    Handler.expected_mobile = int(viewport.split(",")[0]) <= 600
     Handler.result = None
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -318,7 +354,7 @@ def run_case(browser: str, active: bool, screenshot: Path | None = None,
             if 'id="aoTaskFilter"' not in dom or 'id="aoRepoFilter"' not in dom:
                 raise AssertionError("Os filtros de tarefas e projetos não estão no DOM.")
             label = "Fixer ativo" if active else "agentes em repouso"
-            print(f"PASS: Chromium validou módulos pixelizados e estado de {label}.")
+            print(f"PASS: Chromium {viewport} validou canvas, navegação e estado de {label}.")
         if active and screenshot:
             capture_screenshot(browser, url, screenshot, viewport)
     finally:
@@ -339,8 +375,8 @@ def main() -> int:
     print("Browser:", browser)
     run_case(browser, active=False, viewport="1366,768")
     run_case(browser, active=True, screenshot=args.screenshot, viewport="1656,1146")
-    if args.mobile_screenshot:
-        run_case(browser, active=True, screenshot=args.mobile_screenshot, viewport="390,844")
+    run_case(browser, active=False, viewport="390,844")
+    run_case(browser, active=True, screenshot=args.mobile_screenshot, viewport="390,844")
     print("PASS: módulos, filtros, pipeline staged, produtividade e recursos.")
     return 0
 
