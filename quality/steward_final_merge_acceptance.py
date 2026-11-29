@@ -1,4 +1,4 @@
-"""Actual protected-mode Steward merge: late CI/review/protection drift and positive control."""
+"""Protected-mode Steward merge: late gates, lost responses and receipt recovery."""
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -31,18 +31,26 @@ def github():
         record("mutation")
         expected = ["api", "-X", "PUT", "repos/o/r/pulls/1/merge",
                     "-f", "merge_method=squash", "-f", f"sha={HEAD}"]
-        if stage not in ("positive", "lost-response") or args != expected or (root / "merged").exists():
+        if (stage not in ("positive", "lost-response", "receipt-failure", "not-applied")
+                or args != expected or (root / "merged").exists()):
             record("unexpected-mutation")
             return 98
         reservation = read_value(root, "steward:merge_attempt:o/r#1")
         if not reservation or reservation["head"] != HEAD or reservation["base_sha"] != BASE:
             record("unexpected-mutation")
             return 98
+        if stage == "not-applied":
+            print("fixture: request outcome unknown; PR remains open", file=sys.stderr)
+            return 1
         (root / "merged").touch()
         if stage == "lost-response":
             print("fixture: response lost after merge", file=sys.stderr)
             return 1
         return out({"merged": True, "sha": "e" * 40})
+    if (args == ["api", "repos/o/r/pulls/1"] and stage == "not-applied"
+            and list(root.glob(f"{stage}-mutation-*"))):
+        record("open-observation")
+        return out(fixture["rest"])
     if args == ["api", "repos/o/r/pulls/1"] and (root / "merged").exists():
         if stage == "lost-response" and not (root / "allow-reconciliation").exists():
             record("reconciliation-unavailable")
@@ -97,7 +105,7 @@ def github():
     return fake_gh()
 
 
-def scenario(source_binary, lost=False, revoke=False):
+def scenario(source_binary, lost=False, revoke=False, failure=None):
     with tempfile.TemporaryDirectory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -132,7 +140,7 @@ def scenario(source_binary, lost=False, revoke=False):
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
 
-        for stage in (() if lost else ("late-ci", "late-review", "late-protection-rules",
+        for stage in (() if lost or failure else ("late-ci", "late-review", "late-protection-rules",
                       "late-protection-removed", "late-protection-missing")):
             (root / "stage").write_text(stage)
             with running(binary, root, env) as process:
@@ -151,8 +159,48 @@ def scenario(source_binary, lost=False, revoke=False):
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
             print(f"F03 final merge: {stage} rejected before PUT", flush=True)
-        stage = "lost-response" if lost else "positive"
+        stage = failure or ("lost-response" if lost else "positive")
         (root / "stage").write_text(stage)
+        if failure == "receipt-failure":
+            with closing(db_connection(root)) as db, db:
+                db.execute("""create trigger fixture_receipt_failure before insert on kv
+                              when new.k='steward:merged:o/r#1'
+                              begin select raise(abort,'fixture receipt failure'); end""")
+
+        def reconciliation_error():
+            error = read_value(root, "steward:merge_error:o/r") or {}
+            return error.get("phase") == "merge_reconciliation"
+
+        if failure:
+            with running(binary, root, env) as process:
+                wait_for(root, process, reconciliation_error, failure)
+                assert len(list(root.glob(f"{stage}-mutation-*"))) == 1
+                assert read_value(root, "steward:merged:o/r#1") is None
+                assert read_value(root, "steward:merge_attempt:o/r#1")["head"] == HEAD
+                reason = read_value(root, "steward:merge_error:o/r")["reason"]
+                if failure == "receipt-failure":
+                    assert "fixture receipt failure" in reason
+                    assert (root / "merged").exists()
+                else:
+                    assert "no automatic replay" in reason
+                    assert not (root / "merged").exists()
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select st,merged from prs where repo='o/r' and num=1").fetchone() == ("open", None)
+            if failure == "not-applied":
+                before = len(list(root.glob(f"{stage}-open-observation-*")))
+                with running(binary, root, env) as process:
+                    wait_for(root, process,
+                             lambda: len(list(root.glob(f"{stage}-open-observation-*"))) > before
+                             and reconciliation_error(), "open PR after restart")
+                    assert read_value(root, "steward:merged:o/r#1") is None
+                    assert read_value(root, "steward:merge_attempt:o/r#1")["head"] == HEAD
+                assert len(list(root.glob(f"{stage}-mutation-*"))) == 1
+                assert not list(root.glob("*-unexpected-mutation-*"))
+                assert not (root / "merged").exists()
+                print("F03/F04: uncertain open PR survives restart without replay", flush=True)
+                return
+            with closing(db_connection(root)) as db, db:
+                db.execute("drop trigger fixture_receipt_failure")
         if lost:
             with running(binary, root, env) as process:
                 wait_for(root, process, lambda: (root / "merged").exists()
@@ -185,9 +233,11 @@ def scenario(source_binary, lost=False, revoke=False):
         receipt = read_value(root, "steward:merged:o/r#1")
         assert receipt["head"] == HEAD and receipt["merge_sha"] == "e" * 40
         assert receipt["merged_at"] == "2026-01-01T00:00:00Z"
-        if not lost:
+        if not lost and not failure:
             assert read_value(root, "steward:merge_error:o/r") is None
-        if revoke:
+        if failure == "receipt-failure":
+            print("F03/F04: remote merge recovered after SQLite receipt failure and restart", flush=True)
+        elif revoke:
             with closing(db_connection(root)) as db:
                 assert db.execute("select auto_merge from rp where full='o/r'").fetchone() == (0,)
             print("F03 final merge: recovered after revocation without re-enabling merge", flush=True)
@@ -207,3 +257,5 @@ if __name__ == "__main__":
     scenario(binary)
     scenario(binary, lost=True)
     scenario(binary, lost=True, revoke=True)
+    scenario(binary, failure="receipt-failure")
+    scenario(binary, failure="not-applied")
