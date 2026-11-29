@@ -61,7 +61,17 @@ test("GitHub issues are shown separately from admitted Apollo jobs", () => {
   assert.match(panels, /summary\?\.states/);
   assert.match(panels, /f\.command/);
   assert.match(panels, /f\.candidate/);
-  assert.match(read("src/steward.rs"), /a\.db\.kd\(&format!\("steward:error:\{repo\}"\)\)/);
+  const steward = read("src/steward.rs");
+  const persist = steward.slice(steward.indexOf("fn persist_scan_report("), steward.indexOf("pub async fn scan("));
+  assert.match(persist, /transaction_with_behavior\(rusqlite::TransactionBehavior::Immediate\)/);
+  assert.match(persist, /let error_key = format!\("steward:error:\{repo\}"\)/);
+  assert.match(persist, /tx\.execute\("delete from kv where k=\?1", \[&error_key\]\)\?/);
+  assert.match(persist, /if !exact \{\s*return Err/);
+  assert.ok(persist.indexOf("delete from kv") < persist.indexOf("tx.commit()?"));
+  const scan = steward.slice(steward.indexOf("pub async fn scan("), steward.indexOf("async fn wait_for_next_scan("));
+  assert.match(scan, /persist_scan_report\([\s\S]*?\.map_err\([^;\n]*\)\?/);
+  assert.ok(scan.indexOf("persist_scan_report(") < scan.indexOf("crate::drop_recovery::scan("));
+  assert.ok(scan.indexOf("persist_scan_report(") < scan.indexOf("route_tracked_rebases("));
 });
 
 test("all ten original agents have distinct live stations", () => {

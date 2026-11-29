@@ -528,6 +528,34 @@ fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
     })
 }
 
+fn persist_scan_report(db: &crate::db::Db, repo: &str, report: &Value) -> rusqlite::Result<()> {
+    let key = format!("steward:{repo}");
+    let error_key = format!("steward:error:{repo}");
+    let serialized = report.to_string();
+    let mut connection = db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.execute(
+        "insert into kv(k,v) values(?1,?2) on conflict(k) do update set v=excluded.v",
+        rusqlite::params![key, serialized],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.execute("delete from kv where k=?1", [&error_key])?;
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from kv where k=?1 and v=?2)
+          and not exists(select 1 from kv where k=?3)",
+        rusqlite::params![key, serialized, error_key],
+        |row| row.get(0),
+    )?;
+    if !exact {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
+}
+
 pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let data = complete_open_prs(repo).await?;
     let list = data.as_slice();
@@ -539,9 +567,6 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
         coderabbit_repair_enabled,
         local_merge_enabled,
     } = scan_policy(&a.db, repo)?;
-    // Só recuperar falhas transitórias depois de obter PRs atuais do GitHub
-    // e confirmar que a política local pode ser lida.
-    crate::drop_recovery::scan(a, repo, list).await;
     let summary = json!({
         "review_requested": report.iter().filter(|p| p["review"] == "CHANGES_REQUESTED").count(),
         "ci_failed": report.iter().filter(|p| p["checks"] == "falhou").count(),
@@ -553,8 +578,9 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     });
     let key = format!("steward:{repo}");
     let prev = a.db.kg(&key);
-    a.db.ks(
-        &key,
+    persist_scan_report(
+        &a.db,
+        repo,
         &json!({
             "at": now(),
             "repo": repo,
@@ -567,9 +593,10 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
             "coderabbit_request_enabled": coderabbit_request_enabled,
             "coderabbit_repair_enabled": coderabbit_repair_enabled
         }),
-    );
-    // A fresh complete scan supersedes any previously cached transient error.
-    a.db.kd(&format!("steward:error:{repo}"));
+    )
+    .map_err(|error| format!("Steward report persistence failed: {error}"))?;
+    // Do not route any work when the current report could not be persisted.
+    crate::drop_recovery::scan(a, repo, list).await;
     // Independently confirm tracked conflict work before any repair or merge.
     route_tracked_rebases(a, repo, list).await?;
     if repair_enabled {
@@ -665,6 +692,36 @@ mod tests {
             "statusCheckRollup":[{"name":"test-suite","conclusion":"SUCCESS"}],
             "files":[{"path":path}]
         })
+    }
+
+    #[test]
+    fn scan_report_and_error_cleanup_commit_together() {
+        let db = crate::db::Db::mem();
+        let key = "steward:o/r";
+        let error = "steward:error:o/r";
+        let prior = json!({"at":1,"prs":[]});
+        let next = json!({"at":2,"prs":[{"number":42}]});
+        db.ks(key, &prior);
+        db.ks(error, &json!({"error":"prior failure"}));
+        for sql in [
+            "create trigger report_bad before update on kv
+             when old.k='steward:o/r' begin select raise(ignore); end",
+            "create trigger report_bad after update on kv
+             when new.k='steward:o/r' begin
+               update kv set v='{}' where k=new.k;
+             end",
+            "create trigger report_bad before delete on kv
+             when old.k='steward:error:o/r' begin select raise(ignore); end",
+        ] {
+            db.0.lock().unwrap().execute_batch(sql).unwrap();
+            assert!(persist_scan_report(&db, "o/r", &next).is_err());
+            assert_eq!(db.kg(key), prior);
+            assert_eq!(db.kg(error), json!({"error":"prior failure"}));
+            db.run("drop trigger report_bad", pa![]);
+        }
+        persist_scan_report(&db, "o/r", &next).unwrap();
+        assert_eq!(db.kg(key), next);
+        assert!(db.kg(error).is_null());
     }
 
     #[test]
