@@ -752,6 +752,73 @@ fn review_publish_target_matches(pr:&Value, target_repo:&str, number:i64, source
         && pr["head"]["sha"].as_str().is_some_and(|sha|sha==source || sha==candidate)
 }
 
+// Newly admitted human Steward reviews bind a base in addition to HEAD.
+// Preserve legacy jobs without either field; partial evidence is invalid.
+fn human_review_base_evidence(j: &Job) -> R<Option<(&str, &str)>> {
+    if j.kind != "review" || !j.d["steward_review_id"].is_i64() {
+        return Ok(None);
+    }
+    let reference = j.d.get("steward_base_ref");
+    let sha = j.d.get("steward_base_sha");
+    if reference.is_none() && sha.is_none() {
+        return Ok(None);
+    }
+    let reference = reference
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| X::Drop("Invalid human review base ref; manual review required".into()))?;
+    let sha = sha
+        .and_then(Value::as_str)
+        .filter(|value| crate::db::valid_git_sha(value))
+        .ok_or_else(|| X::Drop("Invalid human review base SHA; manual review required".into()))?;
+    Ok(Some((reference, sha)))
+}
+
+fn check_human_review_snapshot(j: &Job, remote: &Value) -> R<()> {
+    let Some((base_ref, base_sha)) = human_review_base_evidence(j)? else {
+        return Ok(());
+    };
+    let number = j.pr.filter(|n| *n > 0).ok_or_else(|| {
+        X::Drop("Missing human review PR number; manual review required".into())
+    })?;
+    let head = review_bound_head(j)?.ok_or_else(|| {
+        X::Drop("Missing human review HEAD; manual review required".into())
+    })?;
+    if !review_publish_target_matches(
+        remote,
+        &j.repo,
+        number,
+        &j.s("head"),
+        &j.s("branch"),
+        head,
+        head,
+    ) || remote["draft"] != false
+        || remote["base"]["ref"] != base_ref
+        || remote["base"]["sha"] != base_sha
+    {
+        return drop("Human review PR or base changed; manual review required");
+    }
+    Ok(())
+}
+
+// Check before spending worker/provider resources and immediately before a
+// new push. Do not use this for read-only publication reconciliation.
+async fn check_human_review_remote(j: &Job) -> R<()> {
+    if human_review_base_evidence(j)?.is_none() {
+        return Ok(());
+    }
+    let number = j.pr.filter(|n| *n > 0).ok_or_else(|| {
+        X::Drop("Missing human review PR number; manual review required".into())
+    })?;
+    let remote = ghj(
+        &["api", &format!("repos/{}/pulls/{number}", j.repo)],
+        60,
+    )
+    .await
+    .map_err(|error| X::Defer(format!("Human review snapshot unavailable: {error}")))?;
+    check_human_review_snapshot(j, &remote)
+}
+
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     kill(a, j)?;
     crate::net::need_once(a, &[&j.h(), "gh"]).await?;
@@ -4524,6 +4591,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
             60,
         ).await?;
         let refspec = tested_publication_refspec(j, &sha, &imported_tree, &br)?;
+        check_human_review_remote(j).await?;
         kill(a, j)?;
         lok(
             a,
@@ -5053,6 +5121,10 @@ async fn go(a: &Ax, id: i64, h: &str) {
         // push. Never rebase/rebuild its original proof or depend on checkout.
         let recovering_publication = load_submit_publication(&a.db,&j)
             .map_err(|e|X::Defer(format!("publication checkpoint unavailable: {e}")))?.is_some();
+        if !recovering_publication && j.st != "submit" {
+            check_human_review_remote(&j).await?;
+            kill(a, &j)?;
+        }
         if recovering_publication {
             if j.st!="submit" || needs_owner_approval(a,&j) {
                 return Err(X::Defer("existing publication requires reconciliation under its original authorization".into()));

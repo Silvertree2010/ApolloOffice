@@ -776,6 +776,42 @@ mod t {
     }
 
     #[test]
+    fn new_human_review_requires_current_base_before_work_and_push() {
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+        let mut job = Job::of(json!({"kind":"review","repo":"o/r","pr":7,"d":{
+            "steward_review_id":91,"source_head":head,"steward_head":head,
+            "head":"o/r","branch":"fix","steward_base_ref":"main","steward_base_sha":base
+        }}));
+        let remote = json!({"number":7,"state":"open","draft":false,
+            "head":{"sha":head,"ref":"fix","repo":{"full_name":"o/r"}},
+            "base":{"sha":base,"ref":"main","repo":{"full_name":"o/r"}}});
+        assert!(check_human_review_snapshot(&job, &remote).is_ok());
+        let mut changed = remote.clone();
+        changed["base"]["sha"] = json!("c".repeat(40));
+        assert!(check_human_review_snapshot(&job, &changed).is_err());
+        changed = remote.clone();
+        changed["base"]["ref"] = json!("release");
+        assert!(check_human_review_snapshot(&job, &changed).is_err());
+        changed = remote.clone();
+        changed["number"] = json!(8);
+        assert!(check_human_review_snapshot(&job, &changed).is_err());
+        changed = remote.clone();
+        changed["head"]["sha"] = json!("d".repeat(40));
+        assert!(check_human_review_snapshot(&job, &changed).is_err());
+        changed = remote.clone();
+        changed["draft"] = json!(true);
+        assert!(check_human_review_snapshot(&job, &changed).is_err());
+        job.d.as_object_mut().unwrap().remove("steward_base_ref");
+        assert!(check_human_review_snapshot(&job, &remote).is_err());
+        job.d.as_object_mut().unwrap().remove("steward_base_sha");
+        // Legacy jobs retain their pre-existing policy and checkout gates.
+        assert!(human_review_base_evidence(&job).unwrap().is_none());
+        job.d["steward_review_id"] = json!("coderabbit");
+        assert!(human_review_base_evidence(&job).unwrap().is_none());
+    }
+
+    #[test]
     fn remote_branch_inventory_requires_exact_single_valid_ref(){
         let sha="a".repeat(40);
         let good=format!("{sha}\trefs/heads/fix/1");
