@@ -1321,6 +1321,163 @@ fn persist_merge_receipt(
     Ok(())
 }
 
+// A merge PUT has no safe automatic replay after an ambiguous response.
+fn reserve_merge_attempt(
+    db: &crate::db::Db,
+    expected: &ExpectedMerge<'_>,
+    activation: &str,
+) -> rusqlite::Result<bool> {
+    if expected.number <= 0
+        || !valid_sha(expected.head)
+        || !valid_sha(expected.base_sha)
+        || !valid_merge_activation(activation)
+        || expected.author.is_empty()
+        || expected.base.is_empty()
+        || expected.mode == MergeMode::Blocked
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let prefix = format!("steward:merge_attempt:{}#", expected.repo);
+    let key = format!("{prefix}{}", expected.number);
+    let receipt_prefix = format!("steward:merged:{}#", expected.repo);
+    let receipt_key = format!("{receipt_prefix}{}", expected.number);
+    let record = json!({
+        "number":expected.number,"head":expected.head,"base":expected.base,
+        "base_sha":expected.base_sha,"author":expected.author,
+        "activation":activation,"at":crate::db::now()
+    })
+    .to_string();
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let policy = "select exists(select 1 from rp where full=?1 and on_=1
+        and auto_merge=1 and merge_activation=?2 and (?3=0 or local_merge=1)
+        and not exists(select 1 from jobs where repo=rp.full and pr=?4
+          and kind in ('review','rebase','mergecheck') and st not in ('done','drop')))";
+    let authorized = || {
+        tx.query_row(
+            policy,
+            rusqlite::params![
+                expected.repo,
+                activation,
+                expected.mode == MergeMode::Local,
+                expected.number
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if !authorized()? {
+        return Ok(false);
+    }
+    let pending: bool = tx.query_row(
+        "select exists(select 1 from kv where k in (?1,?2))
+         or exists(select 1 from kv as attempt
+           where substr(attempt.k,1,length(?3))=?3
+           and not exists(select 1 from kv as receipt
+             where receipt.k=?4 || substr(attempt.k,length(?3)+1)))",
+        rusqlite::params![key, receipt_key, prefix, receipt_prefix],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Ok(false);
+    }
+    if tx.execute(
+        "insert into kv(k,v) values(?1,?2)",
+        rusqlite::params![key, record],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from kv where k=?1 and v=?2)",
+        rusqlite::params![key, record],
+        |row| row.get(0),
+    )?;
+    if !exact || !authorized()? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+fn pending_merge_attempts(db: &crate::db::Db, repo: &str) -> rusqlite::Result<Vec<Value>> {
+    let prefix = format!("steward:merge_attempt:{repo}#");
+    let receipt_prefix = format!("steward:merged:{repo}#");
+    let rows = db.try_all(
+        "select k,v from kv as attempt where substr(k,1,length(?1))=?1
+         and not exists(select 1 from kv as receipt
+           where receipt.k=?2 || substr(attempt.k,length(?1)+1)) order by k",
+        pa![prefix.clone(), receipt_prefix],
+    )?;
+    rows.into_iter()
+        .map(|row| {
+            let invalid = || rusqlite::Error::InvalidQuery;
+            let number = row["k"]
+                .as_str()
+                .and_then(|key| key.strip_prefix(&prefix))
+                .and_then(|suffix| suffix.parse::<i64>().ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid)?;
+            let record: Value = serde_json::from_str(row["v"].as_str().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            if record["number"] != number
+                || !record["head"].as_str().is_some_and(valid_sha)
+                || !record["base_sha"].as_str().is_some_and(valid_sha)
+                || !record["base"].as_str().is_some_and(|s| !s.is_empty())
+                || !record["author"].as_str().is_some_and(|s| !s.is_empty())
+                || !record["activation"]
+                    .as_str()
+                    .is_some_and(valid_merge_activation)
+                || !record["at"].as_i64().is_some_and(|at| at > 0)
+            {
+                return Err(invalid());
+            }
+            Ok(record)
+        })
+        .collect()
+}
+
+// Reconciliation is read-only remotely, including for a PR no longer listed
+// as open. A remote merge observed here is not proof of who performed it.
+async fn reconcile_merge_attempts(a: &Ax, repo: &str) -> Result<bool, String> {
+    let pending = pending_merge_attempts(&a.db, repo)
+        .map_err(|error| format!("Merge attempt inventory unavailable: {error}"))?;
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    for record in pending {
+        let expected = ExpectedMerge {
+            number: record["number"].as_i64().unwrap_or_default(),
+            repo,
+            base: record["base"].as_str().unwrap_or_default(),
+            base_sha: record["base_sha"].as_str().unwrap_or_default(),
+            head: record["head"].as_str().unwrap_or_default(),
+            author: record["author"].as_str().unwrap_or_default(),
+            mode: MergeMode::Blocked,
+            protection: None,
+        };
+        let path = format!("repos/{repo}/pulls/{}", expected.number);
+        let confirm = ghj(&["api", &path], 40).await?;
+        let merge_sha = confirm["merge_commit_sha"].as_str().unwrap_or_default();
+        if !merge_confirmed(&confirm, &expected, merge_sha) {
+            return Err(format!(
+                "Merge attempt {repo}#{} remains uncertain; no automatic replay",
+                expected.number
+            ));
+        }
+        persist_merge_receipt(&a.db, &expected, merge_sha, &confirm)
+            .map_err(|error| format!("Observed remote merge receipt failed: {error}"))?;
+        a.say(
+            "watcher",
+            &format!(
+                "Remote merge observed during reconciliation: {repo}#{}",
+                expected.number
+            ),
+            None,
+        );
+    }
+    Ok(true)
+}
+
 fn review_gate(reviews: &Value, expected: &ExpectedMerge<'_>) -> bool {
     match expected.mode {
         MergeMode::Blocked => false,
@@ -1687,6 +1844,12 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if !update_policy_allows(a, repo, number, mode == MergeMode::Local, activation)? {
         return Ok(false);
     }
+    if !reserve_merge_attempt(&a.db, &expected, activation)
+        .map_err(|error| format!("Merge attempt reservation failed: {error}"))?
+        || !update_policy_allows(a, repo, number, mode == MergeMode::Local, activation)?
+    {
+        return Ok(false);
+    }
     // sha=HEAD impede integrar um commit da PR que tenha sido alterado.
     let merged = ghj(
         &[
@@ -1751,6 +1914,17 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value]) {
         Ok(1)
     ) {
         return;
+    }
+    match reconcile_merge_attempts(a, repo).await {
+        Ok(true) => return, // Re-read the base on the next scan.
+        Ok(false) => {}
+        Err(error) => {
+            a.db.ks(
+                &format!("steward:merge_error:{repo}"),
+                &json!({"phase":"merge_reconciliation","at":crate::db::now(),"reason":crate::sh::head(&error, 500)}),
+            );
+            return;
+        }
     }
     for (pr, status) in listed.iter().zip(assessed.iter()) {
         if let Some(number) = pr["number"].as_i64().filter(|n| *n > 0) {
@@ -1961,6 +2135,45 @@ mod tests {
             *changed.pointer_mut(path).unwrap() = value;
             assert!(!merge_confirmed(&changed, &e, &merge_sha));
         }
+    }
+
+    #[test]
+    fn merge_attempt_reservation_fences_policy_and_replay() {
+        let db = crate::db::Db::mem();
+        let e = sample_expected();
+        db.run(
+            "insert into rp(full,on_,auto_merge,local_merge) values(?,1,1,1)",
+            pa![e.repo.to_string()],
+        );
+        let row = db.one("select merge_activation from rp", pa![]).unwrap();
+        let activation = row["merge_activation"].as_str().unwrap();
+        assert!(!reserve_merge_attempt(&db, &e, &"f".repeat(32)).unwrap());
+        db.run(
+            "create trigger ignore_merge_attempt before insert on kv
+             when new.k like 'steward:merge_attempt:%' begin select raise(ignore); end",
+            pa![],
+        );
+        assert!(reserve_merge_attempt(&db, &e, activation).is_err());
+        assert!(pending_merge_attempts(&db, e.repo).unwrap().is_empty());
+        db.run("drop trigger ignore_merge_attempt", pa![]);
+        assert!(reserve_merge_attempt(&db, &e, activation).unwrap());
+        assert!(!reserve_merge_attempt(&db, &e, activation).unwrap());
+        let pending = pending_merge_attempts(&db, e.repo).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["head"], e.head);
+        let mut other = sample_expected();
+        other.number += 1;
+        assert!(!reserve_merge_attempt(&db, &other, activation).unwrap());
+        let sha = "e".repeat(40);
+        let mut pr = sample_final_reads().pr;
+        pr["merged"] = json!(true);
+        pr["state"] = json!("closed");
+        pr["merge_commit_sha"] = json!(sha);
+        pr["merged_at"] = json!("2026-01-01T00:00:00Z");
+        persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
+        assert!(pending_merge_attempts(&db, e.repo).unwrap().is_empty());
+        assert!(!reserve_merge_attempt(&db, &e, activation).unwrap());
+        assert!(reserve_merge_attempt(&db, &other, activation).unwrap());
     }
 
     #[test]
