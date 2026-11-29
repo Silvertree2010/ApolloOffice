@@ -453,15 +453,21 @@ mod issue_listing_tests {
         let mut changed = row.clone();
         changed["head"]["sha"] = json!("c".repeat(40));
         assert_ne!(before, overlap_snapshot(vec![changed]).unwrap());
+        let mut missing = row.clone();
+        missing.as_object_mut().unwrap().remove("body");
+        assert!(overlap_snapshot(vec![missing]).is_err());
         assert!(overlap_snapshot(vec![row.clone(), row]).is_err());
     }
 
     #[test]
     fn overlap_cache_requires_exact_identity_and_original_freshness() {
         let identity = json!({"number":1,"head":"a","base":"b"});
-        let entry = json!({"identity":identity,"verified_at":100,
+        let entry = json!({"schema":2,"identity":identity,"verified_at":100,
             "paths":[{"path":"src/a.rs"}]});
         assert!(cached_overlap_paths(&entry, &identity, 100).is_some());
+        let mut legacy = entry.clone();
+        legacy.as_object_mut().unwrap().remove("schema");
+        assert!(cached_overlap_paths(&legacy, &identity, 100).is_none());
         assert!(cached_overlap_paths(&entry, &identity, 99).is_none());
         assert!(cached_overlap_paths(&entry, &identity, 100 + OVERLAP_CACHE_MS).is_none());
         let changed = json!({"number":1,"head":"a","base":"c"});
@@ -480,6 +486,23 @@ mod issue_listing_tests {
         assert_eq!(paths[1]["path"], "src/old.rs");
         assert!(overlap_paths(vec![renamed.clone()], 2).is_err());
         assert!(overlap_paths(vec![renamed.clone(), renamed], 2).is_err());
+        for status in [Value::Null, json!("unknown"), json!(1)] {
+            assert!(
+                overlap_paths(vec![json!({"filename":"src/new.rs","status":status})], 1).is_err()
+            );
+        }
+        assert!(overlap_paths(vec![json!({"filename":"src/new.rs"})], 1).is_err());
+        let copied =
+            json!({"filename":"src/new.rs","status":"copied","previous_filename":"src/old.rs"});
+        assert_eq!(overlap_paths(vec![copied], 1).unwrap().len(), 2);
+        let previous =
+            json!({"filename":"src/new.rs","status":"modified","previous_filename":"src/old.rs"});
+        assert_eq!(overlap_paths(vec![previous], 1).unwrap().len(), 2);
+        assert!(overlap_paths(
+            vec![json!({"filename":"src/new.rs","status":"modified","previous_filename":123})],
+            1
+        )
+        .is_err());
         assert!(
             overlap_paths(vec![json!({"filename":"src/new.rs","status":"renamed"})], 1).is_err()
         );
@@ -643,6 +666,7 @@ fn overlap_snapshot(rows: Vec<Value>) -> Result<std::collections::BTreeMap<i64, 
         };
         if row["state"] != "open"
             || !row["title"].is_string()
+            || row.get("body").is_none()
             || !(row["body"].is_null() || row["body"].is_string())
             || !sha(&row["head"]["sha"])
             || !sha(&row["base"]["sha"])
@@ -676,7 +700,14 @@ fn overlap_paths(rows: Vec<Value>, expected: u64) -> Result<Vec<Value>, String> 
             return Err("Duplicate PR filename".into());
         }
         paths.insert(path.to_string());
-        if row["status"] == "renamed" || row["status"] == "copied" {
+        let status = row["status"].as_str().ok_or("Missing PR file status")?;
+        if !matches!(
+            status,
+            "added" | "removed" | "modified" | "renamed" | "copied" | "changed" | "unchanged"
+        ) {
+            return Err("Invalid PR file status".into());
+        }
+        if matches!(status, "renamed" | "copied") || !row["previous_filename"].is_null() {
             let previous = row["previous_filename"]
                 .as_str()
                 .filter(|p| !p.is_empty())
@@ -692,7 +723,10 @@ const OVERLAP_CACHE_MS: i64 = 900_000;
 fn cached_overlap_paths(entry: &Value, identity: &Value, at: i64) -> Option<Vec<Value>> {
     let verified = entry["verified_at"].as_i64()?;
     let age = at.checked_sub(verified)?;
-    if !(0..OVERLAP_CACHE_MS).contains(&age) || entry["identity"] != *identity {
+    if entry["schema"] != 2
+        || !(0..OVERLAP_CACHE_MS).contains(&age)
+        || entry["identity"] != *identity
+    {
         return None;
     }
     let paths = entry["paths"].as_array()?;
@@ -721,6 +755,7 @@ async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
     if detail["number"] != number
         || detail["state"] != "open"
         || detail["title"] != p["title"]
+        || detail.get("body").is_none()
         || detail["body"] != p["body"]
         || detail["head"]["sha"] != p["head"]
         || detail["base"]["sha"] != p["base"]
@@ -738,6 +773,7 @@ async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
         || after["updated_at"] != detail["updated_at"]
         || after["changed_files"] != count
         || after["title"] != p["title"]
+        || after.get("body").is_none()
         || after["body"] != p["body"]
     {
         return Err("PR changed during overlap scan".into());
@@ -763,7 +799,7 @@ pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>)
         };
         next.insert(
             id,
-            json!({"identity":identity,"paths":paths,"verified_at":verified_at}),
+            json!({"schema":2,"identity":identity,"paths":paths,"verified_at":verified_at}),
         );
         let hit = paths.iter().any(|x| {
             let path = x["path"].as_str().unwrap_or("");
