@@ -912,11 +912,22 @@ impl Db {
         let until = at
             .saturating_add(delay)
             .max(previous["until"].as_i64().unwrap_or(0));
-        let value = json!({"kind":kind,"at":at,"count":count,"until":until});
-        tx.execute(
+        let value = json!({"kind":kind,"at":at,"count":count,"until":until}).to_string();
+        if tx.execute(
             "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
-            rusqlite::params![key, value.to_string()],
+            rusqlite::params![key, value],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from kv where k=?1 and v=?2)",
+            rusqlite::params![key, value],
+            |row| row.get(0),
         )?;
+        if !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.commit()?;
         crate::app::chg();
         Ok(())
@@ -989,21 +1000,65 @@ impl Db {
         let key = format!("provider:cooldown:{provider}");
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = if healthy {
-            tx.execute(
-                "delete from kv where k=? and json_extract(v,'$.probe_ticket')=? and json_extract(v,'$.probe_until')>?",
-                rusqlite::params![key, ticket, at],
+        let raw: Option<String> = {
+            let mut stmt = tx.prepare("select v from kv where k=?")?;
+            let mut rows = stmt.query([&key])?;
+            rows.next()?.map(|row| row.get(0)).transpose()?
+        };
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let mut value: Value =
+            serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if value["probe_ticket"].as_str() != Some(ticket)
+            || value["probe_until"].as_i64().unwrap_or(0) <= at
+        {
+            return Ok(false);
+        }
+        let until = value["until"]
+            .as_i64()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if !matches!(value["kind"].as_str(), Some("quota" | "network")) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let retained: bool = if healthy {
+            if tx.execute(
+                "delete from kv where k=?1 and v=?2",
+                rusqlite::params![key, raw],
+            )? != 1
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            tx.query_row(
+                "select not exists(select 1 from kv where k=?)",
+                [&key],
+                |row| row.get(0),
             )?
         } else {
-            tx.execute(
-                "update kv set v=json_remove(json_set(v,'$.until',max(json_extract(v,'$.until'),?)),'$.probe_ticket','$.probe_until')
-                 where k=? and json_extract(v,'$.probe_ticket')=? and json_extract(v,'$.probe_until')>?",
-                rusqlite::params![at.saturating_add(30_000), key, ticket, at],
+            value["until"] = json!(until.max(at.saturating_add(30_000)));
+            let object = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
+            object.remove("probe_ticket");
+            object.remove("probe_until");
+            let encoded = value.to_string();
+            if tx.execute(
+                "update kv set v=?1 where k=?2 and v=?3",
+                rusqlite::params![encoded, key, raw],
+            )? != 1
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            tx.query_row(
+                "select exists(select 1 from kv where k=?1 and v=?2)",
+                rusqlite::params![key, encoded],
+                |row| row.get(0),
             )?
         };
+        if !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.commit()?;
         crate::app::chg();
-        Ok(changed == 1)
+        Ok(true)
     }
 
     pub fn provider_cooldown(&self, provider: &str, at: i64) -> rusqlite::Result<Option<Value>> {
@@ -3966,6 +4021,71 @@ mod provider_cooldown_tests {
         assert!(db
             .finish_provider_probe("codex", &ticket, at + 30_002, true)
             .unwrap());
+    }
+
+    #[test]
+    fn failure_and_probe_completion_require_exact_persistence() {
+        let db = Db::mem();
+        let at = 100_000;
+        let key = "provider:cooldown:codex";
+        for fault in [
+            "create trigger cooldown_fault before insert on kv when new.k='provider:cooldown:codex' begin select raise(ignore); end;",
+            "create trigger cooldown_fault after insert on kv when new.k='provider:cooldown:codex' begin delete from kv where k=new.k; end;",
+            "create trigger cooldown_fault after insert on kv when new.k='provider:cooldown:codex' begin update kv set v=json_set(v,'$.until',0) where k=new.k; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(db.provider_failure("codex", "network", at).is_err());
+            assert!(db.kg(key).is_null());
+            db.run("drop trigger cooldown_fault", vec![]);
+        }
+        db.provider_failure("codex", "network", at).unwrap();
+        let ready = at + 30_000;
+        let ProviderAdmission::Probe(ticket) = db.provider_admission("codex", ready, 1000).unwrap()
+        else {
+            panic!("expected recovery probe");
+        };
+        let original = db.kg(key);
+        for fault in [
+            "create trigger cooldown_fault before update on kv when new.k='provider:cooldown:codex' begin select raise(ignore); end;",
+            "create trigger cooldown_fault after update on kv when new.k='provider:cooldown:codex' begin delete from kv where k=new.k; end;",
+            "create trigger cooldown_fault after update on kv when new.k='provider:cooldown:codex' begin update kv set v=json_set(v,'$.until',0) where k=new.k; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(db.provider_failure("codex", "quota", ready + 1).is_err());
+            assert!(db
+                .finish_provider_probe("codex", &ticket, ready + 1, false)
+                .is_err());
+            assert_eq!(db.kg(key), original);
+            db.run("drop trigger cooldown_fault", vec![]);
+        }
+        for fault in [
+            "create trigger cooldown_fault before delete on kv when old.k='provider:cooldown:codex' begin select raise(ignore); end;",
+            "create trigger cooldown_fault after delete on kv when old.k='provider:cooldown:codex' begin insert into kv(k,v) values(old.k,old.v); end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(db
+                .finish_provider_probe("codex", &ticket, ready + 1, true)
+                .is_err());
+            assert_eq!(db.kg(key), original);
+            db.run("drop trigger cooldown_fault", vec![]);
+        }
+        assert!(db
+            .finish_provider_probe("codex", &ticket, ready + 1, false)
+            .unwrap());
+        assert_eq!(db.kg(key)["until"], ready + 30_001);
+        assert!(db.kg(key)["probe_ticket"].is_null());
+        assert!(!db
+            .finish_provider_probe("codex", &ticket, ready + 2, true)
+            .unwrap());
+        let next = ready + 30_001;
+        let ProviderAdmission::Probe(ticket) = db.provider_admission("codex", next, 1000).unwrap()
+        else {
+            panic!("expected recovery probe");
+        };
+        assert!(db
+            .finish_provider_probe("codex", &ticket, next + 1, true)
+            .unwrap());
+        assert!(db.kg(key).is_null());
     }
 
     #[test]
