@@ -573,6 +573,62 @@ mod t {
     }
 
     #[test]
+    fn queued_cancellation_settles_only_unassigned_work_without_publication_intent() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into jobs(id,st,kind,d) values
+             (1,'ready','fix','{}'),(2,'submit','fix','{\"ap\":true}'),
+             (3,'ready','fix','{}'),(4,'submit','fix','{}'),
+             (5,'ready','fix','{}'),(6,'ready','fix','{}')",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        for id in 1..=4 {
+            a.db.ks(&format!("kill:{id}"), &json!(true));
+        }
+        a.db.ks("kill:5", &json!("invalid"));
+        a.db.ks("kill:6", &json!(false));
+        a.db.ks("submit_publication:4", &json!({"uncertain":true}));
+        a.db.run(
+            "insert into job_schedule(job,retry_after,retry_reason) values(1,12345,'offline')",
+            pa![],
+        );
+        a.lk.lock().unwrap().insert(3);
+        for fault in [
+            "create trigger cancel_fault before update on jobs when new.id=2 begin select raise(ignore); end;",
+            "create trigger cancel_fault after update on jobs when new.id=2 begin update jobs set d='{\"changed\":true}' where id=1; end;",
+            "create trigger cancel_fault after update on jobs when new.id=2 begin insert into kv(k,v) values('submit_publication:1','{}'); end;",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(settle_queued_cancellations(&a).is_err());
+            assert_eq!(a.db.jg(1).unwrap().st, "ready");
+            assert_eq!(a.db.jg(1).unwrap().d, json!({}));
+            assert_eq!(a.db.jg(2).unwrap().st, "submit");
+            assert!(a.db.kg("submit_publication:1").is_null());
+            a.db.run("drop trigger cancel_fault", pa![]);
+        }
+        assert_eq!(settle_queued_cancellations(&a).unwrap(), 2);
+        assert_eq!(a.db.jg(1).unwrap().st, "drop");
+        assert_eq!(a.db.jg(2).unwrap().st, "drop");
+        assert_eq!(a.db.jg(2).unwrap().d["ap"], true);
+        assert_eq!(a.db.n("select retry_after from job_schedule where job=1", pa![]), 12345);
+        assert_eq!(a.db.jg(3).unwrap().st, "ready");
+        assert_eq!(a.db.jg(4).unwrap().st, "submit");
+        assert_eq!(a.db.kg("submit_publication:4"), json!({"uncertain":true}));
+        assert_eq!(a.db.jg(5).unwrap().st, "ready");
+        assert_eq!(a.db.jg(6).unwrap().st, "ready");
+        a.lk.lock().unwrap().remove(&3);
+        assert_eq!(settle_queued_cancellations(&a).unwrap(), 1);
+        assert_eq!(a.db.jg(3).unwrap().st, "drop");
+        assert_eq!(settle_queued_cancellations(&a).unwrap(), 0);
+    }
+
+    #[test]
     fn approval_publication_preserves_cancellation_and_complete_preview() {
         let db = crate::db::Db::mem();
         db.run("insert into jobs(id,st,kind) values(1,'ready','fix')", pa![]);

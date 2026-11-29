@@ -6530,8 +6530,79 @@ pub fn ensure_state() -> (Vec<String>, Vec<String>) {
     (ens, ing)
 }
 
+// A cancellation can arrive after a worker persists its retry but before
+// the lane releases its reservation. Admission refuses that job forever;
+// settle the durable flag independently of worker/network availability.
+fn settle_queued_cancellations(a: &Ax) -> rusqlite::Result<usize> {
+    let _transition = a.update_transition.lock().unwrap();
+    if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(0);
+    }
+    let assigned = a.lk.lock().unwrap().clone();
+    let mut c = a.db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let candidates = {
+        let mut stmt = tx.prepare(
+            "select j.id,j.st,j.d,k.v from jobs j join kv k on k.k='kill:'||j.id
+             where j.st in ('ready','submit')
+             and trim(k.v,char(9)||char(10)||char(13)||' ')='true'
+             and not exists(select 1 from kv p where p.k='submit_publication:'||j.id)
+             order by j.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let at = now();
+    let mut settled = Vec::new();
+    for (id, state, data, flag) in candidates {
+        if assigned.contains(&id) {
+            continue;
+        }
+        if tx.execute(
+            "update jobs set st='drop',why='dropped by the owner',t1=?1
+             where id=?2 and st=?3 and d=?4
+             and exists(select 1 from kv where k='kill:'||?2 and v=?5)
+             and not exists(select 1 from kv where k='submit_publication:'||?2)",
+            rusqlite::params![at, id, state, data, flag],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        settled.push((id, data, flag));
+    }
+    // A subsequent write can modify a previous row. Verify the whole batch.
+    for (id, data, flag) in &settled {
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and st='drop'
+             and why='dropped by the owner' and t1=?2 and d=?3)
+             and exists(select 1 from kv where k='kill:'||?1 and v=?4)
+             and not exists(select 1 from kv where k='submit_publication:'||?1)",
+            rusqlite::params![id, at, data, flag],
+            |row| row.get(0),
+        )?;
+        if !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    tx.commit()?;
+    if !settled.is_empty() {
+        crate::app::chg();
+    }
+    Ok(settled.len())
+}
+
 pub async fn lanes(a: Ax) {
     loop {
+        if let Err(error) = settle_queued_cancellations(&a) {
+            eprintln!("queued cancellation settlement unavailable: {error}");
+        }
         for x in hosts(&a) {
             if !x.on {
                 continue;
