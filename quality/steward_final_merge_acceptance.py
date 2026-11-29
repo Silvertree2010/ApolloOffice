@@ -1,0 +1,165 @@
+"""Actual protected-mode Steward merge: late CI/review/protection drift and positive control."""
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from steward_process_acceptance import BASE, HEAD, fake_gh, read_value, wait_for
+from watcher_process_acceptance import db_connection, isolated_network, running
+
+
+def github():
+    root = Path(os.environ["STEWARD_FIXTURE"])
+    args = sys.argv[2:]
+    stage = (root / "stage").read_text()
+    fixture = json.loads((root / "fixture.json").read_text())
+
+    def record(kind):
+        (root / f"{stage}-{kind}-{uuid.uuid4().hex}").touch()
+
+    def out(value):
+        print(json.dumps(value))
+        return 0
+
+    if any(arg.endswith(("/merge", "/update-branch")) for arg in args):
+        record("mutation")
+        expected = ["api", "-X", "PUT", "repos/o/r/pulls/1/merge",
+                    "-f", "merge_method=squash", "-f", f"sha={HEAD}"]
+        if stage != "positive" or args != expected or (root / "merged").exists():
+            record("unexpected-mutation")
+            return 98
+        (root / "merged").touch()
+        return out({"merged": True, "sha": "e" * 40})
+    if args == ["api", "repos/o/r/pulls/1"] and (root / "merged").exists():
+        return out(dict(fixture["rest"], state="closed", merged=True))
+    if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
+        return out([])
+    if args == ["api", "repos/o/r/branches/main"]:
+        previous = len(list(root.glob(f"{stage}-branch-*")))
+        record("branch")
+        branch = {"name": "main", "protected": True, "commit": {"sha": BASE}}
+        if previous % 2 == 1:
+            if stage == "late-protection-removed":
+                branch["protected"] = False
+            elif stage == "late-protection-missing":
+                del branch["protected"]
+        return out(branch)
+    if args == ["api", "repos/o/r/branches/main/protection"]:
+        previous = len(list(root.glob(f"{stage}-protection-*")))
+        record("protection")
+        contexts = ["test-suite"]
+        if stage == "late-protection-rules" and previous % 2 == 1:
+            contexts.append("new-required-test")
+        return out({"required_status_checks": {"contexts": contexts}})
+    if args == ["api", "repos/o/r/pulls/1/files?per_page=100"]:
+        return out([{"filename": "src/fixture.rs", "status": "modified"}])
+    if args[:2] == ["api", "--paginate"]:
+        endpoint = args[-1]
+        if endpoint == f"repos/o/r/commits/{HEAD}/check-runs?per_page=100":
+            previous = list(root.glob(f"{stage}-checks-*"))
+            record("checks")
+            failed = stage == "late-ci" and bool(previous)
+            return out({"total_count": 1, "check_runs": [{"id": 101, "name": "test-suite",
+                        "status": "completed", "conclusion": "failure" if failed else "success",
+                        "head_sha": HEAD, "app": {"slug": "github-actions"}}]})
+        if endpoint == f"repos/o/r/commits/{HEAD}/status?per_page=100":
+            return out({"sha": HEAD, "state": "success", "total_count": 0, "statuses": []})
+        if endpoint == "repos/o/r/pulls/1/reviews?per_page=100":
+            previous = list(root.glob(f"{stage}-reviews-*"))
+            record("reviews")
+            review = {"id": 201, "state": "APPROVED", "commit_id": HEAD,
+                      "user": {"login": "maintainer", "type": "User"}}
+            if stage == "late-review" and previous:
+                review["state"] = "CHANGES_REQUESTED"
+            return out([review])
+    if args[:2] == ["api", "graphql"] and any("reviewThreads" in arg for arg in args):
+        return out({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}
+        }}}}})
+    return fake_gh()
+
+
+def scenario(source_binary):
+    with tempfile.TemporaryDirectory(prefix="apollo-final-merge-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        gh = root / "gh"
+        gh.write_text(f"#!{sys.executable}\nimport runpy,sys\nsys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\nsys.argv.insert(1, '--fake-gh')\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n")
+        gh.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "STEWARD_FIXTURE": str(root),
+               "APOLLO_OFFICE_GH": str(gh), "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+               "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rest = {"number": 1, "state": "open", "draft": False, "updated_at": timestamp,
+                "head": {"sha": HEAD, "ref": "fix", "repo": {"full_name": "o/r"}},
+                "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "o/r"}},
+                "user": {"login": "tester"}, "mergeable": True, "mergeable_state": "clean",
+                "changed_files": 1}
+        detail = {"number": 1, "title": "Fixture", "body": "", "url": "https://github.com/o/r/pull/1",
+                  "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE,
+                  "createdAt": timestamp, "updatedAt": timestamp, "mergeStateStatus": "CLEAN",
+                  "reviewDecision": "APPROVED", "statusCheckRollup": [{"name": "test-suite", "conclusion": "SUCCESS"}],
+                  "files": [{"path": "src/fixture.rs"}]}
+        (root / "fixture.json").write_text(json.dumps({"rest": rest, "detail": detail}))
+        (root / "stage").write_text("init")
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        with closing(db_connection(root)) as db, db:
+            roles = ("scout", "guard", "vet", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
+            db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
+            db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
+
+        for stage in ("late-ci", "late-review", "late-protection-rules",
+                      "late-protection-removed", "late-protection-missing"):
+            (root / "stage").write_text(stage)
+            with running(binary, root, env) as process:
+                # The third inventory begins only after the first complete
+                # scan returns; the two check/review reads prove final gate reached.
+                wait_for(root, process, lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
+                         and len(list(root.glob(f"{stage}-checks-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-reviews-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-branch-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-protection-*"))) >= (
+                             1 if stage in ("late-protection-removed", "late-protection-missing") else 2
+                         ), stage)
+            assert not list(root.glob(f"{stage}-mutation-*"))
+            assert not (root / "merged").exists()
+            with closing(db_connection(root)) as db:
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
+            print(f"F03 final merge: {stage} rejected before PUT", flush=True)
+        (root / "stage").write_text("positive")
+        with running(binary, root, env) as process:
+            def confirmed():
+                with closing(db_connection(root)) as db:
+                    return db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("merged",)
+            wait_for(root, process, confirmed, "confirmed protected merge")
+        assert len(list(root.glob("positive-mutation-*"))) == 1
+        assert not list(root.glob("*-unexpected-mutation-*"))
+        assert len(list(root.glob("positive-checks-*"))) >= 2
+        assert len(list(root.glob("positive-reviews-*"))) >= 2
+        assert len(list(root.glob("positive-branch-*"))) >= 2
+        assert len(list(root.glob("positive-protection-*"))) >= 2
+        assert (root / "merged").exists()
+        assert read_value(root, "steward:merge_error:o/r") is None
+        print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--fake-gh":
+        raise SystemExit(github())
+    isolated_network()
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: steward_final_merge_acceptance.py /path/to/apollo-office")
+    scenario(Path(sys.argv[1]).resolve(strict=True))
