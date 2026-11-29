@@ -4,9 +4,11 @@ No workers, repositories, credentials or external services are available.
 The shared harness kills the process group with SIGKILL between launches.
 """
 from contextlib import closing
+import http.client
 import json
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -109,9 +111,120 @@ def scenario(source_binary):
         assert replay[3] == [(1,), (2,), (6,)]
         print("F05 scheduler daemon: rollback, SIGKILL restart, preserved deadlines and uncertain intent, no replay", flush=True)
 
+def profile_scenario(source_binary):
+    # The namespace has only loopback; no real GitHub or provider access.
+    with tempfile.TemporaryDirectory(prefix="apollo-profiles-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        gh = root / "gh"
+        gh.write_text("#!/bin/sh\ncase \"$1 $2\" in\n"
+                      " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
+                      " 'api rate_limit') echo 5000;;\n"
+                      " *) exit 99;;\nesac\n")
+        gh.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_GH": str(gh), "APOLLO_OFFICE_CLAUDE": "/bin/false",
+               "APOLLO_OFFICE_CODEX": "/bin/false", "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        # A synthetic owner session is valid only inside this disposable database.
+        token = "fixture-profile-owner"
+        settings = {"resource_profile": "manual", "hunters": 5, "tokday": 1000,
+                    "budday": 0.01, "free_first": True,
+                    "md": {"fixer": "codex:", "reviewer": "cc:sonnet"}}
+        roles = ("scout", "guard", "vet", "watcher", "hunter", "repro",
+                 "fixer", "ci", "reviewer", "submit")
+        holds = dict.fromkeys(roles, True)
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into ses(id,exp) values(?,?)",
+                       (token, int(time.time() * 1000) + 600_000))
+            db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps(holds),))
+            db.execute("insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps(settings),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into hs(id,ln,ci,on_) values('local',5,4,1) "
+                       "on conflict(id) do update set ln=5,ci=4,on_=1")
+            assert db.execute("select count(*) from rp").fetchone() == (0,)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def request(path, payload=None, expected=200):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {"Cookie": "ao=" + token, "Origin": f"http://127.0.0.1:{port}",
+                       "X-AO": "1", "Content-Type": "application/json"}
+            try:
+                conn.request("GET" if payload is None else "POST", path,
+                             None if payload is None else json.dumps(payload), headers)
+                response = conn.getresponse()
+                body = response.read()
+                assert response.status == expected, (path, response.status, body[:500])
+                return json.loads(body) if expected == 200 else None
+            finally:
+                conn.close()
+
+        def ready():
+            try:
+                return request("/api/cfg")["set"]["resource_profile"] in (
+                    "manual", "economic", "balanced", "performance", "night")
+            except OSError:
+                return False
+
+        def verify(profile, lane_cap, ci_cap, hunter_cap, original):
+            configured = request("/api/cfg")["set"]
+            assert configured["resource_profile"] == profile
+            for key in ("hunters", "tokday", "budday", "free_first", "md"):
+                assert configured[key] == original[key], (profile, key)
+            state = request("/api/state")["ops"]["resources"]
+            assert state["profile"] == profile and state["hunter_cap"] == hunter_cap
+            local = next(host for host in state["hosts"] if host["id"] == "local")
+            assert local["configured_lanes"] == 5 and local["configured_ci"] == 4
+            assert 0 <= local["effective_lanes"] <= lane_cap, local
+            assert 0 <= local["effective_ci"] <= ci_cap, local
+            assert 1 <= local["completion_ci_floor"] <= 4, local
+            if profile == "manual":
+                assert local["effective_lanes"] == 5 and local["effective_ci"] == 4
+            assert local["active"] == 0 and local["active_ci"] == 0
+            with closing(db_connection(root)) as db:
+                assert json.loads(db.execute("select v from kv where k='hold'").fetchone()[0]) == holds
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                assert db.execute("select count(*) from cost").fetchone() == (0,)
+
+        with running(binary, root, env, port=port) as process:
+            wait_for(root, process, ready, "profile API startup")
+            original = request("/api/cfg")["set"]
+            verify("manual", 5, 4, 5, original)
+            for profile, lanes, ci, hunters in (
+                ("economic", 3, 2, 1), ("balanced", 5, 4, 5),
+                ("performance", 5, 4, 5), ("night", 1, 1, 0),
+            ):
+                request("/api/set", {"resource_profile": profile})
+                verify(profile, lanes, ci, hunters, original)
+            request("/api/set", {"resource_profile": "unrecognized"})
+            verify("night", 1, 1, 0, original)
+            with closing(db_connection(root)) as db, db:
+                db.execute("""create trigger reject_profile_update before update on kv
+                              when old.k='set' begin select raise(abort,'fixture profile failure'); end""")
+            request("/api/set", {"resource_profile": "performance"}, expected=409)
+            verify("night", 1, 1, 0, original)
+            with closing(db_connection(root)) as db, db:
+                db.execute("drop trigger reject_profile_update")
+
+        with running(binary, root, env, port=port) as process:
+            wait_for(root, process, ready, "profile API restart")
+            verify("night", 1, 1, 0, original)
+            request("/api/set", {"resource_profile": "manual"})
+            verify("manual", 5, 4, 5, original)
+        print("F14: real profile API transitions, invalid input, rollback and restart; configured limits and models preserved", flush=True)
+
 
 if __name__ == "__main__":
     isolated_network()
     if len(sys.argv) != 2:
         raise SystemExit("usage: scheduler_process_acceptance.py /path/to/apollo-office")
-    scenario(Path(sys.argv[1]).resolve(strict=True))
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    scenario(binary)
+    profile_scenario(binary)

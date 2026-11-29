@@ -156,9 +156,9 @@ def wait_for(root, process, predicate, label):
 
 
 @contextmanager
-def running(binary, root, env):
+def running(binary, root, env, port=0):
     with (root / "process.log").open("ab") as log:
-        process = subprocess.Popen([str(binary), "--data", str(root / "data"), "--port", "0", "--quiet"], env=env, cwd=root, stdout=log, stderr=log, start_new_session=True)
+        process = subprocess.Popen([str(binary), "--data", str(root / "data"), "--port", str(port), "--quiet"], env=env, cwd=root, stdout=log, stderr=log, start_new_session=True)
         try:
             yield process
         finally:
