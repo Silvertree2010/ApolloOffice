@@ -608,9 +608,8 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     if coderabbit_repair_enabled {
         crate::coderabbit::route_findings(a, repo, list, &report).await;
     }
-    if merge_enabled {
-        crate::steward_merge::run(a, repo, list, &report).await;
-    }
+    // Always reconcile existing merge attempts, even in read-only mode.
+    crate::steward_merge::run(a, repo, list, &report, merge_enabled).await;
     if prev["summary"] != summary {
         a.say(
             "watcher",

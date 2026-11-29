@@ -97,7 +97,7 @@ def github():
     return fake_gh()
 
 
-def scenario(source_binary, lost=False):
+def scenario(source_binary, lost=False, revoke=False):
     with tempfile.TemporaryDirectory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -163,6 +163,9 @@ def scenario(source_binary, lost=False):
                 assert len(list(root.glob(f"{stage}-mutation-*"))) == 1
             # Confirmation becomes available only after the original process exits.
             assert read_value(root, "steward:merge_attempt:o/r#1")["head"] == HEAD
+            if revoke:
+                with closing(db_connection(root)) as db, db:
+                    db.execute("update rp set auto_merge=0 where full='o/r'")
             (root / "allow-reconciliation").touch()
         with running(binary, root, env) as process:
             def confirmed():
@@ -184,7 +187,11 @@ def scenario(source_binary, lost=False):
         assert receipt["merged_at"] == "2026-01-01T00:00:00Z"
         if not lost:
             assert read_value(root, "steward:merge_error:o/r") is None
-        if lost:
+        if revoke:
+            with closing(db_connection(root)) as db:
+                assert db.execute("select auto_merge from rp where full='o/r'").fetchone() == (0,)
+            print("F03 final merge: recovered after revocation without re-enabling merge", flush=True)
+        elif lost:
             print("F03 final merge: lost response recovered after restart without replay", flush=True)
         else:
             print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
@@ -199,3 +206,4 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     scenario(binary)
     scenario(binary, lost=True)
+    scenario(binary, lost=True, revoke=True)

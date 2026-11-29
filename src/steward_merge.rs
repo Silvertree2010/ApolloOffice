@@ -1894,21 +1894,18 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
 }
 
 /// No máximo um merge por repositório e leitura, para reavaliar a nova main.
-pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value]) {
-    if a.db.n(
-        "select auto_merge from rp where full=? and on_=1",
-        pa![repo.to_string()],
-    ) != 1
-    {
-        return;
-    }
+pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value], allow_new: bool) {
     let Some(_permit) = MergePermit::acquire(a, repo) else {
         return;
     };
-    // A removal or policy change may have occurred before acquiring the permit.
+    // Reconciling an existing reservation is read-only on GitHub. Revoking
+    // permission for new mutations must not discard or hide its outcome.
+    if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     if !matches!(
         a.db.try_n(
-            "select auto_merge from rp where full=? and on_=1",
+            "select count(*) from rp where full=? and on_=1",
             pa![repo.to_string()],
         ),
         Ok(1)
@@ -1925,6 +1922,20 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value]) {
             );
             return;
         }
+    }
+    // The scan snapshot and fresh policy must both authorize new effects.
+    if !allow_new
+        || a.hold("watcher")
+        || a.drain.load(std::sync::atomic::Ordering::SeqCst)
+        || !matches!(
+            a.db.try_n(
+                "select auto_merge from rp where full=? and on_=1",
+                pa![repo.to_string()],
+            ),
+            Ok(1)
+        )
+    {
+        return;
     }
     for (pr, status) in listed.iter().zip(assessed.iter()) {
         if let Some(number) = pr["number"].as_i64().filter(|n| *n > 0) {

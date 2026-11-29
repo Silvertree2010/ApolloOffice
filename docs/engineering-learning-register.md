@@ -13,6 +13,11 @@ Primeira recolha: 29/11/2026. Baseline do fork: `7e67e5a3e338953e31a38052f667e08
 | KB-005 | [Upstream bbe5638](https://github.com/Silvertree2010/ApolloOffice/commit/bbe56386b92b4f5b463eb370372699eab52c098b): erro de uma PR interrompia ronda. | CONTROLO PRESENTE: wk.rs trata erro de pr view por PR. Auditar também JSON inválido, timeout, paginação e isolamento por repositório. | Três PRs com falha de transporte e payload inválido na primeira; restantes avançam; nunca inferir remoção por ausência não confirmada. |
 | KB-006 | [Fork #254](https://github.com/croquete1/ApolloOffice/pull/254), [#255](https://github.com/croquete1/ApolloOffice/pull/255), [#256](https://github.com/croquete1/ApolloOffice/pull/256): classificação incorreta de infra, orçamento reiniciado, prova antiga em gate. | CONTROLO PRESENTE por job e por árvore; P0 F03: orçamento entre jobs, rebase CAS ([#257](https://github.com/croquete1/ApolloOffice/pull/257) integrada em 02c8346; CI 46213743913 e [pós-merge 46214877961](https://github.com/croquete1/ApolloOffice/actions/runs/46214877961) verdes Ubuntu/Windows), interrupção real e cancelamento. | Falha antes/depois de reserva e resultado, reabertura, jobs distintos da mesma PR, efeitos reais contados; CI do SHA exato. |
 
+## Evidência adicional — reconciliação de merges (F03/F04)
+
+- KB-007/008/009: [#300](https://github.com/croquete1/ApolloOffice/pull/300), HEAD `b8690c337bee9992987566e0128a1796e08021c5`, [CI 46296008433](https://github.com/croquete1/ApolloOffice/actions/runs/46296008433) verde em Ubuntu/Windows, integrada em `75d84c5404aca18e6bf3f8d3a6544473858c840f`. O processo real com GitHub simulado perdeu a resposta após PUT, bloqueou a confirmação até reiniciar e reconciliou com exatamente um PUT. Não prova identidade do ator remoto, atomicidade distribuída ou resolução de uma tentativa que nunca chegou ao GitHub. Pós-merge ainda não observado nesta recolha.
+- Lacuna de autorização/recuperação: revogar auto-merge deve impedir novos efeitos sem impedir leitura de resultados de tentativas anteriores. Teste de aceitação adicional proposto neste lote; não declarar validado antes do CI do HEAD final.
+
 ## B. Lições de incidentes e documentação externa
 
 | ID | Fonte | Regra aplicável / hipótese a verificar | Aceitação |
