@@ -23,7 +23,7 @@ Ler este ficheiro antes de trabalhar no repositório. É a referência de proces
 
 ## 3. Validação antes de publicar
 
-Usar a toolchain e as versões configuradas no CI, incluindo rustfmt e clippy. Para alterações Rust, executar na árvore de trabalho:
+Usar a toolchain e as versões configuradas no CI, incluindo rustfmt e clippy. A versão exata de desenvolvimento/CI está em quality/rust-version.txt. Executar `python3 quality/rustfmt_preflight.py --apply` (Windows: `py -3 quality/rustfmt_preflight.py --apply`) antes de publicar Rust; sem --apply apenas verifica. Instalar a versão e componentes explicitamente por rustup quando autorizado; o preflight não instala nem publica nada. A versão de release continua independente até validação específica de builds de distribuição. Para alterações Rust, executar na árvore de trabalho:
 
     cargo fmt --all
     cargo fmt --all -- --check

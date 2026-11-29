@@ -19,9 +19,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Read pinned development toolchain
+        id: rust-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cat quality/rust-version.txt)"
+          version="${version%$'\r'}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
           components: rustfmt, clippy
+      - name: Confirm development toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cat quality/rust-version.txt)"
+          version="${version%$'\r'}"
+          [[ "$(rustc --version)" == "rustc $version "* ]]
+          rustc --version
+          cargo fmt --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Rustfmt
         if: runner.os == 'Linux'
