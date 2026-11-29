@@ -64,6 +64,8 @@ Se faltar toolchain, ambiente ou acesso, preferir execução noutro ambiente aut
 
 ## 6. Aprendizagem contínua
 
+Consultar o [registo de aprendizagem](docs/engineering-learning-register.md) antes de intervenções relevantes. Reutilizar IDs KB para ligar fonte, hipótese local, regressão, PR e evidência; atualizar estado só após validação comprovada. Não divulgar dados privados nem importar alterações externas sem auditoria. Priorizar aplicação ao roadmap em vez de acumular entradas redundantes.
+
 As falhas repetidas de Rustfmt são um problema de processo: aplicar formatação oficial antes do commit e verificar o diff. Findings de segurança e concorrência exigem testes dos efeitos reais, não só de helpers. Rever fixtures partilhadas e migrações antigas após alterações de autorização. Ao alterar SQL de produção, procurar os consumidores de extração literal em `quality/` e atualizar os testes independentes no mesmo commit lógico. Validar unicidade dos prefixos, parâmetros e condições finais; executar os testes Python de crash/reopen, preservando checkpoints, códigos de saída e asserções. Não confundir sucesso Rust com aprovação de aceitação independente. Manter evidência histórica em arquivo; atualizar regras permanentes aqui em vez de acumular instruções duplicadas no roadmap.
 
 - Em registos persistentes de efeitos remotos, descodificar JSON não basta: validar esquema, estados e campos de identidade antes de tratar o registo como ausente ou elegível para substituição. Inventariar formatos legados, testar a rejeição de valores JSON estruturalmente inválidos e confirmar os bytes persistidos após rejeição. Verificar o CI pós-merge pelo SHA exato com a listagem de runs de push, não apenas pelos runs associados a pull_request.
