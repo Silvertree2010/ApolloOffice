@@ -413,6 +413,51 @@ mod t {
     }
 
     #[test]
+    fn final_admission_requires_durable_receipt_and_unchanged_decision() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(), std::env::temp_dir(), 1, "x".into(),
+        ));
+        a.db.run("insert into rp(full,ci) values('o/r','true')",pa![]);
+        a.db.run("insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready')",pa![]);
+        let reserved = std::cell::Cell::new(0);
+        let admit = || record_ci_admission(&a,"o/r","",1,|| reserved.set(reserved.get()+1));
+        a.db.ks("kill:1",&json!(true));
+        assert!(!admit().unwrap());
+        a.db.ks("kill:1",&json!("invalid"));
+        assert!(admit().is_err());
+        a.db.kd("kill:1");
+        for fault in [
+            "create trigger admission_fault before insert on job_schedule begin select raise(ignore); end;",
+            "create trigger admission_fault after insert on job_schedule begin delete from job_schedule where job=new.job; end;",
+            "create trigger admission_fault after insert on job_schedule begin update job_schedule set retry_after=1 where job=new.job; end;",
+            "create trigger admission_fault after insert on job_schedule begin update jobs set st='drop' where id=new.job; end;",
+            "create trigger admission_fault after insert on job_schedule begin update rp set on_=0; end;",
+            "create trigger admission_fault after insert on job_schedule begin insert into kv(k,v) values('kill:1','true'); end;",
+            "create trigger admission_fault after insert on job_schedule begin insert into kv(k,v) values('cired:o/r','{}'); end;",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(admit().is_err(),"{fault}");
+            assert_eq!(reserved.get(),0);
+            assert_eq!(a.db.n("select count(*) from job_schedule",pa![]),0);
+            assert_eq!(a.db.jg(1).unwrap().st,"ready");
+            assert_eq!(a.db.n("select on_ from rp where full='o/r'",pa![]),1);
+            assert!(a.db.kg("kill:1").is_null());
+            assert!(a.db.kg("cired:o/r").is_null());
+            a.db.run("drop trigger admission_fault",pa![]);
+        }
+        assert!(admit().unwrap());
+        assert_eq!(reserved.get(),1);
+        assert_eq!(a.db.n("select count(*) from job_schedule",pa![]),1);
+        // The same postcondition applies when refreshing an existing receipt.
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger admission_fault after update on job_schedule begin delete from job_schedule where job=new.job; end;",
+        ).unwrap();
+        assert!(admit().is_err());
+        assert_eq!(reserved.get(),1);
+        assert_eq!(a.db.n("select count(*) from job_schedule",pa![]),1);
+    }
+
+    #[test]
     fn disk_full_admission_does_not_reserve_lane_or_persist_history() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci) values('o/r','true')", pa![]);

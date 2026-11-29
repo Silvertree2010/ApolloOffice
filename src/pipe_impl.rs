@@ -5959,12 +5959,45 @@ fn record_ci_admission(
         ci_marker_rows(&tx, repo, suffix)?
     };
     let markers = parse_ci_markers(&rows)?;
+    let not_cancelled = |connection: &rusqlite::Connection| -> rusqlite::Result<bool> {
+        let raw: String = connection.query_row(
+            "select coalesce((select v from kv where k=?),'false')",
+            [format!("kill:{id}")],
+            |row| row.get(0),
+        )?;
+        serde_json::from_str::<bool>(&raw)
+            .map(|cancelled| !cancelled)
+            .map_err(|_| rusqlite::Error::InvalidQuery)
+    };
+    if !not_cancelled(&tx)? {
+        return Ok(false);
+    }
     let persist = || -> rusqlite::Result<bool> {
-        tx.execute(
+        if tx.execute(
             "insert into job_schedule(job,admitted_at,retry_after,retry_reason) values(?1,?2,0,'')
              on conflict(job) do update set admitted_at=excluded.admitted_at,retry_after=0,retry_reason=''",
             rusqlite::params![id, at],
+        )? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        // A successful statement alone is not proof that a lane may start.
+        // Recheck the exact decision and its durable receipt before commit.
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from jobs j join rp on rp.full=j.repo
+             join job_schedule s on s.job=j.id
+             where j.id=?1 and j.repo=?2 and j.st=?3 and j.kind=?4 and j.d=?5
+             and coalesce(rp.on_=1,0)=?6 and coalesce(rp.hunt=1,0)=?7 and rp.ci is ?8
+             and s.admitted_at=?9 and s.retry_after=0 and s.retry_reason=''
+             and not exists(select 1 from job_dependencies dep
+               where dep.job=j.id and not exists(select 1 from jobs prior join prs p
+                 on p.repo=prior.repo and p.num=prior.pr
+                 where prior.id=dep.prerequisite and prior.st='done' and p.st='merged')))",
+            rusqlite::params![id,repo,state,kind,raw,enabled,hunt,ci,at],
+            |row| row.get(0),
         )?;
+        if !retained || !not_cancelled(&tx)? || (!pinned && ci_marker_rows(&tx, repo, suffix)? != rows) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.commit()?;
         reserve();
         crate::app::chg();
