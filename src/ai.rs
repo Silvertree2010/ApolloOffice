@@ -561,6 +561,34 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
     claude_result(txt, &er, terminal.into_inner().unwrap(), r.c)
 }
 
+// A completed agent message (or --output-last-message file) is not a
+// successful turn receipt. Top-level error is fatal in the exec JSONL
+// protocol; item-level errors remain ordinary tool diagnostics.
+fn record_codex_terminal(terminal: &mut Option<bool>, event: &Value) {
+    match event["type"].as_str() {
+        Some("turn.completed") => *terminal = Some(terminal.is_none()),
+        Some("turn.failed" | "error") => *terminal = Some(false),
+        _ => {}
+    }
+}
+
+fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> R<(String, Value)> {
+    if terminal != Some(true) || exit != 0 || txt.trim().is_empty() {
+        if txt.trim().is_empty() && regex::Regex::new(LIM).unwrap().is_match(error) {
+            return Err(X::Lim(crate::sh::head(error.trim(), 200)));
+        }
+        if crate::app::netish(error) {
+            return Err(X::Net(crate::sh::head(error.trim(), 200)));
+        }
+        return Err(X::E(format!(
+            "codex did not complete successfully (exit {exit}, terminal {terminal:?}): {}",
+            crate::sh::last(error.trim(), 300)
+        )));
+    }
+    let js = pj(&txt);
+    Ok((txt, js))
+}
+
 async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
     let md = crate::prov::parse(&o.md).1;
     let rd =
@@ -639,7 +667,7 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
     a.st(o.w, "work", o.job, "");
     let txt = Mutex::new(String::new());
     let err = Mutex::new(String::new());
-    let done = Mutex::new(false);
+    let terminal = Mutex::new(None);
     let us = Mutex::new([0i64; 4]);
     let ax = a.clone();
     let (w, j) = (o.w, o.job);
@@ -647,6 +675,7 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
         let Ok(d) = serde_json::from_str::<Value>(l) else {
             return;
         };
+        record_codex_terminal(&mut terminal.lock().unwrap(), &d);
         match d["type"].as_str().unwrap_or("") {
             "item.completed" | "item.started" => {
                 let it = &d["item"];
@@ -677,7 +706,6 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
                 g[0] += (u["input_tokens"].as_i64().unwrap_or(0) - ci).max(0);
                 g[2] += ci;
                 g[3] += u["output_tokens"].as_i64().unwrap_or(0);
-                *done.lock().unwrap() = true;
             }
             "turn.failed" | "error" => {
                 let m = d["error"]["message"]
@@ -718,20 +746,7 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
         err.into_inner().unwrap(),
         crate::sh::last(&r.e, 500)
     );
-    if regex::Regex::new(LIM).unwrap().is_match(&er) && txt.trim().is_empty() {
-        return Err(X::Lim(crate::sh::head(er.trim(), 200)));
-    }
-    if txt.trim().is_empty() || !done.into_inner().unwrap() && r.c != 0 {
-        if crate::app::netish(&er) {
-            return Err(X::Net(crate::sh::head(er.trim(), 200)));
-        }
-        return Err(X::E(format!(
-            "codex returned no result: {}",
-            crate::sh::last(er.trim(), 300)
-        )));
-    }
-    let js = pj(&txt);
-    Ok((txt, js))
+    codex_result(txt, &er, terminal.into_inner().unwrap(), r.c)
 }
 
 async fn post(a: &Ax, u: &str, h: &[(&'static str, String)], b: &Value, t: Duration) -> R<Value> {
@@ -1095,6 +1110,62 @@ mod t {
         ));
         // Successful invocations retain existing handling of plain text.
         assert!(claude_result("plain text".into(), "", Some(true), 0)
+            .unwrap()
+            .1
+            .is_null());
+    }
+
+    #[test]
+    fn codex_requires_single_successful_terminal_and_zero_exit() {
+        let text = r#"{"act":true,"change":"fixture"}"#;
+        let completed = json!({"type":"turn.completed","usage":{
+            "input_tokens":3,"cached_input_tokens":0,"output_tokens":1
+        }});
+        let partial = json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        let mut terminal = None;
+        record_codex_terminal(&mut terminal, &partial);
+        assert!(codex_result(text.into(), "", terminal, 0).is_err());
+        record_codex_terminal(&mut terminal, &completed);
+        assert_eq!(
+            codex_result(text.into(), "", terminal, 0).unwrap().1["act"],
+            true
+        );
+        for exit in [-1, 1, 101] {
+            assert!(codex_result(text.into(), "", terminal, exit).is_err());
+        }
+        assert!(codex_result(" ".into(), "", terminal, 0).is_err());
+        // Item errors are not top-level fatal events. A later successful
+        // turn can still return a valid response after a tool error.
+        record_codex_terminal(
+            &mut terminal,
+            &json!({"type":"item.completed","item":{"type":"error","message":"tool warning"}}),
+        );
+        assert!(codex_result(text.into(), "", terminal, 0).is_ok());
+        record_codex_terminal(&mut terminal, &completed);
+        assert!(codex_result(text.into(), "", terminal, 0).is_err());
+
+        for event in [
+            json!({"type":"turn.failed","error":{"message":"failed"}}),
+            json!({"type":"error","message":"fatal"}),
+        ] {
+            let mut terminal = None;
+            record_codex_terminal(&mut terminal, &event);
+            record_codex_terminal(&mut terminal, &completed);
+            assert!(codex_result(text.into(), "", terminal, 0).is_err());
+            let mut terminal = None;
+            record_codex_terminal(&mut terminal, &completed);
+            record_codex_terminal(&mut terminal, &event);
+            assert!(codex_result(text.into(), "", terminal, 0).is_err());
+        }
+        assert!(matches!(
+            codex_result(String::new(), "usage limit reached", Some(false), 1),
+            Err(X::Lim(_))
+        ));
+        assert!(matches!(
+            codex_result(text.into(), "connection reset", Some(false), 1),
+            Err(X::Net(_))
+        ));
+        assert!(codex_result("plain text".into(), "", Some(true), 0)
             .unwrap()
             .1
             .is_null());

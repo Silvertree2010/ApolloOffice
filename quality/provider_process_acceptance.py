@@ -42,9 +42,29 @@ def provider(name):
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
                           "result": json.dumps(result), "usage": {}}), flush=True)
     else:
+        # Exercise actual JSONL and last-message-file consumption by the daemon.
+        if role == "watcher" and stage == "codex-file-without-terminal":
+            Path(args[args.index("-o") + 1]).write_text(json.dumps(result))
+            return 0
         print(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
                           "text": json.dumps(result)}}), flush=True)
-        print(json.dumps({"type": "turn.completed", "usage": {}}), flush=True)
+        terminal = {"type": "turn.completed", "usage": {}}
+        if role == "watcher":
+            if stage == "codex-missing-terminal":
+                return 0
+            if stage == "codex-failed-terminal":
+                print(json.dumps({"type": "turn.failed", "error": {"message": "fixture failure"}}), flush=True)
+                return 0
+            if stage == "codex-duplicate-terminal":
+                print(json.dumps(terminal), flush=True)
+            if stage == "codex-failed-exit":
+                print(json.dumps(terminal), flush=True)
+                return 1
+            if stage == "codex-fatal-after-terminal":
+                print(json.dumps(terminal), flush=True)
+                print(json.dumps({"type": "error", "message": "fixture fatal"}), flush=True)
+                return 0
+        print(json.dumps(terminal), flush=True)
     return 0
 
 
@@ -107,6 +127,21 @@ def scenario(source_binary, primary, alternate):
         no_dispatch("both-blocked")
         with closing(db_connection(root)) as db, db:
             db.execute("delete from kv where k=?", (f"provider:cooldown:{alternate}",))
+        if alternate == "codex":
+            for stage in ("codex-missing-terminal", "codex-file-without-terminal",
+                          "codex-failed-terminal", "codex-duplicate-terminal",
+                          "codex-failed-exit", "codex-fatal-after-terminal"):
+                run_stage(binary, root, env, stage,
+                          lambda: (root / f"{stage}-codex-watcher").exists()
+                          and pending(root) and event(root, "codex did not complete successfully")
+                          and query(root, "select analysis_ticket from watcher_retry") == [(None,)])
+                assert not list(root.glob(f"{stage}-call-{primary}-*"))
+                assert query(root, "select count(*) from jobs") == [(0,)]
+                assert query(root, "select count(*) from cm") == [(0,)]
+                assert query(root, "select count(*) from watcher_outbox") == [(0,)]
+                assert query(root, "select v from kv where k=?", (f"provider:cooldown:{primary}",)) == [(cooldown,)]
+                assert not list(root.glob("post-*"))
+                print(f"F06 Codex process: {stage} rejected before admission or acknowledgement", flush=True)
         run_stage(binary, root, env, "fallback",
                   lambda: query(root, "select state from watcher_inbox") == [("done",)])
         assert len(list(root.glob(f"fallback-call-{alternate}-*"))) == 2
