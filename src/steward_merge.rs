@@ -952,25 +952,27 @@ async fn merge_mode(
     base: &str,
     branch: &Value,
     local_enabled: bool,
-) -> Result<MergeMode, String> {
+) -> Result<(MergeMode, Option<Value>), String> {
     if branch["protected"] == true {
         let rules = ghj(
             &["api", &format!("repos/{repo}/branches/{base}/protection")],
             40,
         )
         .await?;
-        return Ok(if has_required_status_checks(&rules) {
+        let mode = if has_required_status_checks(&rules) {
             MergeMode::Protected
         } else {
             MergeMode::Blocked
-        });
+        };
+        return Ok((mode, Some(rules)));
     }
     // Só aceitar a ausência EXPLÍCITA de proteção, e nunca um 403/valor omitido.
-    Ok(if branch["protected"] == false && local_enabled {
+    let mode = if branch["protected"] == false && local_enabled {
         MergeMode::Local
     } else {
         MergeMode::Blocked
-    })
+    };
+    Ok((mode, None))
 }
 
 /// Agenda apenas uma revalidação pendente por repositório.
@@ -1158,6 +1160,7 @@ struct ExpectedMerge<'a> {
     head: &'a str,
     author: &'a str,
     mode: MergeMode,
+    protection: Option<Value>,
 }
 
 fn pr_current(pr: &Value, expected: &ExpectedMerge<'_>) -> bool {
@@ -1202,6 +1205,8 @@ fn check_gate(checks: &Value, statuses: &Value, mode: MergeMode) -> bool {
 struct FinalReads {
     pr: Value,
     branch: Value,
+    mode: MergeMode,
+    protection: Option<Value>,
     reviews: Value,
     threads_resolved: bool,
     checks: Value,
@@ -1217,6 +1222,18 @@ fn final_gate(
     let r = reads?;
     Ok(pr_current(&r.pr, expected)
         && r.branch["commit"]["sha"] == expected.base_sha
+        && r.mode == expected.mode
+        && r.protection == expected.protection
+        && match expected.mode {
+            MergeMode::Local => r.branch["protected"] == false && r.protection.is_none(),
+            MergeMode::Protected => {
+                r.branch["protected"] == true
+                    && r.protection
+                        .as_ref()
+                        .is_some_and(has_required_status_checks)
+            }
+            MergeMode::Blocked => false,
+        }
         && r.threads_resolved
         && review_gate(&r.reviews, expected)
         && check_gate(&r.checks, &r.statuses, expected.mode))
@@ -1340,7 +1357,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if detail["mergeable"] != true || detail["mergeable_state"] != "clean" {
         return Ok(false);
     }
-    let mode = merge_mode(repo, base, &branch, local_enabled).await?;
+    let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
     if mode == MergeMode::Blocked
         || (mode == MergeMode::Protected && candidate(listed, assessed).is_err())
     {
@@ -1389,6 +1406,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         head: &head,
         author: detail["user"]["login"].as_str().unwrap_or(""),
         mode,
+        protection,
     };
     if !review_threads_resolved(repo, number).await? || !review_gate(&reviews, &expected) {
         return Ok(false);
@@ -1477,10 +1495,13 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         let threads_resolved = review_threads_resolved(repo, number).await?;
         let (checks, statuses) = all_checks(repo, &head).await?;
         let branch = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
+        let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
         let pr = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
         Ok(FinalReads {
             pr,
             branch,
+            mode,
+            protection,
             reviews,
             threads_resolved,
             checks,
@@ -1617,6 +1638,7 @@ mod tests {
             head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             author: "croquete1",
             mode: MergeMode::Local,
+            protection: None,
         }
     }
 
@@ -1629,7 +1651,9 @@ mod tests {
                 "head":{"sha":e.head,"repo":{"full_name":e.repo}},
                 "base":{"ref":e.base,"sha":e.base_sha,"repo":{"full_name":e.repo}}
             }),
-            branch: json!({"commit":{"sha":e.base_sha}}),
+            branch: json!({"commit":{"sha":e.base_sha},"protected":false}),
+            mode: MergeMode::Local,
+            protection: None,
             reviews: json!([]),
             threads_resolved: true,
             checks: json!({"total_count":0,"check_runs":[]}),
@@ -1657,6 +1681,48 @@ mod tests {
         let mut snapshot = sample_final_reads();
         snapshot.pr["mergeable_state"] = json!("dirty");
         assert!(!final_gate(Ok(snapshot), &e).unwrap());
+    }
+
+    #[test]
+    fn final_gate_rejects_changed_or_missing_branch_protection() {
+        let mut expected = sample_expected();
+        for protection in [Value::Null, json!(true), json!("false")] {
+            let mut snapshot = sample_final_reads();
+            snapshot.branch["protected"] = protection;
+            assert!(!final_gate(Ok(snapshot), &expected).unwrap());
+        }
+        let mut snapshot = sample_final_reads();
+        snapshot.mode = MergeMode::Blocked;
+        assert!(!final_gate(Ok(snapshot), &expected).unwrap());
+
+        expected.mode = MergeMode::Protected;
+        expected.protection = Some(json!({"required_status_checks":{"contexts":["test-suite"]}}));
+        let protected = || {
+            let mut snapshot = sample_final_reads();
+            snapshot.branch["protected"] = json!(true);
+            snapshot.mode = expected.mode;
+            snapshot.protection = expected.protection.clone();
+            snapshot.checks = json!({"total_count":1,"check_runs":[{
+                "name":"test-suite","status":"completed","conclusion":"success"
+            }]});
+            snapshot.reviews = json!([{
+                "state":"APPROVED","commit_id":expected.head,
+                "user":{"login":"maintainer","type":"User"}
+            }]);
+            snapshot
+        };
+        assert!(final_gate(Ok(protected()), &expected).unwrap());
+        let mut snapshot = protected();
+        snapshot.branch["protected"] = json!(false);
+        snapshot.mode = MergeMode::Local;
+        snapshot.protection = None;
+        assert!(!final_gate(Ok(snapshot), &expected).unwrap());
+        let mut snapshot = protected();
+        snapshot.protection = Some(json!({"required_status_checks":{"contexts":["other-test"]}}));
+        assert!(!final_gate(Ok(snapshot), &expected).unwrap());
+        let mut snapshot = protected();
+        snapshot.protection = None;
+        assert!(!final_gate(Ok(snapshot), &expected).unwrap());
     }
 
     #[test]
@@ -1760,7 +1826,11 @@ mod tests {
     fn protected_mode_requires_current_human_approval_and_green_ci() {
         let mut e = sample_expected();
         e.mode = MergeMode::Protected;
+        e.protection = Some(json!({"required_status_checks":{"contexts":["test-suite"]}}));
         let mut snapshot = sample_final_reads();
+        snapshot.branch["protected"] = json!(true);
+        snapshot.mode = e.mode;
+        snapshot.protection = e.protection.clone();
         snapshot.checks = json!({
             "total_count":1,
             "check_runs":[{
@@ -1779,6 +1849,9 @@ mod tests {
         assert!(final_gate(Ok(snapshot), &e).unwrap());
 
         let mut snapshot = sample_final_reads();
+        snapshot.branch["protected"] = json!(true);
+        snapshot.mode = e.mode;
+        snapshot.protection = e.protection.clone();
         snapshot.checks = valid_checks.clone();
         snapshot.reviews = json!([{
             "state":"APPROVED",
@@ -1788,6 +1861,9 @@ mod tests {
         assert!(!final_gate(Ok(snapshot), &e).unwrap());
 
         let mut snapshot = sample_final_reads();
+        snapshot.branch["protected"] = json!(true);
+        snapshot.mode = e.mode;
+        snapshot.protection = e.protection.clone();
         snapshot.checks = valid_checks;
         snapshot.reviews = json!([{
             "state":"CHANGES_REQUESTED",
@@ -2462,7 +2538,11 @@ mod tests {
     fn protected_branch_does_not_accept_lint_only_as_test_evidence() {
         let mut e = sample_expected();
         e.mode = MergeMode::Protected;
+        e.protection = Some(json!({"required_status_checks":{"contexts":["test-suite"]}}));
         let mut snapshot = sample_final_reads();
+        snapshot.branch["protected"] = json!(true);
+        snapshot.mode = e.mode;
+        snapshot.protection = e.protection.clone();
         snapshot.checks = json!({
             "total_count":1,
             "check_runs":[{
