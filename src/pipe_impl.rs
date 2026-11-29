@@ -4966,7 +4966,9 @@ async fn go(a: &Ax, id: i64, h: &str) {
         } else if rs {
             // Mark active before verification. A crash must not leave a ready
             // row with the resume marker removed and silently restart prep.
-            a.db.jset(id,&[("st",json!("ci"))]);
+            kill(a, &j)?;
+            a.db.resume_ci_state(&j)
+                .map_err(|error| X::Defer(format!("CI resume unavailable or job changed: {error}")))?;
             let mut jj = j.clone();
             resume(a, &mut jj).await?;
             j = jj;

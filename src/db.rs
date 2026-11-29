@@ -1184,15 +1184,34 @@ impl Db {
     /// Enter CI only for the same active job and metadata observed by the
     /// worker. Never revive a terminal job or overwrite a newer snapshot.
     pub fn begin_ci_state(&self, job: &Job) -> rusqlite::Result<()> {
+        self.enter_ci_state(job, false)
+    }
+
+    /// A ready job can enter CI only through the explicit recovery path.
+    pub fn resume_ci_state(&self, job: &Job) -> rusqlite::Result<()> {
+        self.enter_ci_state(job, true)
+    }
+
+    fn enter_ci_state(&self, job: &Job, resume: bool) -> rusqlite::Result<()> {
         let observed = self.observe_retry(job.id)?;
         let old = &observed.job;
+        let eligible = if resume {
+            job.st == "ready"
+                && old.st == "ready"
+                && old.kind == "fix"
+                && old.d["rs"] == true
+                && !old.h().is_empty()
+                && !old.s("br").is_empty()
+        } else {
+            matches!(old.st.as_str(), "repro" | "fix" | "review" | "gate" | "ci")
+        };
         if old.repo != job.repo
             || old.kind != job.kind
             || old.num != job.num
             || old.pr != job.pr
             || old.t0 != job.t0
             || old.d != job.d
-            || !matches!(old.st.as_str(), "repro" | "fix" | "review" | "gate" | "ci")
+            || !eligible
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -3064,6 +3083,44 @@ mod schedule_tests {
         let saved = db.jg(id).unwrap();
         assert_eq!(saved.st, "ci");
         assert_eq!(saved.d, original);
+    }
+
+    #[test]
+    fn ci_resume_requires_explicit_current_checkpoint() {
+        let db = Db::mem();
+        let id = job(&db, 1);
+        let original = json!({"rs":true,"h":"local","br":"fix",
+            "ci_infra_attempts":2,"deferred_checkpoint":"verified"});
+        db.jset(id, &[("st", json!("ready")), ("d", original.clone())]);
+        let ready = db.jg(id).unwrap();
+        assert!(db.begin_ci_state(&ready).is_err());
+        for state in ["done", "drop", "approve", "park", "submit", "ci"] {
+            db.jset(id, &[("st", json!(state))]);
+            assert!(db.resume_ci_state(&ready).is_err());
+            assert_eq!(db.jg(id).unwrap().st, state);
+        }
+        db.jset(id, &[("st", json!("ready"))]);
+        for key in ["rs", "h", "br"] {
+            let mut missing = original.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            db.jset(id, &[("d", missing)]);
+            assert!(db.resume_ci_state(&db.jg(id).unwrap()).is_err());
+        }
+        db.jset(id, &[("d", original.clone())]);
+        let mut changed = original.clone();
+        changed["ci_infra_attempts"] = json!(3);
+        db.jset(id, &[("d", changed)]);
+        assert!(db.resume_ci_state(&ready).is_err());
+        db.jset(id, &[("d", original.clone())]);
+        let key = format!("kill:{id}");
+        db.ks(&key, &json!(true));
+        assert!(db.resume_ci_state(&ready).is_err());
+        db.run("delete from kv where k=?", crate::pa![key]);
+        db.resume_ci_state(&ready).unwrap();
+        let saved = db.jg(id).unwrap();
+        assert_eq!(saved.st, "ci");
+        assert_eq!(saved.d, original);
+        assert!(db.resume_ci_state(&ready).is_err());
     }
 
     #[test]
