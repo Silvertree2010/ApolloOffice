@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Only supersede older executions of the same PR; retain every main SHA.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
@@ -41,10 +46,10 @@ jobs:
           [[ "$(rustc --version)" == "rustc $version "* ]]
           rustc --version
           cargo fmt --version
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Rustfmt
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets -- -D warnings
