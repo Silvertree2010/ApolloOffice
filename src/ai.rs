@@ -113,6 +113,9 @@ pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
     let mut lp = String::new();
     loop {
         a.tick();
+        if o.job.is_some_and(|id| a.db.jg(id).is_none()) {
+            return Err(X::Defer("provider job context unavailable".into()));
+        }
         if !a.lv.lock().unwrap().o.pause.is_empty() {
             sl(60_000).await;
             continue;
@@ -173,8 +176,10 @@ pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
 }
 
 pub fn rbud(a: &Ax, j: Option<i64>) -> Option<String> {
-    let r = a.db.jg(j?)?.repo;
-    repo_budget(a, &r)
+    let Some(job) = a.db.jg(j?) else {
+        return Some("provider job context unavailable".into());
+    };
+    repo_budget(a, &job.repo)
 }
 
 fn repo_budget(a: &Ax, r: &str) -> Option<String> {
@@ -1176,6 +1181,35 @@ mod t {
 
         a.db.run("delete from cost", vec![]);
         assert!(owner_admission(&a, request.job, None).is_ok());
+        assert_eq!(a.db.kg(key), cooldown);
+    }
+
+    #[tokio::test]
+    async fn missing_job_context_defers_before_provider_dispatch() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let key = "provider:cooldown:codex";
+        let at = crate::db::now();
+        let cooldown = json!({"kind":"network","at":at-120_000,"count":1,"until":at-60_000});
+        a.db.ks(key, &cooldown);
+        let mut request = Ask::new("guard", "codex:".into(), "fixture".into(), "fixture".into());
+        request.job = Some(999);
+        assert!(rbud(&a, request.job).is_some());
+        assert!(rbud(&a, None).is_none());
+        assert!(matches!(
+            ask1(&a, request.clone()).await,
+            Err(X::Defer(reason)) if reason == "provider job context unavailable"
+        ));
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), ask(&a, request)).await;
+        assert!(matches!(
+            result,
+            Ok(Err(X::Defer(reason))) if reason == "provider job context unavailable"
+        ));
         assert_eq!(a.db.kg(key), cooldown);
     }
 
