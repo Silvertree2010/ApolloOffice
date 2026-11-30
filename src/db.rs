@@ -2350,6 +2350,23 @@ impl Db {
     }
 
     /// Atomically acknowledge a successfully processed comment batch and its PR cursor.
+    // Read remote-effect fences inside the same transaction as job admission.
+    // A corrupt pending branch record is an error, never permission.
+    fn remote_pr_operation_pending(
+        tx: &rusqlite::Transaction<'_>,
+        repo: &str,
+        number: i64,
+    ) -> rusqlite::Result<bool> {
+        let merge_key = format!("steward:merge_attempt:{repo}#{number}");
+        let receipt_key = format!("steward:merged:{repo}#{number}");
+        let merge: bool = tx.query_row(
+            "select exists(select 1 from kv where k in (?1,?2))",
+            rusqlite::params![merge_key, receipt_key],
+            |row| row.get(0),
+        )?;
+        Ok(merge || crate::steward_merge::pending_branch_update(tx, repo, number)?)
+    }
+
     /// Admit a Watcher rebase only against the observed open PR, and serialize
     /// admission with review and mergecheck jobs in the same SQLite transaction.
     pub fn queue_watcher_rebase(
@@ -2368,7 +2385,7 @@ impl Db {
         let active:bool=tx.query_row(
             "select exists(select 1 from jobs where repo=? and pr=? and ((kind in ('review','rebase','mergecheck') and st not in ('done','drop')) or (kind='rebase' and t1>?)))",
             rusqlite::params![repo,number,now()-86_400_000],|r|r.get(0))?;
-        if active {
+        if active || Self::remote_pr_operation_pending(&tx, repo, number)? {
             return Ok(false);
         }
         let title = request["title"]
@@ -2443,7 +2460,8 @@ impl Db {
             rusqlite::params![job, repo, number, title, url, why, encoded, t],
             |row| row.get(0),
         )?;
-        if !persisted || !current()? {
+        let pending = Self::remote_pr_operation_pending(&tx, repo, number)?;
+        if !persisted || !current()? || pending {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -2519,7 +2537,7 @@ impl Db {
             "select count(*) from jobs where repo=? and pr=? and kind in ('review','rebase','mergecheck') and st not in ('done','drop')",
             rusqlite::params![repo, number], |row| row.get(0),
         )?;
-        if active != 0 {
+        if active != 0 || Self::remote_pr_operation_pending(&tx, repo, number)? {
             return Ok(false);
         }
         let title = request["title"]
@@ -2553,7 +2571,7 @@ impl Db {
             rusqlite::params![job, repo, number, title, url, change, encoded, t],
             |row| row.get(0),
         )?;
-        if !persisted {
+        if !persisted || Self::remote_pr_operation_pending(&tx, repo, number)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -6073,6 +6091,50 @@ mod watcher_storage_failure_tests {
             assert!(db.comment_acknowledged("o/r", "r1").unwrap());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
         }
+    }
+
+    #[test]
+    fn remote_pr_reservations_defer_review_and_rebase_without_ack() {
+        let db = Db::mem();
+        seed(&db);
+        db.run(
+            "update prs set d=json_set(d,'$.base','main','$.default_branch','main','$.watcher_base_sha','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
+            vec![],
+        );
+        let rebase = rebase_request(&db);
+        let ids = vec!["r1".into()];
+        let review = || db.queue_review_and_ack("o/r", 1, "t", &ids, &request());
+        let update = || db.queue_watcher_rebase("o/r", 1, "t", HEAD, &rebase);
+        let key = "steward:update:o/r#1";
+        let pending = json!({
+            "head":HEAD,"base":"b".repeat(40),"at":100,"status":"uncertain",
+            "merge_activation":"a".repeat(32)
+        });
+        db.ks(key, &pending);
+        assert!(!review().unwrap());
+        assert!(!update().unwrap());
+        assert_pending(&db);
+        assert_eq!(db.kg(key), pending);
+        db.ks(key, &json!({}));
+        assert!(review().is_err());
+        assert!(update().is_err());
+        assert_pending(&db);
+        db.run("delete from kv where k=?", pa![key.to_string()]);
+        for key in ["steward:merge_attempt:o/r#1", "steward:merged:o/r#1"] {
+            db.ks(key, &json!({}));
+            assert!(!review().unwrap());
+            assert!(!update().unwrap());
+            assert_pending(&db);
+            db.run("delete from kv where k=?", pa![key.to_string()]);
+        }
+        let mut observed = pending;
+        observed["status"] = json!("observed");
+        observed["observed_head"] = json!("c".repeat(40));
+        observed["observed_at"] = json!(101);
+        db.ks(key, &observed);
+        assert!(review().unwrap());
+        assert!(db.comment_acknowledged("o/r", "r1").unwrap());
+        assert!(!update().unwrap());
     }
 
     #[test]

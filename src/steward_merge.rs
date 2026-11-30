@@ -859,7 +859,7 @@ fn load_branch_update(
 }
 
 // A pending branch update and a final merge cannot both own the same PR.
-fn pending_branch_update(
+pub(crate) fn pending_branch_update(
     tx: &rusqlite::Transaction<'_>,
     repo: &str,
     number: i64,
