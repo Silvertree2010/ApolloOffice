@@ -149,6 +149,15 @@ def scenario(source_binary, submit=False):
                           mergeStateStatus="BEHIND")
         (root / "fixture.json").write_text(json.dumps({"rest": rest, "detail": detail}))
         (root / "stage").write_text("submit" if submit else "failure")
+        if submit:
+            capacity_dir = Path(os.environ["APOLLO_FIXTURE_CAPACITY_DIR"]).resolve(strict=True)
+            # Only the disposable database lives on the bounded filesystem;
+            # logs, CLI markers and the binary remain outside it.
+            fs = os.statvfs(capacity_dir)
+            assert fs.f_blocks * fs.f_frsize <= 8 * 1024 * 1024
+            assert capacity_dir.stat().st_dev != root.stat().st_dev
+            assert not list(capacity_dir.iterdir()), "capacity fixture is not empty"
+            (root / "data").symlink_to(capacity_dir, target_is_directory=True)
         subprocess.run([str(binary), "--data", str(root / "data"), "status"],
                        env=env, cwd=root, check=True, capture_output=True, timeout=20)
         with closing(db_connection(root)) as db, db:
@@ -238,6 +247,48 @@ def scenario(source_binary, submit=False):
                     db.execute("drop trigger fixture_diagnostic_failure")
                 print(f"F04: diagnostic {mode} visible in process log; no reservation or PUT", flush=True)
 
+            # Force actual ENOSPC on a dedicated 8 MiB filesystem, not the
+            # runner disk. SQLite writes a 16 MiB blob during report commit.
+            with closing(db_connection(root)) as db, db:
+                db.execute("delete from kv where k=?", (scan_error,))
+                db.execute("create table capacity_fault(payload blob)")
+                db.execute("""create trigger fixture_capacity_failure after insert on kv
+                              when new.k='steward:o/r'
+                              begin insert into capacity_fault values(zeroblob(16777216)); end""")
+            with closing(db_connection(root)) as db:
+                assert db.execute("pragma wal_checkpoint(truncate)").fetchone() == (0, 0, 0)
+            (root / "stage").write_text("capacity-full")
+            log_path = root / "process.log"
+            offset = log_path.stat().st_size
+
+            def capacity_diagnosed():
+                error = (read_value(root, scan_error) or {}).get("error", "")
+                if "Steward report persistence failed:" in error and "database or disk is full" in error:
+                    return True
+                # When even the diagnostic cannot fit, the independent log
+                # must identify report persistence and the SQLite FULL code.
+                return any(
+                    b"Steward diagnostic persistence failed for o/r: report persistence" in line
+                    and b"DiskFull" in line
+                    for line in log_path.read_bytes()[offset:].splitlines()
+                )
+
+            with running(binary, root, env) as process:
+                wait_for(root, process, capacity_diagnosed, "bounded filesystem SQLITE_FULL")
+            assert any(root.glob("capacity-full-details-*"))
+            assert read_value(root, KEY) is None
+            assert read_value(root, "steward:o/r") is None
+            assert not list(root.glob("capacity-full-mutation-*"))
+            with closing(db_connection(root)) as db:
+                # Uncommitted WAL frames must not survive as committed data.
+                assert db.execute("select count(*) from capacity_fault").fetchone() == (0,)
+                assert db.execute("select * from jobs order by id").fetchall() == before_jobs
+                assert db.execute("pragma wal_checkpoint(truncate)").fetchone() == (0, 0, 0)
+                with db:
+                    db.execute("drop trigger fixture_capacity_failure")
+                    db.execute("drop table capacity_fault")
+            print("F04: daemon SQLITE_FULL on bounded filesystem, diagnostic and rollback verified", flush=True)
+
             # Positive control: same opted-in fixture must now reach the
             # original ambiguous PUT when the complete inventory is restored.
             (root / "stage").write_text("submit")
@@ -249,6 +300,9 @@ def scenario(source_binary, submit=False):
             assert previous["merge_activation"] == activation
             assert len(list(root.glob("submit-mutation-*"))) == 1
             assert len(list(root.glob("submit-reserved-before-put-*"))) == 1
+            assert read_value(root, scan_error) is None
+            assert read_value(root, "steward:o/r") is not None
+            print("F04: daemon recovered after capacity fault with exactly one authorized PUT", flush=True)
             # The fake service exposes its new HEAD only after the first
             # process has stopped; the next daemon must reconcile, not PUT.
             rest["head"]["sha"] = HEAD

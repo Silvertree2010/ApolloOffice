@@ -77,10 +77,17 @@ jobs:
         timeout-minutes: 4
         run: |
           set -euo pipefail
-          sudo unshare --net -- bash -c '
+          sudo unshare --net --mount --propagation private -- bash -c '
             set -euo pipefail
             ip link set lo up
-            exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$3" "$4"
+            capacity="$(mktemp -d)"
+            cleanup() {
+              if mountpoint -q "$capacity"; then umount "$capacity"; fi
+              rmdir "$capacity"
+            }
+            trap cleanup EXIT
+            mount -t tmpfs -o "size=8m,mode=0700,uid=$1,gid=$2,nosuid,nodev,noexec" tmpfs "$capacity"
+            setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin APOLLO_FIXTURE_CAPACITY_DIR="$capacity" python3 "$3" "$4"
           ' _ "$(id -u)" "$(id -g)" "$PWD/quality/steward_process_acceptance.py" "$PWD/target/release/apollo-office"
       - name: Steward final merge acceptance (isolated network)
         if: runner.os == 'Linux'
