@@ -53,7 +53,9 @@ jobs:
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - name: Rust tests (bounded execution)
+        timeout-minutes: 20
+        run: cargo test --locked
       - name: Release build
         if: runner.os == 'Linux'
         run: cargo build --release --locked
