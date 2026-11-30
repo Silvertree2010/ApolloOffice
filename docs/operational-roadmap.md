@@ -295,6 +295,8 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
   - [#333 CI 46425670102](https://github.com/croquete1/ApolloOffice/actions/runs/46425670102/job/141871854633) verde: admissão de review/rebase bloqueada perante reserva remota, comentários preservados, recuperação após observação. Integrada em `49ab767624a5724d357df26ba6d15cfeca2ef681`; pós-merge pendente. F03.1/2 continuam abertos.
 
+  - [#334 CI 46429680649](https://github.com/croquete1/ApolloOffice/actions/runs/46429680649/job/141885797133) verde: exclusão transacional bidirecional entre análise de revisão e reservas remotas, tentativas preservadas. Integrada em `80206ab32ae89a3427b7700a7420e6139bdbb391`; pós-merge pendente. F03.1/2 continuam abertos.
+
 ### F04 / P0 — SQLite
 - [ ] Result explícito em operações críticas, sem confundir erro com ausência de registos; migrações versionadas e transacionais.
 - [ ] Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.

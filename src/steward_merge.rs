@@ -1219,7 +1219,16 @@ fn admit_recheck(
         rusqlite::params![repo, number, head, base, activation],
         |row| row.get(0),
     )?;
-    if !eligible {
+    let blocked = || -> rusqlite::Result<bool> {
+        let analysis: bool = tx.query_row(
+            "select exists(select 1 from watcher_retry where repo=? and num=?
+             and analysis_ticket is not null)",
+            rusqlite::params![repo, number],
+            |row| row.get(0),
+        )?;
+        Ok(analysis || crate::db::Db::remote_pr_operation_pending(&tx, repo, number)?)
+    };
+    if !eligible || blocked()? {
         return Ok(false);
     }
     let changed = tx.execute(
@@ -1253,7 +1262,7 @@ fn admit_recheck(
         rusqlite::params![job, repo, number, title, url, data, t, activation],
         |row| row.get(0),
     )?;
-    if changed != 1 || !persisted {
+    if changed != 1 || !persisted || blocked()? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -3423,11 +3432,41 @@ mod tests {
         a.db.run("update rp set auto_merge=1,on_=0", pa![]);
         assert!(!queue_recheck(&a, repo, 42, head, base, &detail));
         a.db.run("update rp set on_=1", pa![]);
+        let update_key = format!("steward:update:{repo}#42");
+        let merge_key = format!("steward:merge_attempt:{repo}#42");
+        let receipt_key = format!("steward:merged:{repo}#42");
+        let pending = json!({
+            "head":head,"base":base,"at":100,"status":"uncertain",
+            "merge_activation":"a".repeat(32)
+        });
+        a.db.ks(&update_key, &pending);
+        assert!(!admit_recheck(&a.db, repo, 42, head, base, &detail).unwrap());
+        assert_eq!(a.db.kg(&update_key), pending);
+        a.db.ks(&update_key, &json!({}));
+        assert!(admit_recheck(&a.db, repo, 42, head, base, &detail).is_err());
+        a.db.run("delete from kv where k=?", pa![update_key]);
+        for key in [merge_key, receipt_key] {
+            a.db.ks(&key, &json!({}));
+            assert!(!admit_recheck(&a.db, repo, 42, head, base, &detail).unwrap());
+            a.db.run("delete from kv where k=?", pa![key]);
+        }
+        a.db.run(
+            "insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at,analysis_ticket) values(?,42,?,'t',1,100,'live')",
+            pa![repo.to_string(), head.to_string()],
+        );
+        assert!(!admit_recheck(&a.db, repo, 42, head, base, &detail).unwrap());
+        a.db.run("update watcher_retry set analysis_ticket=null", pa![]);
+        assert_eq!(
+            a.db.n("select count(*) from jobs where kind='mergecheck'", pa![]),
+            0
+        );
         for fault in [
             "create trigger fail_recheck before insert on jobs when new.kind='mergecheck' begin select raise(ignore); end;",
             "create trigger fail_recheck after insert on jobs when new.kind='mergecheck' begin update jobs set d='{}' where id=new.id; end;",
             "create trigger fail_recheck after insert on jobs when new.kind='mergecheck' begin delete from jobs where id=new.id; end;",
             "create trigger fail_recheck after insert on jobs when new.kind='mergecheck' begin update rp set local_merge=0; end;",
+            "create trigger fail_recheck after insert on jobs when new.kind='mergecheck' begin update watcher_retry set analysis_ticket='live'; end;",
+            "create trigger fail_recheck after insert on jobs when new.kind='mergecheck' begin insert into kv(k,v) values('steward:merge_attempt:' || new.repo || '#' || new.pr,'{}'); end;",
         ] {
             a.db.0.lock().unwrap().execute_batch(fault).unwrap();
             assert!(admit_recheck(&a.db, repo, 42, head, base, &detail).is_err());

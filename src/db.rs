@@ -2358,7 +2358,7 @@ impl Db {
     /// Atomically acknowledge a successfully processed comment batch and its PR cursor.
     // Read remote-effect fences inside the same transaction as job admission.
     // A corrupt pending branch record is an error, never permission.
-    fn remote_pr_operation_pending(
+    pub(crate) fn remote_pr_operation_pending(
         tx: &rusqlite::Transaction<'_>,
         repo: &str,
         number: i64,
