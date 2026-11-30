@@ -115,6 +115,14 @@ pub fn chg() {
     CHG.notify_waiters();
 }
 
+// Separate queue events from high-frequency UI/telemetry changes. Wakes are
+// advisory: the scheduler still rechecks all durable admission gates.
+pub static SCHEDULE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub fn schedule_wake() {
+    SCHEDULE_WAKE.notify_waiters();
+}
+
 #[derive(Debug)]
 pub enum X {
     Drop(String),

@@ -1864,6 +1864,103 @@ mod t {
     }
 
     #[test]
+    fn idle_lane_wakes_near_persisted_retry_without_early_admission() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = 100_000;
+        assert_eq!(lane_poll_delay(&a, at), 20_000);
+        let id = a.db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "waiting",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let terminal = a.db.jnew(
+            "o/r",
+            2,
+            "fix",
+            "done",
+            "",
+            "done",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        a.db.run(
+            "insert into job_schedule(job,retry_after) values(?,?),(?,?)",
+            pa![id, at + 5_000, terminal, at + 500],
+        );
+        assert_eq!(lane_poll_delay(&a, at), 5_000);
+        assert_eq!(lane_poll_delay(&a, at + 4_900), 1_000);
+        assert!(!a.db.schedule_eligible(id, "o/r", at + 4_999).unwrap());
+        assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).unwrap());
+        assert_eq!(lane_poll_delay(&a, at + 5_000), 20_000);
+        a.db.run("alter table job_schedule rename to saved_schedule", pa![]);
+        assert_eq!(lane_poll_delay(&a, at), 20_000);
+        assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).is_err());
+    }
+
+    #[tokio::test]
+    async fn lane_event_registered_before_wait_is_not_lost() {
+        let signal = tokio::sync::Notify::new();
+        let wake = signal.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        signal.notify_waiters();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                wait_for_lane_event(wake, 20_000),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!wait_for_lane_event(signal.notified(), 1).await);
+    }
+
+    #[tokio::test]
+    async fn picker_releases_lane_for_other_repo_during_durable_defer() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0)", pa![]);
+        let approved = json!({"h":"local","ap":true,"deferred_checkpoint":"submit"});
+        let first = db.jnew("o/a",1,"fix","approved","","submit","",approved.clone(),None,0.0);
+        let other = db.jnew("o/b",2,"fix","independent","","ready","",json!({}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let deadline = now().saturating_add(3_600_000);
+        let observed = a.db.observe_retry(first).unwrap();
+        a.db.defer_host_retry(&observed,&observed.job,deadline,"fixture offline").unwrap();
+        assert_eq!(pick(&a,"local",false).await,Some(other));
+        assert!(!a.lk.lock().unwrap().contains(&first));
+        assert_eq!(a.db.jg(first).unwrap().d,approved);
+        assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![first]).unwrap(),deadline);
+        assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and admitted_at>0",pa![first]).unwrap(),0);
+        assert!(a.lk.lock().unwrap().remove(&other));
+        assert!(a.act.lock().unwrap().remove("o/b local"));
+        a.db.jset(other,&[("st",json!("done"))]);
+        assert_eq!(pick(&a,"local",false).await,None);
+        // Explicit fixture clock advancement: do not sleep or change the
+        // production backoff. The normal admission consumes the due receipt.
+        a.db.run("update job_schedule set retry_after=0 where job=?",pa![first]);
+        assert_eq!(pick(&a,"local",false).await,Some(first));
+        assert_eq!(a.db.jg(first).unwrap().d,approved);
+        assert_eq!(pick(&a,"local",false).await,None);
+        assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and admitted_at>0 and retry_after=0 and retry_reason=''",pa![first]).unwrap(),1);
+    }
+
+    #[test]
     fn safe_defer_preserves_verified_checkpoint_and_approval() {
         let mut job=Job::of(json!({"id":1,"repo":"o/r","kind":"fix","st":"ci","d":{"h":"local","br":"fix","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}}}));
         assert!(verified_checkpoint(&job));

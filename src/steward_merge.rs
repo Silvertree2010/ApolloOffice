@@ -1274,6 +1274,7 @@ fn admit_recheck(
     }
     tx.commit()?;
     crate::app::chg();
+    crate::app::schedule_wake();
     Ok(true)
 }
 

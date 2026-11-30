@@ -404,6 +404,7 @@ fn commit_retry(
     }
     tx.commit()?;
     crate::app::chg();
+    crate::app::schedule_wake();
     Ok(true)
 }
 

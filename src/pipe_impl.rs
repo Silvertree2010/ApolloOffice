@@ -6534,6 +6534,35 @@ fn mk_hunt(a: &Ax) -> bool {
     true
 }
 
+// Never advance a persisted retry deadline. This is only an earlier
+// opportunity to reconsider eligibility, not permission to admit work.
+fn lane_poll_delay(a: &Ax, at: i64) -> u64 {
+    let next = a.db.try_n(
+        "select coalesce(min(s.retry_after),0) from job_schedule s
+         join jobs j on j.id=s.job
+         where j.st in ('ready','submit') and s.retry_after>?",
+        pa![at],
+    );
+    match next {
+        Ok(next) if next > at => next.saturating_sub(at).clamp(1_000, 20_000) as u64,
+        _ => 20_000,
+    }
+}
+
+async fn wait_for_lane_event(
+    wake: impl std::future::Future<Output = ()>,
+    fallback_ms: u64,
+) -> bool {
+    tokio::select! {
+        _ = sl(fallback_ms) => false,
+        _ = wake => {
+            // Coalesce bursts; never spin on repeated queue notifications.
+            sl(1_000).await;
+            true
+        }
+    }
+}
+
 async fn lane(a: Ax, h: String, k: i64) {
     let key = format!("{h}#{k}");
     while let Some(x) = ho(&a, &h) {
@@ -6561,8 +6590,13 @@ async fn lane(a: Ax, h: String, k: i64) {
             && !a.drain.load(std::sync::atomic::Ordering::Relaxed)
             && mk_hunt(&a)
         {}
+        // Register before pick so a queue change during remote I/O is not
+        // lost between the failed admission and the idle wait.
+        let wake = crate::app::SCHEDULE_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         let Some(id) = pick(&a, &h, !reserve_for_fixes).await else {
-            sl(20_000).await;
+            wait_for_lane_event(wake, lane_poll_delay(&a, now())).await;
             continue;
         };
         let r = a.db.jg(id).map(|j| j.repo).unwrap_or_default();
@@ -6571,6 +6605,7 @@ async fn lane(a: Ax, h: String, k: i64) {
         a.lv.lock().unwrap().ln.remove(&id);
         a.act.lock().unwrap().remove(&format!("{r} {h}"));
         a.lk.lock().unwrap().remove(&id);
+        crate::app::schedule_wake();
     }
     a.lanes.lock().unwrap().remove(&key);
 }
