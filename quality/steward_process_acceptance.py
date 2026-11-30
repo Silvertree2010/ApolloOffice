@@ -4,6 +4,7 @@ Run the release binary in an isolated non-root network namespace. Test
 both a seeded attempt and a real Steward-issued update with a simulated
 ambiguous remote outcome. Record all attempted mutations before returning.
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -406,5 +407,12 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: steward_process_acceptance.py /path/to/apollo-office")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    scenario(binary)
-    scenario(binary, submit=True)
+    # Independent temporary roots, HOME, data and ephemeral daemon ports.
+    # Only submit=True uses the bounded tmpfs; no concurrent capacity writer.
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(scenario, binary),
+                   pool.submit(scenario, binary, submit=True)]
+        for future in futures:
+            future.result()
+    print(f"CI Steward restart scenarios elapsed_ms={int((time.monotonic() - started) * 1000)}", flush=True)
