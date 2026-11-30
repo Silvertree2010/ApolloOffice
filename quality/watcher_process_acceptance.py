@@ -50,6 +50,8 @@ def fake_gh():
                 rows[500]["title"] = "Changed during inventory"
             if scout_phase == "duplicate" and previous % 2 == 1:
                 rows[500] = dict(rows[0])
+            if scout_phase == "missing-body":
+                del rows[500]["body"]
             for offset in range(0, len(rows), 100):
                 if scout_phase in ("page-failure", "rate-limit") and previous % 2 == 1 and offset == 500:
                     message = ("gh: API rate limit exceeded (HTTP 403)" if scout_phase == "rate-limit"
@@ -492,7 +494,7 @@ def scout_pagination_scenario(source_binary):
             with closing(db_connection(root)) as db:
                 return json.loads(db.execute("select v from kv where k='iscan:o/r'").fetchone()[0])
 
-        for phase in ("page-failure", "drift", "duplicate", "rate-limit", "stable"):
+        for phase in ("page-failure", "drift", "duplicate", "rate-limit", "missing-body", "stable"):
             # Clear only diagnostics so each negative phase must produce a
             # fresh failure receipt; retain the prior successful observation.
             with closing(db_connection(root)) as db, db:
@@ -528,6 +530,8 @@ def scout_pagination_scenario(source_binary):
                         assert "rate limit" in scan["error"].lower(), scan
                     if phase == "duplicate":
                         assert "duplicate" in scan["error"].lower(), scan
+                    if phase == "missing-body":
+                        assert "issue #501 has incomplete or invalid metadata" in scan["error"].lower(), scan
             print(f"F09 Scout pagination: {phase}, exact issue snapshot and no job/mutation", flush=True)
 
 

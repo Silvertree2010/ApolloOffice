@@ -303,7 +303,9 @@ fn normalize_open_issues(rows: Vec<Value>) -> Result<Vec<Value>, String> {
         }
         if row["state"] != "open"
             || !row["title"].is_string()
-            || !(row["body"].is_null() || row["body"].is_string())
+            || !row
+                .get("body")
+                .is_some_and(|body| body.is_null() || body.is_string())
             || !row["html_url"].as_str().is_some_and(|v| !v.is_empty())
             || !row["updated_at"]
                 .as_str()
@@ -336,7 +338,7 @@ mod issue_listing_tests {
     use super::*;
 
     fn issue(number: i64) -> Value {
-        json!({"number":number,"state":"open","title":"Bug","html_url":format!("https://github.com/o/r/issues/{number}"),
+        json!({"number":number,"state":"open","title":"Bug","body":null,"html_url":format!("https://github.com/o/r/issues/{number}"),
             "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z",
             "labels":[],"assignees":[],"user":{"login":"reporter"}})
     }
@@ -429,6 +431,18 @@ mod issue_listing_tests {
         assert!(reconcile_open_pr_summaries(vec![], vec![])
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn issue_inventory_requires_explicit_body_even_when_both_scans_agree() {
+        let row = issue(1);
+        assert!(reconcile_open_issues(vec![row.clone()], vec![row]).is_ok());
+        let mut missing = issue(1);
+        missing.as_object_mut().unwrap().remove("body");
+        assert!(reconcile_open_issues(vec![missing.clone()], vec![missing]).is_err());
+        let mut empty = issue(1);
+        empty["body"] = json!("");
+        assert!(reconcile_open_issues(vec![empty.clone()], vec![empty]).is_ok());
     }
 
     #[test]
