@@ -1999,21 +1999,11 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value], allow
             return;
         }
     }
-    // The scan snapshot and fresh policy must both authorize new effects.
-    if !allow_new
-        || a.hold("watcher")
-        || a.drain.load(std::sync::atomic::Ordering::SeqCst)
-        || !matches!(
-            a.db.try_n(
-                "select auto_merge from rp where full=? and on_=1",
-                pa![repo.to_string()],
-            ),
-            Ok(1)
-        )
-    {
-        return;
-    }
     for (pr, status) in listed.iter().zip(assessed.iter()) {
+        if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // Observing a previous branch update does not authorize a new effect.
         if let Some(number) = pr["number"].as_i64().filter(|n| *n > 0) {
             if let Err(error) = reconcile_branch_update(a, repo, number).await {
                 a.db.ks(
@@ -2022,6 +2012,20 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value], allow
                 );
                 continue;
             }
+        }
+        // The scan snapshot and fresh policy must both authorize new effects.
+        if !allow_new
+            || a.hold("watcher")
+            || a.drain.load(std::sync::atomic::Ordering::SeqCst)
+            || !matches!(
+                a.db.try_n(
+                    "select auto_merge from rp where full=? and on_=1",
+                    pa![repo.to_string()],
+                ),
+                Ok(1)
+            )
+        {
+            continue;
         }
         match try_one(a, repo, pr, status).await {
             Ok(true) => return,

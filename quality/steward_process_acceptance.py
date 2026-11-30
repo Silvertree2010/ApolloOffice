@@ -342,6 +342,11 @@ def scenario(source_binary, submit=False):
         assert diagnostic["pr"] == 1 and diagnostic["phase"] == "reconciliation"
         assert not list(root.glob("failure-base-compare-*"))
 
+        if submit:
+            # Revocation must prevent another remote mutation, not observation
+            # of the update already attempted under the former authorization.
+            with closing(db_connection(root)) as db, db:
+                db.execute("update rp set auto_merge=0 where full='o/r'")
         (root / "stage").write_text("recover")
         with running(binary, root, env) as process:
             wait_for(root, process, lambda: read_value(root, KEY).get("status") == "observed",
@@ -369,6 +374,10 @@ def scenario(source_binary, submit=False):
         assert not list(root.glob("replay-*-compare-*"))
         assert len(list(root.glob("*-mutation-*"))) == int(submit)
         assert not list(root.glob("*-unexpected-mutation-*"))
+        if submit:
+            with closing(db_connection(root)) as db:
+                assert db.execute("select auto_merge from rp where full='o/r'").fetchone() == (0,)
+            print("F03: revoked branch update reconciled without re-enabling authorization or replay", flush=True)
         print(f"Steward daemon restart: submit={submit}, uncertain preserved, observed after recovery, replay without comparisons or mutation", flush=True)
 
 
