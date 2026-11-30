@@ -520,6 +520,21 @@ fn can_update_branch(
         && detail["base"]["sha"] != current_base
 }
 
+// Read both opt-ins from one snapshot. Missing/disabled policy is a
+// normal denial; a failed SQLite read must remain a diagnostic error.
+fn merge_policy_enabled(db: &crate::db::Db, repo: &str, mode: MergeMode) -> Result<bool, String> {
+    if mode == MergeMode::Blocked {
+        return Ok(false);
+    }
+    db.try_n(
+        "select count(*) from rp where full=? and on_=1 and auto_merge=1
+         and (?=0 or local_merge=1)",
+        pa![repo.to_string(), (mode == MergeMode::Local) as i64],
+    )
+    .map(|count| count == 1)
+    .map_err(|error| format!("Merge policy read failed: {error}"))
+}
+
 fn update_policy_allows(
     a: &Ax,
     repo: &str,
@@ -1874,17 +1889,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     }
 
     // Reconfirmar a configuração e os SHAs imediatamente antes de um ato mutável.
-    if a.hold("watcher")
-        || a.db.n(
-            "select auto_merge from rp where full=? and on_=1",
-            pa![repo.to_string()],
-        ) != 1
-        || (mode == MergeMode::Local
-            && a.db.n(
-                "select local_merge from rp where full=? and on_=1",
-                pa![repo.to_string()],
-            ) != 1)
-    {
+    if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
         return Ok(false);
     }
     // Reject changed or incomplete file evidence before the final remote gates.
@@ -1930,17 +1935,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     // O modo local NÃO garante atomicidade face a outros processos:
     // a API de merge só tem compare-and-swap para o HEAD da PR.
     // A base é reconfirmada imediatamente antes da escrita.
-    if a.hold("watcher")
-        || a.db.n(
-            "select auto_merge from rp where full=? and on_=1",
-            pa![repo.to_string()],
-        ) != 1
-        || (mode == MergeMode::Local
-            && a.db.n(
-                "select local_merge from rp where full=? and on_=1",
-                pa![repo.to_string()],
-            ) != 1)
-    {
+    if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
         return Ok(false);
     }
     if let Some((activation, tree)) = local_evidence {
@@ -2082,6 +2077,36 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value], allow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_policy_read_distinguishes_denial_from_database_failure() {
+        let db = crate::db::Db::mem();
+        assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Protected).unwrap());
+        db.run(
+            "insert into rp(full,on_,auto_merge) values('o/r',1,1)",
+            pa![],
+        );
+        assert!(merge_policy_enabled(&db, "o/r", MergeMode::Protected).unwrap());
+        assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Local).unwrap());
+        db.run("update rp set local_merge=1 where full='o/r'", pa![]);
+        assert!(merge_policy_enabled(&db, "o/r", MergeMode::Local).unwrap());
+        assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Blocked).unwrap());
+        db.run("update rp set on_=0 where full='o/r'", pa![]);
+        assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Protected).unwrap());
+        db.run("update rp set on_=1,auto_merge=0 where full='o/r'", pa![]);
+        assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Local).unwrap());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("alter table rp rename to rp_fixture")
+            .unwrap();
+        let error = merge_policy_enabled(&db, "o/r", MergeMode::Protected).unwrap_err();
+        assert!(error.contains("Merge policy read failed"));
+        db.0.lock()
+            .unwrap()
+            .execute_batch("alter table rp_fixture rename to rp")
+            .unwrap();
+        assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Protected).unwrap());
+    }
 
     fn sample_expected() -> ExpectedMerge<'static> {
         ExpectedMerge {
