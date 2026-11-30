@@ -34,11 +34,27 @@ def production_fragments():
     return fragment.removeprefix('RUN '), wrappers[0]
 
 
-def fault_dockerfile(image, fragment, statuses):
-    # Only the download endpoint is replaced in the actual fnm shell block.
-    # Run a loopback server and the block in one RUN, with no external network.
-    program = """import http.server, subprocess, sys, threading
+def fault_dockerfile(image, fragment, statuses, valid_archive=False):
+    # Run the production shell block in an isolated RUN. Negative cases keep
+    # the production pins. The positive control uses a fixture-only checksum
+    # for a fresh ZIP made from the already installed, verified fnm binary.
+    program = """import hashlib, http.server, io, os, re, subprocess, sys, threading, zipfile
 requests = []
+body = b'not the pinned fnm archive'
+shell = FRAGMENT
+if __FIXTURE_VALID_ARCHIVE__:
+    path = '/usr/local/bin/fnm'
+    with open(path, 'rb') as binary:
+        verified_binary = binary.read()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('fnm', verified_binary)
+    body = buffer.getvalue()
+    digest = hashlib.sha256(body).hexdigest()
+    shell, count = re.subn(r'checksum=[0-9a-f]{64}', 'checksum=' + digest, shell)
+    if count != 2:
+        sys.exit(96)
+    os.unlink(path)
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         requests.append(self.headers.get('Cache-Control'))
@@ -46,10 +62,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.end_headers()
         if status == 200:
-            self.wfile.write(b'not the pinned fnm archive')
+            self.wfile.write(body)
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-shell = FRAGMENT.replace(URL, 'http://127.0.0.1:%d/$asset' % server.server_port)
+shell = shell.replace(URL, 'http://127.0.0.1:%d/$asset' % server.server_port)
 try:
     result = subprocess.run(['/bin/sh', '-c', shell], timeout=30)
 finally:
@@ -58,9 +74,17 @@ finally:
 print('APOLLO_FNM_FIXTURE_REQUESTS ' + repr(requests), flush=True)
 if requests != ([None, 'no-cache'] if len(STATUSES) == 2 else [None]):
     sys.exit(97)
+if __FIXTURE_VALID_ARCHIVE__ and result.returncode == 0:
+    with open(path, 'rb') as binary:
+        if binary.read() != verified_binary:
+            sys.exit(98)
+    if not os.access(path, os.X_OK) or os.path.exists('/tmp/fnm.zip'):
+        sys.exit(99)
+    print('APOLLO_FNM_VALID_ARCHIVE_INSTALLED', flush=True)
 sys.exit(result.returncode)
 """
     program = (program.replace('STATUSES', repr(statuses))
+               .replace('__FIXTURE_VALID_ARCHIVE__', repr(valid_archive))
                .replace('FRAGMENT', repr(fragment))
                .replace('URL', repr(FNM_URL)))
     return f'FROM {image}\nRUN ' + json.dumps(['python3', '-c', program]) + '\n'
@@ -80,7 +104,7 @@ def run_acceptance():
     fragment, wrapper = production_fragments()
     fixture = name + '-build-failure'
     tags = [f'apollo-office-ci-failure:{name}-{label}'
-            for label in ('404', '200', '618-618', '618-200')]
+            for label in ('404', '200', '618-618', '618-200', '618-valid')]
     if docker('inspect', fixture, check=False).returncode == 0:
         raise RuntimeError('Fixture container already exists')
     for tag in tags:
@@ -122,6 +146,25 @@ def run_acceptance():
             assert docker('image', 'inspect', tag, check=False).returncode != 0
             print(f'F16 Docker failed build: HTTP {statuses}, preserved worker, '
                   f'{time.monotonic()-started:.3f}s', flush=True)
+        # Successful build only: do not run the replacement wrapper, whose
+        # success path would intentionally change the fixture container.
+        tag = tags[4]
+        df = fault_dockerfile(image, fragment, [618, 200], valid_archive=True)
+        started = time.monotonic()
+        result = subprocess.run(['docker', 'build', '--progress=plain',
+                                 '--network=none', '-t', tag, '-'],
+                                input=df, text=True, capture_output=True, timeout=90)
+        output = result.stdout + '\n' + result.stderr
+        assert result.returncode == 0, output
+        for marker in ('APOLLO_FNM_REFRESH_618',
+                       "APOLLO_FNM_FIXTURE_REQUESTS [None, 'no-cache']",
+                       'APOLLO_FNM_VALID_ARCHIVE_INSTALLED'):
+            assert any(line.rstrip().endswith(marker) for line in output.splitlines()), output
+        assert docker('image', 'inspect', tag).returncode == 0
+        assert worker_state(fixture) == before
+        assert worker_state(name) == original
+        print(f'F16 Docker recovery: HTTP [618, 200], valid fixture archive installed, '
+              f'{time.monotonic()-started:.3f}s', flush=True)
     finally:
         docker('rm', '-f', fixture, check=False)
         docker('volume', 'rm', fixture+'-work', fixture+'-cargo',
