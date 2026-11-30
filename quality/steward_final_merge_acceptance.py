@@ -1,4 +1,5 @@
 """Protected-mode Steward merge: late gates, lost responses and receipt recovery."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -273,8 +274,16 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: steward_final_merge_acceptance.py /path/to/apollo-office")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    scenario(binary)
-    scenario(binary, lost=True)
-    scenario(binary, lost=True, revoke=True)
-    scenario(binary, failure="receipt-failure")
-    scenario(binary, failure="not-applied")
+    # Every scenario owns its temporary directory, HOME, DB, CLI and daemon
+    # (ephemeral port); its internal restart sequence remains serial. Use only
+    # two workers to bound CPU/memory contention on the existing runner.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(scenario, binary),
+            pool.submit(scenario, binary, lost=True),
+            pool.submit(scenario, binary, lost=True, revoke=True),
+            pool.submit(scenario, binary, failure="receipt-failure"),
+            pool.submit(scenario, binary, failure="not-applied"),
+        ]
+        for future in futures:
+            future.result()
