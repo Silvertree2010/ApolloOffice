@@ -45,6 +45,26 @@ def github():
             print(json.dumps(rows))
             return 0
         if endpoint in ('repos/o/r/pulls/1/reviews?per_page=100', 'repos/o/r/pulls/1/comments?per_page=100'):
+            stage = (root / 'stage').read_text()
+            kind = 'review' if '/reviews?' in endpoint else 'inline'
+            if stage in (f'{kind}-page-failure', f'{kind}-page-duplicate',
+                         'untrusted-author', 'untrusted-replay'):
+                source = json.loads((root / 'remote.json').read_text())[0]
+                first = [dict(source, id=3000 + i,
+                              user={'login': 'fixture[bot]', 'id': 42},
+                              state='COMMENTED', submitted_at=source['created_at'],
+                              commit_id=HEAD, path='fixture.txt', line=1)
+                         for i in range(100)]
+                (root / f'inventory-{stage}-{kind}-page1').touch()
+                print(json.dumps(first), flush=True)
+                if stage == f'{kind}-page-failure':
+                    print(f'fixture: {kind} page two unavailable', file=sys.stderr)
+                    return 1
+                second = [first[0] if stage == f'{kind}-page-duplicate'
+                          else dict(first[0], id=3100)]
+                (root / f'inventory-{stage}-{kind}-page2').touch()
+                print(json.dumps(second))
+                return 0
             print('[]')
             return 0
     stage = (root / 'stage').read_text()
@@ -348,10 +368,16 @@ def scenario(source_binary):
         # inventory, even when the first page contains no actionable rows.
         for stage, reason in (
                 ('comment-page-failure', 'fixture: comment page two unavailable'),
-                ('comment-page-duplicate', 'duplicate paginated row ID')):
+                ('comment-page-duplicate', 'duplicate paginated row ID'),
+                ('review-page-failure', 'fixture: review page two unavailable'),
+                ('review-page-duplicate', 'duplicate paginated row ID'),
+                ('inline-page-failure', 'fixture: inline page two unavailable'),
+                ('inline-page-duplicate', 'duplicate paginated row ID')):
             run_stage(binary, root, env, stage, lambda: event(root, reason))
-            assert (root / f'inventory-{stage}-page1').exists()
-            assert (root / f'inventory-{stage}-page2').exists() == (stage == 'comment-page-duplicate')
+            kind = stage.split('-')[0]
+            prefix = f'inventory-{stage}' + (f'-{kind}' if kind != 'comment' else '')
+            assert (root / f'{prefix}-page1').exists()
+            assert (root / f'{prefix}-page2').exists() == stage.endswith('-duplicate')
             assert query(root, 'select * from watcher_inbox order by comment_id') == inbox_before
             assert query(root, 'select id from cm order by id') == [('o/r:i201',)]
             assert query(root, 'select * from jobs order by id') == jobs_before
@@ -365,6 +391,9 @@ def scenario(source_binary):
                   and query(root, "select state from watcher_inbox where comment_id='i202'") == [('done',)])
         assert (root / 'inventory-untrusted-author-page1').exists()
         assert (root / 'inventory-untrusted-author-page2').exists()
+        for kind in ('review', 'inline'):
+            assert (root / f'inventory-untrusted-author-{kind}-page1').exists()
+            assert (root / f'inventory-untrusted-author-{kind}-page2').exists()
         assert (root / 'untrusted-author-guard').exists()
         assert (root / 'untrusted-author-watcher').exists()
         assert query(root, 'select id from cm order by id') == [('o/r:i201',), ('o/r:i202',)]
