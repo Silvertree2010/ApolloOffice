@@ -359,6 +359,7 @@ mod tests {
             &json!({"free_first":true,"quality_checks":true,"quality_planner":"cc:sonnet"}),
         );
         db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
+        db.run("insert into rp(full,bud) values('o/r',0.0)", crate::pa![]);
         let id = db.jnew(
             "o/r",
             0,
@@ -373,10 +374,11 @@ mod tests {
         );
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "x".into()));
         let mut job = a.db.jg(id).unwrap();
-        let result = prepare(&a, &mut job).await;
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&a, &mut job)).await;
         std::env::remove_var("APOLLO_OFFICE_CLAUDE");
         std::env::remove_var("APOLLO_OFFICE_CODEX");
-        result.unwrap();
+        result.expect("acceptance planner must complete").unwrap();
         assert_eq!(job.d["acceptance"]["designer"], "codex:");
         assert_eq!(job.d["acceptance"]["baseline_valid"], true);
         assert_eq!(

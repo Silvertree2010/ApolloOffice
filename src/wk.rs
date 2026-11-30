@@ -98,6 +98,7 @@ fn guard1<'a>(
     a: &'a Ax,
     b: Vec<(String, String)>,
     job: Option<i64>,
+    repo: Option<&'a str>,
     d: u32,
 ) -> Pin<Box<dyn Future<Output = R<Value>> + Send + 'a>> {
     Box::pin(async move {
@@ -112,6 +113,7 @@ fn guard1<'a>(
         );
         let mut o = Ask::new("guard", a.md("guard"), P("guard"), p);
         o.job = job;
+        o.repo = repo.map(str::to_owned);
         o.ef = Some("low");
         let (txt, js) = ask(a, o).await?;
         if let Some(js) = by_id(&js, &ids) {
@@ -121,7 +123,7 @@ fn guard1<'a>(
         }
         if b.len() > 1 && d < 3 {
             let h = b.len() / 2;
-            let left = guard1(a, b[..h].to_vec(), job, d + 1).await;
+            let left = guard1(a, b[..h].to_vec(), job, repo, d + 1).await;
             if left
                 .as_ref()
                 .err()
@@ -129,7 +131,7 @@ fn guard1<'a>(
             {
                 return left;
             }
-            let right = guard1(a, b[h..].to_vec(), job, d + 1).await;
+            let right = guard1(a, b[h..].to_vec(), job, repo, d + 1).await;
             return combine_guard_halves(left, right);
         }
         a.say(
@@ -150,12 +152,13 @@ async fn guard_batches(
     xs: Vec<(String, String)>,
     from: &str,
     job: Option<i64>,
+    repo: Option<&str>,
     partial: bool,
 ) -> R<Value> {
     let mut r = json!({});
     for c in xs.chunks(10) {
         a.flow(from, "guard", "check");
-        let v = match guard1(a, c.to_vec(), job, 0).await {
+        let v = match guard1(a, c.to_vec(), job, repo, 0).await {
             Ok(value) => value,
             Err(error) if partial && guard_unreadable(&error) => continue,
             Err(error) => return Err(error),
@@ -172,7 +175,16 @@ async fn guard_batches(
 }
 
 pub async fn guard(a: &Ax, xs: Vec<(String, String)>, from: &str, job: Option<i64>) -> R<Value> {
-    guard_batches(a, xs, from, job, false).await
+    guard_batches(a, xs, from, job, None, false).await
+}
+
+pub(crate) async fn guard_repo(
+    a: &Ax,
+    xs: Vec<(String, String)>,
+    from: &str,
+    repo: &str,
+) -> R<Value> {
+    guard_batches(a, xs, from, None, Some(repo), false).await
 }
 
 // CodeRabbit routing treats missing verdicts as unavailable, never as approval.
@@ -180,9 +192,9 @@ pub(crate) async fn guard_partial(
     a: &Ax,
     xs: Vec<(String, String)>,
     from: &str,
-    job: Option<i64>,
+    repo: &str,
 ) -> R<Value> {
-    guard_batches(a, xs, from, job, true).await
+    guard_batches(a, xs, from, None, Some(repo), true).await
 }
 
 #[cfg(test)]
@@ -476,6 +488,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 p,
             );
             o.ef = Some("low");
+            o.repo = Some(r.clone());
             let (_, j0) = ask(a, o).await?;
             let Some(js) = by_id(&j0, &ids) else {
                 return Err(X::E("Scout gave no readable verdict".into()));
@@ -507,7 +520,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 continue;
             }
             pk.truncate(room);
-            let g = guard(
+            let g = guard_repo(
                 a,
                 pk.iter()
                     .map(|i| {
@@ -523,7 +536,7 @@ async fn scout1(a: &Ax) -> R<()> {
                     })
                     .collect(),
                 "scout",
-                None,
+                &r,
             )
             .await?;
             for i in pk {
@@ -1414,7 +1427,7 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
     }
-    let g = guard(
+    let g = guard_repo(
         a,
         nw.iter()
             .map(|c| {
@@ -1425,7 +1438,7 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
             })
             .collect(),
         "watcher",
-        None,
+        r,
     )
     .await?;
     let ok: Vec<&Value> = nw
@@ -1460,6 +1473,7 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         .join("\n\n");
     let pr = format!("PR {tag}: {}\n\nThis PR is already merged. Set act only if a maintainer asks for a follow-up change or reports a problem the merged change caused; the change will become a new pull request from the default branch. A thank-you or merge notice is not a request.\n\n{cs}", v["title"].as_str().unwrap_or(""));
     let mut o = Ask::new("watcher", a.md("watcher"), P("watcher"), pr);
+    o.repo = Some(r.to_string());
     o.ef = Some("low");
     let (_, js) = ask(a, o).await?;
     let by = ok
@@ -2170,7 +2184,7 @@ async fn watch_pr(
             &format!("{tag}: {} new comment(s)", nw.len()),
             None,
         );
-        let g = guard(
+        let g = guard_repo(
             a,
             nw.iter()
                 .map(|c| {
@@ -2181,7 +2195,7 @@ async fn watch_pr(
                 })
                 .collect(),
             "watcher",
-            None,
+            &r,
         )
         .await?;
         for c in nw.iter().filter(|c| {
@@ -2273,6 +2287,7 @@ async fn watch_pr(
                     .join("\n\n")
             );
             let mut o = Ask::new("watcher", a.md("watcher"), P("watcher"), pr);
+            o.repo = Some(r.clone());
             o.ef = Some("low");
             let (_, js) = ask(a, o).await?;
             if !js["act"].is_boolean() {

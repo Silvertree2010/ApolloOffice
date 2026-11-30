@@ -59,6 +59,7 @@ pub struct Ask {
     pub sys: String,
     pub p: String,
     pub job: Option<i64>,
+    pub repo: Option<String>,
     pub turns: u32,
     pub ef: Option<&'static str>,
     pub t: u64,
@@ -73,6 +74,7 @@ impl Ask {
             sys,
             p,
             job: None,
+            repo: None,
             turns: 1,
             ef: None,
             t: 1800,
@@ -172,9 +174,13 @@ pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
 
 pub fn rbud(a: &Ax, j: Option<i64>) -> Option<String> {
     let r = a.db.jg(j?)?.repo;
+    repo_budget(a, &r)
+}
+
+fn repo_budget(a: &Ax, r: &str) -> Option<String> {
     let rows = match a
         .db
-        .try_all("select bud from rp where full=?", crate::pa![r.clone()])
+        .try_all("select bud from rp where full=?", crate::pa![r.to_string()])
     {
         Ok(rows) => rows,
         Err(_) => {
@@ -183,11 +189,13 @@ pub fn rbud(a: &Ax, j: Option<i64>) -> Option<String> {
             ))
         }
     };
-    let b = rows.first()?["bud"].as_f64().unwrap_or(0.0);
+    let Some(b) = rows.first().and_then(|row| row["bud"].as_f64()) else {
+        return Some(format!("{r}: budget configuration unavailable"));
+    };
     if b <= 0.0 {
         return None;
     }
-    match a.db.try_usd(Some(&r)) {
+    match a.db.try_usd(Some(r)) {
         Ok(used) if used < b => return None,
         Ok(_) => {}
         Err(_) => {
@@ -211,9 +219,9 @@ pub fn cost(a: &Ax, o: &Ask, u: [i64; 4], usd: Option<f64>) {
         crate::prov::px(a, &o.md).map(|x| (0..4).map(|i| u[i] as f64 * x[i]).sum::<f64>() / 1e6)
     });
     let rp = o
-        .job
-        .and_then(|j| a.db.jg(j))
-        .map(|j| j.repo)
+        .repo
+        .clone()
+        .or_else(|| o.job.and_then(|j| a.db.jg(j)).map(|j| j.repo))
         .unwrap_or_default();
     a.db.run("insert into cost(t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd) values(?,?,?,?,?,?,?,?,?,?,?,?)", crate::pa![crate::db::now(), crate::db::day(), o.job, rp.clone(), o.w.to_string(), o.md.clone(), sub as i64, u[0], u[1], u[2], u[3], c]);
     if sub {
@@ -234,7 +242,7 @@ pub fn cost(a: &Ax, o: &Ask, u: [i64; 4], usd: Option<f64>) {
         return;
     }
     let k = format!("bud.n:{rp}");
-    if rbud(a, o.job).is_some() && a.db.kg(&k).as_str() != Some(&d) {
+    if repo_budget(a, &rp).is_some() && a.db.kg(&k).as_str() != Some(&d) {
         a.db.ks(&k, &json!(d));
         a.note(
             "Budget reached",
@@ -246,7 +254,7 @@ pub fn cost(a: &Ax, o: &Ask, u: [i64; 4], usd: Option<f64>) {
 
 // Recheck owner policy for each actual provider attempt, not just at the
 // beginning of a multi-provider plan. A local deferral is not a provider fault.
-fn owner_admission(a: &Ax, job: Option<i64>) -> R<()> {
+fn owner_admission(a: &Ax, job: Option<i64>, repo: Option<&str>) -> R<()> {
     a.tick();
     {
         let live = a.lv.lock().unwrap();
@@ -257,14 +265,23 @@ fn owner_admission(a: &Ax, job: Option<i64>) -> R<()> {
             return Err(X::Defer(live.o.pause.clone()));
         }
     }
-    if let Some(reason) = rbud(a, job) {
+    if let Some(repo) = repo {
+        if let Some(id) = job {
+            if a.db.jg(id).as_ref().map(|j| j.repo.as_str()) != Some(repo) {
+                return Err(X::Defer("provider repository context changed".into()));
+            }
+        }
+        if let Some(reason) = repo_budget(a, repo) {
+            return Err(X::Defer(reason));
+        }
+    } else if let Some(reason) = rbud(a, job) {
         return Err(X::Defer(reason));
     }
     Ok(())
 }
 
 pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
-    owner_admission(a, o.job)?;
+    owner_admission(a, o.job, o.repo.as_deref())?;
     crate::routing::validate(a, &o.md)?;
     if let Some(reason) = a.provider_limit(&o.md) {
         return Err(X::Lim(reason));
@@ -1121,7 +1138,7 @@ mod t {
         );
         let mut request = Ask::new("guard", "codex:".into(), "fixture".into(), "fixture".into());
         request.job = Some(job);
-        assert!(owner_admission(&a, request.job).is_ok());
+        assert!(owner_admission(&a, request.job, None).is_ok());
 
         a.lv.lock().unwrap().o.man = true;
         assert!(matches!(
@@ -1158,8 +1175,45 @@ mod t {
         assert_eq!(a.db.kg(key), cooldown);
 
         a.db.run("delete from cost", vec![]);
-        assert!(owner_admission(&a, request.job).is_ok());
+        assert!(owner_admission(&a, request.job, None).is_ok());
         assert_eq!(a.db.kg(key), cooldown);
+    }
+
+    #[tokio::test]
+    async fn repository_support_without_job_respects_budget_and_attributes_cost() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut request = Ask::new("guard", "codex:".into(), "fixture".into(), "fixture".into());
+        request.repo = Some("o/r".into());
+        assert!(matches!(
+            ask1(&a, request.clone()).await,
+            Err(X::Defer(reason)) if reason.contains("budget configuration unavailable")
+        ));
+        a.db.run("insert into rp(full,bud) values('o/r',1.0)", vec![]);
+        assert!(owner_admission(&a, None, request.repo.as_deref()).is_ok());
+        a.db.run(
+            "insert into cost(day,repo,sub,usd) values(?,'o/r',0,1.0)",
+            crate::pa![crate::db::day()],
+        );
+        assert!(matches!(
+            ask1(&a, request.clone()).await,
+            Err(X::Defer(reason)) if reason.contains("o/r reached its daily budget")
+        ));
+        a.db.run("delete from cost", vec![]);
+        cost(&a, &request, [1, 0, 0, 1], Some(0.1));
+        assert_eq!(
+            a.db.try_n(
+                "select count(*) from cost where repo='o/r' and job is null and sub=1",
+                vec![],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(owner_admission(&a, None, request.repo.as_deref()).is_ok());
     }
 
     #[test]

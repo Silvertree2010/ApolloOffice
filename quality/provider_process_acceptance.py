@@ -144,6 +144,18 @@ def scenario(source_binary, primary, alternate, free_first=False):
             assert query(root, "select count(*) from cost where sub=0") == [(0,)]
         with closing(db_connection(root)) as db, db:
             db.execute("delete from kv where k=?", (f"provider:cooldown:{alternate}",))
+        # A usable alternative must not bypass the budget of a support call
+        # merely because Watcher has not created a job yet.
+        with closing(db_connection(root)) as db, db:
+            db.execute("update rp set bud=1.0 where full='o/r'")
+            db.execute("insert into cost(day,repo,sub,usd) values(date('now'),'o/r',0,1.0)")
+        no_dispatch("repo-budget")
+        assert event(root, "o/r reached its daily budget")
+        assert query(root, "select v from kv where k=?", (f"provider:cooldown:{primary}",)) == [(cooldown,)]
+        assert query(root, "select v from kv where k=?", (f"provider:cooldown:{alternate}",)) == []
+        with closing(db_connection(root)) as db, db:
+            db.execute("delete from cost where repo='o/r' and sub=0 and usd=1.0")
+        print(f"F06 owner repo budget: {primary} -> {alternate} deferred before any provider call", flush=True)
         if alternate == "codex" and not free_first:
             for stage in ("codex-missing-terminal", "codex-file-without-terminal",
                           "codex-failed-terminal", "codex-duplicate-terminal",

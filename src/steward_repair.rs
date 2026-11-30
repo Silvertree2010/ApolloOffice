@@ -366,7 +366,7 @@ async fn enqueue(
         return Ok(false);
     }
     let id = format!("review:{repo}#{number}:{rid}");
-    let verdict = crate::wk::guard(a, vec![(id.clone(), request.clone())], "watcher", None)
+    let verdict = crate::wk::guard_repo(a, vec![(id.clone(), request.clone())], "watcher", repo)
         .await
         .map_err(|e| crate::wk::errm(&e))?;
     if verdict[&id]["inj"] != false {
