@@ -450,6 +450,39 @@ pub(crate) struct CommentReviewEvidence<'a> {
     pub(crate) authorized_review_ids: &'a [String],
 }
 
+impl CommentReviewEvidence<'_> {
+    async fn recheck(&self) -> crate::app::R<()> {
+        crate::wk::recheck_review_evidence(
+            self.repo,
+            self.number,
+            self.login,
+            self.original,
+            self.comments,
+            self.authorized_review_ids,
+        )
+        .await
+    }
+}
+
+pub(crate) async fn acknowledge_comment_review(
+    a: &Ax,
+    evidence: CommentReviewEvidence<'_>,
+    target: (&str, &str),
+    batch: (&[String], Option<&crate::db::ReviewAttempt>),
+    reply: &Value,
+) -> crate::app::R<()> {
+    evidence.recheck().await?;
+    a.db.ack_review_for_base(
+        evidence.repo,
+        evidence.number,
+        evidence.updated,
+        target,
+        batch,
+        reply,
+    )
+    .map_err(|error| crate::app::X::E(error.to_string()))
+}
+
 pub(crate) async fn admit_comment_review(
     a: &Ax,
     evidence: CommentReviewEvidence<'_>,
@@ -457,15 +490,7 @@ pub(crate) async fn admit_comment_review(
     request: &Value,
     attempt: &crate::db::ReviewAttempt,
 ) -> crate::app::R<bool> {
-    crate::wk::recheck_review_evidence(
-        evidence.repo,
-        evidence.number,
-        evidence.login,
-        evidence.original,
-        evidence.comments,
-        evidence.authorized_review_ids,
-    )
-    .await?;
+    evidence.recheck().await?;
     a.db.queue_review_with_attempt(
         evidence.repo,
         evidence.number,

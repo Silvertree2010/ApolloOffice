@@ -2378,9 +2378,22 @@ async fn watch_pr(
     }
     // Advance the comment cursor only after successful analysis and queue persistence.
     if !batch_acked {
-        recheck_review_evidence(&r, n, me, &v, &observed_comments, &cr).await?;
-        a.db.ack_review_for_base(&r, n, &up, target, (&ack_ids, attempt.as_ref()), &outbound)
-            .map_err(|e| X::E(e.to_string()))?;
+        crate::steward::acknowledge_comment_review(
+            a,
+            crate::steward::CommentReviewEvidence {
+                repo: &r,
+                number: n,
+                updated: &up,
+                login: me,
+                original: &v,
+                comments: &observed_comments,
+                authorized_review_ids: &cr,
+            },
+            target,
+            (&ack_ids, attempt.as_ref()),
+            &outbound,
+        )
+        .await?;
     }
 
     if let Some(attempt) = attempt {
