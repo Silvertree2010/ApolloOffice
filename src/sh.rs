@@ -732,8 +732,9 @@ RUN set -eu; \
       arm64) asset=fnm-arm64.zip; checksum=4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599 ;; \
       *) echo "fnm unavailable on this architecture; retaining pinned system Node"; exit 0 ;; \
     esac; \
-    curl --fail --location --retry 3 --silent --show-error "https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset" -o /tmp/fnm.zip; \
-    echo "$checksum  /tmp/fnm.zip" | sha256sum --check --status; \
+    if http=$(curl --fail --location --retry 3 --silent --show-error --write-out '%{http_code}' "https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset" -o /tmp/fnm.zip); then :; \
+    else rc=$?; printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
+    if ! echo "$checksum  /tmp/fnm.zip" | sha256sum --check --status; then echo 'APOLLO_FNM_CHECKSUM_FAILED' >&2; exit 1; fi; \
     unzip -j /tmp/fnm.zip fnm -d /usr/local/bin; \
     chmod 755 /usr/local/bin/fnm; \
     rm /tmp/fnm.zip; \
@@ -836,7 +837,7 @@ pub fn dkup(h: &Ho, cpu: i64) -> String {
 docker info >/dev/null 2>&1 || {{ echo 'docker is not running'; exit 2; }}
 paused=$(docker inspect -f '{{{{.State.Paused}}}}' {ct} 2>/dev/null)
 if [ "$paused" = true ]; then echo 'worker container is paused; retry after it resumes' >&2; exit 6; fi
-if ! docker image inspect {im} >/dev/null 2>&1; then docker build -q -t {im} - <<'DOCKERFILE' || {{ echo 'worker image build failed; existing container preserved' >&2; exit 4; }}
+if ! docker image inspect {im} >/dev/null 2>&1; then BUILDKIT_PROGRESS=plain docker build -t {im} - <<'DOCKERFILE' 2>&1 || {{ echo 'worker image build failed; existing container preserved' >&2; exit 4; }}
 {DF}DOCKERFILE
 fi
 docker image inspect {im} >/dev/null 2>&1 || {{ echo 'replacement worker image unavailable; existing container preserved' >&2; exit 4; }}
@@ -875,6 +876,46 @@ pub async fn orph(a: &Ax, id: &str) {
             &format!("[{id}] back online, killed {n} orphaned build processes"),
             None,
         );
+    }
+}
+
+// BuildKit may echo the Dockerfile and repeat the failing command after
+// its output. Retain only validated, fixed-format diagnostic fields.
+fn worker_build_error(output: &Out) -> String {
+    let combined = output.all();
+    let mut diagnostic = None;
+    for line in combined.lines() {
+        let words: Vec<_> = line.split_whitespace().collect();
+        match words.as_slice() {
+            [.., "APOLLO_FNM_DOWNLOAD_FAILED", curl, http] => {
+                let code = curl
+                    .strip_prefix("curl=")
+                    .and_then(|v| v.parse::<u8>().ok());
+                let status = http
+                    .strip_prefix("http=")
+                    .filter(|v| v.len() == 3 && v.bytes().all(|b| b.is_ascii_digit()));
+                if let (Some(code), Some(status)) = (code.filter(|v| *v != 0), status) {
+                    diagnostic = Some(format!("fnm download failed: curl={code} HTTP={status}"));
+                }
+            }
+            [.., "APOLLO_FNM_CHECKSUM_FAILED"] => {
+                diagnostic = Some("fnm checksum verification failed".to_string());
+            }
+            _ => {}
+        }
+    }
+    let tail: String = combined
+        .trim()
+        .chars()
+        .rev()
+        .take(400)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    match diagnostic {
+        Some(message) => format!("{message}\n{tail}"),
+        None => tail,
     }
 }
 
@@ -919,15 +960,7 @@ pub async fn ensure(a: &Ax, id: &str) -> Result<(), String> {
     if r.c == 0 {
         Ok(())
     } else {
-        Err(format!("{}{}", r.o, r.e)
-            .trim()
-            .chars()
-            .rev()
-            .take(400)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect())
+        Err(worker_build_error(&r))
     }
 }
 
@@ -1432,6 +1465,33 @@ mod t {
     }
 
     #[test]
+    fn worker_build_diagnostic_survives_trailing_output() {
+        let out = Out {
+            c: 4,
+            o: format!(
+                "#8 2.013 APOLLO_FNM_DOWNLOAD_FAILED curl=22 http=429\n{}",
+                "build details\n".repeat(100)
+            ),
+            e: "worker image build failed; existing container preserved".into(),
+        };
+        let message = worker_build_error(&out);
+        assert!(message.starts_with("fnm download failed: curl=22 HTTP=429\n"));
+        assert!(message.ends_with("existing container preserved"));
+        let out = Out {
+            c: 4,
+            o: "#8 2.013 APOLLO_FNM_CHECKSUM_FAILED".into(),
+            e: String::new(),
+        };
+        assert!(worker_build_error(&out).starts_with("fnm checksum verification failed"));
+        let out = Out {
+            c: 4,
+            o: "APOLLO_FNM_DOWNLOAD_FAILED curl=22 http=invalid".into(),
+            e: String::new(),
+        };
+        assert_eq!(worker_build_error(&out), out.o);
+    }
+
+    #[test]
     fn worker_image_build_must_succeed_before_replacing_container() {
         let host = Ho {
             id: "test".into(),
@@ -1445,7 +1505,7 @@ mod t {
             cpu: 0,
         };
         let script = dkup(&host, 1);
-        let build = script.find("docker build -q").unwrap();
+        let build = script.find("BUILDKIT_PROGRESS=plain docker build").unwrap();
         let guarded = script
             .find("worker image build failed; existing container preserved")
             .unwrap();
