@@ -120,7 +120,7 @@ def github():
     return fake_gh()
 
 
-def scenario(source_binary, lost=False, revoke=False, failure=None):
+def scenario(source_binary, lost=False, revoke=False, failure=None, negative_group=None):
     with tempfile.TemporaryDirectory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -155,7 +155,9 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
 
-        for stage in (() if lost or failure else ("missing-file-status", "late-file-drift")):
+        early = negative_group == "early"
+        late = negative_group == "late"
+        for stage in (("missing-file-status", "late-file-drift") if early else ()):
             (root / "stage").write_text(stage)
             with running(binary, root, env) as process:
                 wait_for(root, process, lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
@@ -167,9 +169,13 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
             assert read_value(root, "steward:merge_attempt:o/r#1") is None
             print(f"F03 final merge: {stage} rejected before reservation and PUT", flush=True)
 
-        for stage in (() if lost or failure else ("late-ci", "late-review", "late-protection-rules",
-                      "late-protection-removed", "late-protection-missing",
-                      "late-unresolved-thread", "late-incomplete-threads")):
+        stages = ()
+        if early:
+            stages = ("late-ci", "late-review", "late-protection-rules")
+        elif late:
+            stages = ("late-protection-removed", "late-protection-missing",
+                      "late-unresolved-thread", "late-incomplete-threads")
+        for stage in stages:
             (root / "stage").write_text(stage)
             with running(binary, root, env) as process:
                 # The third inventory begins only after the first complete
@@ -189,7 +195,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
             print(f"F03 final merge: {stage} rejected before PUT", flush=True)
-        if not lost and not failure:
+        if late:
             # Even a fully green, reviewed PR cannot merge while a prior
             # branch update for that PR has an unresolved remote outcome.
             stage = "pending-branch-update"
@@ -302,7 +308,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
         elif lost:
             print("F03 final merge: lost response recovered after restart without replay", flush=True)
         else:
-            print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
+            print(f"F03 final merge: one SHA-bound protected PUT and confirmed receipt ({negative_group})", flush=True)
 
 
 if __name__ == "__main__":
@@ -312,12 +318,14 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: steward_final_merge_acceptance.py /path/to/apollo-office")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    # Every scenario owns its temporary directory, HOME, DB, CLI and daemon
-    # (ephemeral port); its internal restart sequence remains serial. Use only
-    # two workers to bound CPU/memory contention on the existing runner.
+    # Split the long negative chain into two independent fixtures. Each
+    # retains its own positive merge control, DB, HOME, CLI and ephemeral
+    # daemon port. Start both longest groups first; restart sequences stay
+    # serial within a fixture. Keep the existing two-worker resource bound.
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
-            pool.submit(scenario, binary),
+            pool.submit(scenario, binary, negative_group="early"),
+            pool.submit(scenario, binary, negative_group="late"),
             pool.submit(scenario, binary, lost=True),
             pool.submit(scenario, binary, lost=True, revoke=True),
             pool.submit(scenario, binary, failure="receipt-failure"),
