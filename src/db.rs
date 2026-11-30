@@ -1881,6 +1881,9 @@ impl Db {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
+        if Self::remote_pr_operation_pending(&tx, repo, number)? {
+            return Ok(None);
+        }
         let changed=tx.execute("insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at)
             values(?,?,?,?,1,?+600000)
             on conflict(repo,num) do update set
@@ -1914,6 +1917,9 @@ impl Db {
             if !Self::review_base_matches(&tx, repo, number, base)? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+        }
+        if Self::remote_pr_operation_pending(&tx, repo, number)? {
+            return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
         Ok(Some(ReviewAttempt {

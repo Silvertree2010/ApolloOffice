@@ -293,6 +293,8 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
   - [#332 CI 46423952137](https://github.com/croquete1/ApolloOffice/actions/runs/46423952137/job/141866018064) verde, 15 marcadores: daemon isolado bloqueia merge com atualização pendente, preserva reserva/PR aberta/controlo positivo. Integrada em `4cd48c751d91bfa6cb3c2750bbbdd9fd4c0f0ba1`; pós-merge pendente. F03.1/2 continuam abertos.
 
+  - [#333 CI 46425670102](https://github.com/croquete1/ApolloOffice/actions/runs/46425670102/job/141871854633) verde: admissão de review/rebase bloqueada perante reserva remota, comentários preservados, recuperação após observação. Integrada em `49ab767624a5724d357df26ba6d15cfeca2ef681`; pós-merge pendente. F03.1/2 continuam abertos.
+
 ### F04 / P0 — SQLite
 - [ ] Result explícito em operações críticas, sem confundir erro com ausência de registos; migrações versionadas e transacionais.
 - [ ] Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.

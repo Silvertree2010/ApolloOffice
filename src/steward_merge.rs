@@ -568,6 +568,8 @@ fn reserve_branch_update(
         and (?3=0 or local_merge=1)
         and not exists(select 1 from jobs where repo=rp.full and pr=?4
           and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
+        and not exists(select 1 from watcher_retry where repo=rp.full and num=?4
+          and analysis_ticket is not null)
         and not exists(select 1 from kv where k in (
           'steward:merge_attempt:' || rp.full || '#' || ?4,
           'steward:merged:' || rp.full || '#' || ?4)))";
@@ -1409,7 +1411,9 @@ fn reserve_merge_attempt(
     let policy = "select exists(select 1 from rp where full=?1 and on_=1
         and auto_merge=1 and merge_activation=?2 and (?3=0 or local_merge=1)
         and not exists(select 1 from jobs where repo=rp.full and pr=?4
-          and kind in ('review','rebase','mergecheck') and st not in ('done','drop')))";
+          and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
+        and not exists(select 1 from watcher_retry where repo=rp.full and num=?4
+          and analysis_ticket is not null))";
     let authorized = || {
         tx.query_row(
             policy,
@@ -2347,6 +2351,40 @@ mod tests {
         release_unsent_merge_attempt(&db, &e, &ticket).unwrap();
         assert!(reserve(400_000).unwrap());
         assert!(merge().unwrap().is_none());
+    }
+
+    #[test]
+    fn live_review_analysis_and_remote_reservations_are_mutually_exclusive() {
+        let db = crate::db::Db::mem();
+        let e = sample_expected();
+        let repo = e.repo;
+        let number = e.number;
+        db.run(
+            "insert into rp(full,on_,auto_merge,local_merge) values(?,1,1,1)",
+            pa![repo.to_string()],
+        );
+        let data = json!({"watcher_head":e.head,"watcher_base_sha":e.base_sha});
+        db.run(
+            "insert into prs(repo,num,st,upd,d) values(?,?,'open','t',?)",
+            pa![repo.to_string(), number, data.to_string()],
+        );
+        let row = db.one("select merge_activation from rp", pa![]).unwrap();
+        let activation = row["merge_activation"].as_str().unwrap();
+        let target = (e.head, e.base_sha);
+        let claim = |at| db.claim_review_attempt_for_base(repo, number, "t", target, at);
+        let reserve = |at| reserve_branch_update(&db, repo, number, activation, true, target, at);
+        let merge = || reserve_merge_attempt(&db, &e, activation);
+        let ticket = claim(100).unwrap().unwrap();
+        assert!(!reserve(100).unwrap());
+        assert!(merge().unwrap().is_none());
+        drop(ticket);
+        let merge_ticket = merge().unwrap().unwrap();
+        assert!(claim(700_000).unwrap().is_none());
+        release_unsent_merge_attempt(&db, &e, &merge_ticket).unwrap();
+        assert!(reserve(700_000).unwrap());
+        assert!(claim(700_000).unwrap().is_none());
+        let retries = db.one("select attempts,next_attempt_at from watcher_retry", pa![]);
+        assert_eq!(retries.unwrap()["attempts"], 1);
     }
 
     #[test]
