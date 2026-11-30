@@ -976,6 +976,14 @@ fn same_update_target(before: &Value, after: &Value, repo: &str, base: &str, log
 }
 
 fn update_retry_deferred(previous: &Value, head: &str, base: &str, now: i64) -> bool {
+    // An unresolved remote effect is not an expiring cooldown. Preserve its
+    // receipt even if the requested target or authorization epoch changes.
+    if matches!(
+        previous["status"].as_str(),
+        Some("attempted" | "accepted" | "uncertain")
+    ) {
+        return true;
+    }
     previous["head"] == head
         && previous["base"] == base
         && previous["at"]
@@ -2672,7 +2680,7 @@ mod tests {
         }
         assert!(reserve(100).unwrap());
         assert!(!reserve(101).unwrap());
-        assert!(reserve(300_100).unwrap());
+        assert!(!reserve(300_100).unwrap());
         db.run("update rp set auto_merge=0", pa![]);
         db.run("update rp set auto_merge=1", pa![]);
         assert!(!reserve(600_100).unwrap());
@@ -2702,8 +2710,20 @@ mod tests {
         assert_eq!(uncertain["status"], "uncertain");
         assert_eq!(uncertain["at"], 100);
         assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, target, 101).unwrap());
-        assert!(reserve_branch_update(&db, "o/r", 1, activation, true, target, 300_100).unwrap());
-        let second = branch_update_reservation(activation, target, 300_100);
+        assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, target, 300_100).unwrap());
+        assert_eq!(db.kg(key), uncertain);
+        let next_head = "c".repeat(40);
+        let next_base = "d".repeat(40);
+        let next = (next_head.as_str(), next_base.as_str());
+        assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, next, 300_100).unwrap());
+        assert_eq!(db.kg(key), uncertain);
+        let mut observed = uncertain.clone();
+        observed["status"] = json!("observed");
+        observed["observed_head"] = json!(next_head);
+        observed["observed_at"] = json!(300_100);
+        assert!(replace_branch_update_record(&db, "o/r", 1, &uncertain, &observed).unwrap());
+        assert!(reserve_branch_update(&db, "o/r", 1, activation, true, next, 300_100).unwrap());
+        let second = branch_update_reservation(activation, next, 300_100);
         assert!(!record_branch_update_outcome(&db, "o/r", 1, &first, None).unwrap());
         assert_eq!(db.kg(key), second);
         assert!(record_branch_update_outcome(&db, "o/r", 1, &second, None).unwrap());
@@ -3138,8 +3158,9 @@ mod tests {
             db.ks(key, &legacy);
             assert_eq!(load_branch_update(&db, "o/r", 1).unwrap(), Some(legacy));
             assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, target, 101).unwrap());
-            assert!(
-                reserve_branch_update(&db, "o/r", 1, activation, true, target, 400_000).unwrap()
+            assert_eq!(
+                reserve_branch_update(&db, "o/r", 1, activation, true, target, 400_000).unwrap(),
+                status != "attempted"
             );
         }
     }
@@ -3151,6 +3172,11 @@ mod tests {
         assert!(!update_retry_deferred(&previous, "h2", "b1", 10_001));
         assert!(!update_retry_deferred(&previous, "h1", "b2", 10_001));
         assert!(!update_retry_deferred(&previous, "h1", "b1", 310_000));
+        for status in ["attempted", "accepted", "uncertain"] {
+            let pending = json!({"head":"h1","base":"b1","at":10_000,"status":status});
+            assert!(update_retry_deferred(&pending, "h1", "b1", 310_000));
+            assert!(update_retry_deferred(&pending, "h2", "b2", 310_000));
+        }
     }
 
     #[test]

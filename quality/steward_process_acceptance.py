@@ -327,6 +327,24 @@ def scenario(source_binary, submit=False):
             assert read_value(root, scan_error) is None
             assert read_value(root, "steward:o/r") is not None
             print("F04: daemon recovered after capacity fault with exactly one authorized PUT", flush=True)
+            # Age the unresolved reservation beyond the former five-minute
+            # retry window, while the remote PR still presents its old HEAD.
+            previous["at"] = 100
+            with closing(db_connection(root)) as db, db:
+                db.execute("update kv set v=? where k=?",
+                           (json.dumps(previous, separators=(",", ":"), sort_keys=True), KEY))
+            (root / "stage").write_text("aged-uncertain")
+            before = read_value(root, "steward:o/r")["at"]
+            with running(binary, root, env) as process:
+                wait_for(root, process, lambda: read_value(root, "steward:o/r")["at"] > before,
+                         "aged uncertain first scan")
+                first = read_value(root, "steward:o/r")["at"]
+                wait_for(root, process, lambda: read_value(root, "steward:o/r")["at"] > first,
+                         "aged uncertain second scan")
+            assert read_value(root, KEY) == previous
+            assert len(list(root.glob("*-mutation-*"))) == 1
+            assert not list(root.glob("*-unexpected-mutation-*"))
+            print("F03: expired backoff does not replay an uncertain branch update", flush=True)
             # The fake service exposes its new HEAD only after the first
             # process has stopped; the next daemon must reconcile, not PUT.
             rest["head"]["sha"] = HEAD
