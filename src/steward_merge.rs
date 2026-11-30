@@ -567,7 +567,10 @@ fn reserve_branch_update(
     let policy = "select exists(select 1 from rp where full=?1 and on_=1 and auto_merge=1 and merge_activation=?2
         and (?3=0 or local_merge=1)
         and not exists(select 1 from jobs where repo=rp.full and pr=?4
-          and kind in ('review','rebase','mergecheck') and st not in ('done','drop')))";
+          and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
+        and not exists(select 1 from kv where k in (
+          'steward:merge_attempt:' || rp.full || '#' || ?4,
+          'steward:merged:' || rp.full || '#' || ?4)))";
     let authorized: bool = tx.query_row(
         policy,
         rusqlite::params![repo, activation, local as i64, number],
@@ -853,6 +856,27 @@ fn load_branch_update(
         )
         .optional()?;
     raw.map(|value| decode_branch_update(&value)).transpose()
+}
+
+// A pending branch update and a final merge cannot both own the same PR.
+fn pending_branch_update(
+    tx: &rusqlite::Transaction<'_>,
+    repo: &str,
+    number: i64,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let key = format!("steward:update:{repo}#{number}");
+    let raw: Option<String> = tx
+        .query_row("select v from kv where k=?", [&key], |row| row.get(0))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let record = decode_branch_update(&raw)?;
+    Ok(matches!(
+        record["status"].as_str(),
+        Some("attempted" | "accepted" | "uncertain")
+    ))
 }
 
 // Capture the complete PR target, not only the HEAD returned before I/O.
@@ -1410,7 +1434,7 @@ fn reserve_merge_attempt(
         rusqlite::params![key, receipt_key, prefix, receipt_prefix],
         |row| row.get(0),
     )?;
-    if pending {
+    if pending || pending_branch_update(&tx, expected.repo, expected.number)? {
         return Ok(None);
     }
     if tx.execute(
@@ -1425,7 +1449,8 @@ fn reserve_merge_attempt(
         rusqlite::params![key, record],
         |row| row.get(0),
     )?;
-    if !exact || !authorized()? {
+    let branch_pending = pending_branch_update(&tx, expected.repo, expected.number)?;
+    if !exact || !authorized()? || branch_pending {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -2285,6 +2310,43 @@ mod tests {
         assert!(reserve_merge_attempt(&db, &other, activation)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn branch_update_and_merge_reservations_exclude_each_other() {
+        let db = crate::db::Db::mem();
+        let e = sample_expected();
+        db.run(
+            "insert into rp(full,on_,auto_merge,local_merge) values(?,1,1,1)",
+            pa![e.repo.to_string()],
+        );
+        let row = db.one("select merge_activation from rp", pa![]).unwrap();
+        let activation = row["merge_activation"].as_str().unwrap();
+        let target = (e.head, e.base_sha);
+        let repo = e.repo;
+        let number = e.number;
+        let reserve = |at| reserve_branch_update(&db, repo, number, activation, true, target, at);
+        let merge = || reserve_merge_attempt(&db, &e, activation);
+        let key = format!("steward:update:{}#{}", e.repo, e.number);
+        assert!(reserve(100).unwrap());
+        let previous = db.kg(&key);
+        assert!(merge().unwrap().is_none());
+        assert_eq!(db.kg(&key), previous);
+        db.ks(&key, &json!({"status":"corrupt"}));
+        assert!(merge().is_err());
+        db.ks(&key, &previous);
+        let mut observed = previous.clone();
+        observed["status"] = json!("observed");
+        observed["observed_head"] = json!("c".repeat(40));
+        observed["observed_at"] = json!(101);
+        let changed = replace_branch_update_record(&db, e.repo, e.number, &previous, &observed);
+        assert!(changed.unwrap());
+        let ticket = merge().unwrap().unwrap();
+        assert!(!reserve(400_000).unwrap());
+        assert_eq!(db.kg(&key), observed);
+        release_unsent_merge_attempt(&db, &e, &ticket).unwrap();
+        assert!(reserve(400_000).unwrap());
+        assert!(merge().unwrap().is_none());
     }
 
     #[test]
