@@ -6047,6 +6047,23 @@ fn record_ci_admission(
     {
         return Ok(false);
     }
+    // Previously queued or recovered jobs must not bypass PR operation fences.
+    // Read the PR identity and recheck it after writing the admission receipt.
+    let number: Option<i64> = tx.query_row(
+        "select pr from jobs where id=?",
+        [id],
+        |row| row.get(0),
+    )?;
+    let pr_operation = matches!(kind.as_str(), "review" | "rebase" | "mergecheck");
+    let blocked = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<bool> {
+        match (pr_operation, number) {
+            (true, Some(number)) => crate::db::Db::pr_operation_blocks_job(tx, repo, number),
+            _ => Ok(false),
+        }
+    };
+    if blocked(&tx)? {
+        return Ok(false);
+    }
     let reserved = json!(reserved).to_string();
     let day_start = crate::db::day0();
     let quota = if !pinned && kind == "fix" {
@@ -6093,15 +6110,16 @@ fn record_ci_admission(
              join job_schedule s on s.job=j.id
              where j.id=?1 and j.repo=?2 and j.st=?3 and j.kind=?4 and j.d=?5
              and coalesce(rp.on_=1,0)=?6 and coalesce(rp.hunt=1,0)=?7 and rp.ci is ?8
+             and j.pr is ?10
              and s.admitted_at=?9 and s.retry_after=0 and s.retry_reason=''
              and not exists(select 1 from job_dependencies dep
                where dep.job=j.id and not exists(select 1 from jobs prior join prs p
                  on p.repo=prior.repo and p.num=prior.pr
                  where prior.id=dep.prerequisite and prior.st='done' and p.st='merged')))",
-            rusqlite::params![id,repo,state,kind,raw,enabled,hunt,ci,at],
+            rusqlite::params![id,repo,state,kind,raw,enabled,hunt,ci,at,number],
             |row| row.get(0),
         )?;
-        if !retained || !not_cancelled(&tx)? || (!pinned && ci_marker_rows(&tx, repo, suffix)? != rows) {
+        if !retained || blocked(&tx)? || !not_cancelled(&tx)? || (!pinned && ci_marker_rows(&tx, repo, suffix)? != rows) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if let Some(snapshot) = quota {

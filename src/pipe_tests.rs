@@ -413,6 +413,53 @@ mod t {
     }
 
     #[test]
+    fn final_admission_rejects_pending_pr_operations_and_rolls_back_receipt() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+        db.run(
+            "insert into jobs(id,repo,kind,st,pr,d) values(1,'o/r','review','ready',1,'{}')",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, std::env::temp_dir(), 1, "x".into(),
+        ));
+        let reserved = std::cell::Cell::new(0);
+        let admit = || record_ci_admission(&a, "o/r", "", 1, &[], || {
+            reserved.set(reserved.get() + 1);
+        });
+        let key = "steward:update:o/r#1";
+        let pending = json!({
+            "head":"a".repeat(40),"base":"b".repeat(40),"at":100,"status":"uncertain",
+            "merge_activation":"a".repeat(32)
+        });
+        a.db.ks(key, &pending);
+        assert!(!admit().unwrap());
+        assert_eq!(a.db.kg(key), pending);
+        a.db.ks(key, &json!({}));
+        assert!(admit().is_err());
+        a.db.run("delete from kv where k=?", pa![key.to_string()]);
+        for key in ["steward:merge_attempt:o/r#1", "steward:merged:o/r#1"] {
+            a.db.ks(key, &json!({}));
+            assert!(!admit().unwrap());
+            a.db.run("delete from kv where k=?", pa![key.to_string()]);
+        }
+        for fault in [
+            "create trigger admission_fault after insert on job_schedule begin insert into kv(k,v) values('steward:merge_attempt:o/r#1','{}'); end;",
+            "create trigger admission_fault after insert on job_schedule begin update jobs set pr=2 where id=new.job; end;",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(admit().is_err());
+            assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
+            assert_eq!(a.db.n("select pr from jobs where id=1", pa![]), 1);
+            assert!(a.db.kg("steward:merge_attempt:o/r#1").is_null());
+            a.db.run("drop trigger admission_fault", pa![]);
+        }
+        assert_eq!(reserved.get(), 0);
+        assert!(admit().unwrap());
+        assert_eq!(reserved.get(), 1);
+    }
+
+    #[test]
     fn final_admission_enforces_current_pr_caps_and_pending_lane_reservations() {
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1),('other','fixture-other',1,0,1)",pa![]);
