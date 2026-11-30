@@ -1219,15 +1219,7 @@ fn admit_recheck(
         rusqlite::params![repo, number, head, base, activation],
         |row| row.get(0),
     )?;
-    let blocked = || -> rusqlite::Result<bool> {
-        let analysis: bool = tx.query_row(
-            "select exists(select 1 from watcher_retry where repo=? and num=?
-             and analysis_ticket is not null)",
-            rusqlite::params![repo, number],
-            |row| row.get(0),
-        )?;
-        Ok(analysis || crate::db::Db::remote_pr_operation_pending(&tx, repo, number)?)
-    };
+    let blocked = || crate::db::Db::pr_operation_blocks_job(&tx, repo, number);
     if !eligible || blocked()? {
         return Ok(false);
     }

@@ -220,7 +220,8 @@ fn admit_review(
         rusqlite::params![repo, number, format!("steward:{repo}"), head, key, since, activation, updated, base_sha, base_ref],
         |row| row.get(0),
     )?;
-    if !eligible {
+    let blocked = || crate::db::Db::pr_operation_blocks_job(&tx, repo, number);
+    if !eligible || blocked()? {
         return Ok(false);
     }
     let at = now();
@@ -263,7 +264,7 @@ fn admit_review(
         rusqlite::params![job, repo, number, title, url, why, data, at, key, receipt, activation, updated, head, base_sha, base_ref, format!("steward:{repo}")],
         |row| row.get(0),
     )?;
-    if recorded != 1 || !retained {
+    if recorded != 1 || !retained || blocked()? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -758,6 +759,33 @@ mod tests {
         body["steward_activation"] = db.one("select steward_activation from rp", vec![]).unwrap()
             ["steward_activation"]
             .clone();
+        let pending = json!({
+            "head":head,"base":base,"at":100,"status":"uncertain",
+            "merge_activation":"a".repeat(32)
+        });
+        let update_key = "steward:update:o/r#1";
+        db.ks(update_key, &pending);
+        assert!(!admit(&body).unwrap());
+        assert_eq!(db.kg(update_key), pending);
+        db.ks(update_key, &json!({}));
+        assert!(admit(&body).is_err());
+        db.run("delete from kv where k=?", pa![update_key.to_string()]);
+        for key in ["steward:merge_attempt:o/r#1", "steward:merged:o/r#1"] {
+            db.ks(key, &json!({}));
+            assert!(!admit(&body).unwrap());
+            db.run("delete from kv where k=?", pa![key.to_string()]);
+        }
+        let target = (head, base.as_str());
+        let ticket = db
+            .claim_review_attempt_for_base(repo, 1, updated, target, 100)
+            .unwrap()
+            .unwrap();
+        assert!(!admit(&body).unwrap());
+        drop(ticket);
+        assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
+        assert!(db
+            .kg(&format!("steward:repair:{repo}#1:{head}:91"))
+            .is_null());
         db.0.lock().unwrap().execute_batch("create trigger fail_repair_ledger before insert on kv begin select raise(abort,'ledger failure'); end;").unwrap();
         assert!(admit(&body).is_err());
         assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
@@ -773,6 +801,8 @@ mod tests {
             "create trigger repair_fault after insert on kv begin delete from jobs; end;",
             "create trigger repair_fault after insert on kv begin update rp set steward_repair=0; end;",
             "create trigger repair_fault after insert on kv begin update prs set d=json_set(d,'$.watcher_base_sha','changed'); end;",
+            "create trigger repair_fault after insert on jobs begin update watcher_retry set analysis_ticket='live'; end;",
+            "create trigger repair_fault after insert on jobs begin insert into kv(k,v) values('steward:merge_attempt:' || new.repo || '#' || new.pr,'{}'); end;",
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
             assert!(admit(&body).is_err());

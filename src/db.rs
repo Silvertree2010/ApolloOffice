@@ -2373,6 +2373,22 @@ impl Db {
         Ok(merge || crate::steward_merge::pending_branch_update(tx, repo, number)?)
     }
 
+    // Independent job admission must also respect a live provider analysis.
+    // Review admission from the owner of that analysis uses its exact ticket.
+    pub(crate) fn pr_operation_blocks_job(
+        tx: &rusqlite::Transaction<'_>,
+        repo: &str,
+        number: i64,
+    ) -> rusqlite::Result<bool> {
+        let analysis: bool = tx.query_row(
+            "select exists(select 1 from watcher_retry where repo=? and num=?
+             and analysis_ticket is not null)",
+            rusqlite::params![repo, number],
+            |row| row.get(0),
+        )?;
+        Ok(analysis || Self::remote_pr_operation_pending(tx, repo, number)?)
+    }
+
     /// Admit a Watcher rebase only against the observed open PR, and serialize
     /// admission with review and mergecheck jobs in the same SQLite transaction.
     pub fn queue_watcher_rebase(
@@ -2391,7 +2407,7 @@ impl Db {
         let active:bool=tx.query_row(
             "select exists(select 1 from jobs where repo=? and pr=? and ((kind in ('review','rebase','mergecheck') and st not in ('done','drop')) or (kind='rebase' and t1>?)))",
             rusqlite::params![repo,number,now()-86_400_000],|r|r.get(0))?;
-        if active || Self::remote_pr_operation_pending(&tx, repo, number)? {
+        if active || Self::pr_operation_blocks_job(&tx, repo, number)? {
             return Ok(false);
         }
         let title = request["title"]
@@ -2466,7 +2482,7 @@ impl Db {
             rusqlite::params![job, repo, number, title, url, why, encoded, t],
             |row| row.get(0),
         )?;
-        let pending = Self::remote_pr_operation_pending(&tx, repo, number)?;
+        let pending = Self::pr_operation_blocks_job(&tx, repo, number)?;
         if !persisted || !current()? || pending {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -6152,7 +6168,17 @@ mod watcher_storage_failure_tests {
             vec![],
         );
         let request = rebase_request(&db);
+        let base = "b".repeat(40);
+        let ticket = db
+            .claim_review_attempt_for_base("o/r", 1, "t", (HEAD, &base), 100)
+            .unwrap()
+            .unwrap();
+        assert!(!db
+            .queue_watcher_rebase("o/r", 1, "t", HEAD, &request)
+            .unwrap());
+        drop(ticket);
         for fault in [
+            "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin update watcher_retry set analysis_ticket='live'; end;",
             "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin update jobs set d='{}' where id=new.id; end;",
             "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin update jobs set st='drop' where id=new.id; end;",
             "create trigger mutate_rebase after insert on jobs when new.kind='rebase' begin delete from jobs where id=new.id; end;",
