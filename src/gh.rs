@@ -168,29 +168,64 @@ pub async fn meta(a: &App, r: &str) -> Result<Value, String> {
     Ok(o)
 }
 
+// Validate the first inventory before spending another paginated request.
+// A successful observation still requires two complete, equal inventories.
+async fn stable_inventory_with<T, F, Fut>(
+    endpoint: String,
+    mut fetch: F,
+    normalize: impl Fn(Vec<Value>) -> Result<T, String>,
+    drift: &str,
+) -> Result<T, String>
+where
+    T: PartialEq,
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    let before = normalize(fetch(endpoint.clone()).await?)?;
+    let after = normalize(fetch(endpoint).await?)?;
+    compare_inventory(before, after, drift)
+}
+
+fn compare_inventory<T: PartialEq>(before: T, after: T, drift: &str) -> Result<T, String> {
+    if before != after {
+        return Err(drift.into());
+    }
+    Ok(after)
+}
+
 /// Fetch the complete open issue listing, excluding pull requests returned by REST.
 /// A second inventory detects changes that could otherwise remove a live issue.
 pub async fn open_issues(repo: &str) -> Result<Vec<Value>, String> {
     let endpoint =
         format!("repos/{repo}/issues?state=open&sort=created&direction=asc&per_page=100");
-    reconcile_open_issues(apip(&endpoint).await?, apip(&endpoint).await?)
+    stable_inventory_with(
+        endpoint,
+        |endpoint| async move { apip(&endpoint).await },
+        normalize_open_issues,
+        "Open issue inventory changed during scan; retry before reconciliation",
+    )
+    .await
 }
 
+#[cfg(test)]
 fn reconcile_open_issues(before: Vec<Value>, after: Vec<Value>) -> Result<Vec<Value>, String> {
-    let mut before = normalize_open_issues(before)?;
-    let mut after = normalize_open_issues(after)?;
-    before.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
-    after.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
-    if before != after {
-        return Err("Open issue inventory changed during scan; retry before reconciliation".into());
-    }
-    Ok(after)
+    compare_inventory(
+        normalize_open_issues(before)?,
+        normalize_open_issues(after)?,
+        "Open issue inventory changed during scan; retry before reconciliation",
+    )
 }
 
 /// Complete timestamp inventory for the Watcher's polling optimization.
 pub async fn open_pr_updates(repo: &str) -> Result<std::collections::HashMap<i64, String>, String> {
     let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
-    reconcile_open_pr_updates(apip(&endpoint).await?, apip(&endpoint).await?)
+    stable_inventory_with(
+        endpoint,
+        |endpoint| async move { apip(&endpoint).await },
+        normalize_open_pr_updates,
+        "Open PR timestamp inventory changed during scan",
+    )
+    .await
 }
 
 fn normalize_open_pr_updates(
@@ -215,16 +250,16 @@ fn normalize_open_pr_updates(
     Ok(updates)
 }
 
+#[cfg(test)]
 fn reconcile_open_pr_updates(
     before: Vec<Value>,
     after: Vec<Value>,
 ) -> Result<std::collections::HashMap<i64, String>, String> {
-    let before = normalize_open_pr_updates(before)?;
-    let after = normalize_open_pr_updates(after)?;
-    if before != after {
-        return Err("Open PR timestamp inventory changed during scan".into());
-    }
-    Ok(after)
+    compare_inventory(
+        normalize_open_pr_updates(before)?,
+        normalize_open_pr_updates(after)?,
+        "Open PR timestamp inventory changed during scan",
+    )
 }
 
 /// Complete lightweight inventory for Hunter. Do not use capped CLI lists.
@@ -234,30 +269,32 @@ pub async fn open_pr_summaries(repo: &str) -> Result<Vec<Value>, String> {
 
 pub(crate) async fn open_pr_summaries_with<F, Fut>(
     repo: &str,
-    mut fetch: F,
+    fetch: F,
 ) -> Result<Vec<Value>, String>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
     let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
-    let before = fetch(endpoint.clone()).await?;
-    let after = fetch(endpoint).await?;
-    reconcile_open_pr_summaries(before, after)
+    stable_inventory_with(
+        endpoint,
+        fetch,
+        normalize_open_pr_summaries,
+        "PR summary inventory changed during scan",
+    )
+    .await
 }
 
+#[cfg(test)]
 fn reconcile_open_pr_summaries(
     before: Vec<Value>,
     after: Vec<Value>,
 ) -> Result<Vec<Value>, String> {
-    let mut before = normalize_open_pr_summaries(before)?;
-    let mut after = normalize_open_pr_summaries(after)?;
-    before.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
-    after.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
-    if before != after {
-        return Err("PR summary inventory changed during scan".into());
-    }
-    Ok(after)
+    compare_inventory(
+        normalize_open_pr_summaries(before)?,
+        normalize_open_pr_summaries(after)?,
+        "PR summary inventory changed during scan",
+    )
 }
 
 fn normalize_open_pr_summaries(rows: Vec<Value>) -> Result<Vec<Value>, String> {
@@ -281,6 +318,7 @@ fn normalize_open_pr_summaries(rows: Vec<Value>) -> Result<Vec<Value>, String> {
         }
         summaries.push(json!({"number":number,"title":row["title"],"body":row["body"]}));
     }
+    summaries.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
     Ok(summaries)
 }
 
@@ -330,6 +368,7 @@ fn normalize_open_issues(rows: Vec<Value>) -> Result<Vec<Value>, String> {
             "labels":row["labels"],"assignees":row["assignees"],"url":row["html_url"]
         }));
     }
+    issues.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
     Ok(issues)
 }
 
@@ -341,6 +380,65 @@ mod issue_listing_tests {
         json!({"number":number,"state":"open","title":"Bug","body":null,"html_url":format!("https://github.com/o/r/issues/{number}"),
             "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z",
             "labels":[],"assignees":[],"user":{"login":"reporter"}})
+    }
+
+    #[tokio::test]
+    async fn malformed_first_inventory_does_not_fetch_second() {
+        async fn check<T: PartialEq + std::fmt::Debug>(
+            normalize: impl Fn(Vec<Value>) -> Result<T, String>,
+            valid: Value,
+        ) {
+            let mut calls = 0;
+            let result = stable_inventory_with(
+                "fixture".into(),
+                |_| {
+                    calls += 1;
+                    std::future::ready(Ok(vec![valid.clone(), valid.clone()]))
+                },
+                &normalize,
+                "drift",
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+
+            let mut calls = 0;
+            let result = stable_inventory_with(
+                "fixture".into(),
+                |_| {
+                    calls += 1;
+                    std::future::ready(Ok(vec![valid.clone()]))
+                },
+                &normalize,
+                "drift",
+            )
+            .await;
+            assert!(result.is_ok());
+            assert_eq!(calls, 2);
+
+            let mut calls = 0;
+            let result = stable_inventory_with(
+                "fixture".into(),
+                |_| {
+                    calls += 1;
+                    let rows = if calls == 1 {
+                        vec![valid.clone()]
+                    } else {
+                        vec![]
+                    };
+                    std::future::ready(Ok(rows))
+                },
+                &normalize,
+                "drift",
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), "drift");
+            assert_eq!(calls, 2);
+        }
+
+        check(normalize_open_issues, issue(1)).await;
+        check(normalize_open_pr_updates, issue(1)).await;
+        check(normalize_open_pr_summaries, issue(1)).await;
     }
 
     #[test]

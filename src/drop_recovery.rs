@@ -763,21 +763,22 @@ mod tests {
         drift[1000]["body"] = json!("Changed");
         let mut missing = row(123);
         missing.as_object_mut().unwrap().remove("body");
-        for (before, after, expected) in [
-            (vec![Value::Null], Ok(valid.clone()), false),
-            (vec![missing], Ok(valid.clone()), false),
-            (vec![row(0)], Ok(valid.clone()), false),
-            (vec![row(123), row(123)], Ok(valid.clone()), false),
-            (large.clone(), Ok(drift), false),
-            (large.clone(), Err("last page failed".to_string()), false),
-            (related.clone(), Ok(related), false),
-            (large.clone(), Ok(large), true),
+        for (before, after, expected, expected_reads) in [
+            (vec![Value::Null], Ok(valid.clone()), false, 1),
+            (vec![missing], Ok(valid.clone()), false, 1),
+            (vec![row(0)], Ok(valid.clone()), false, 1),
+            (vec![row(123), row(123)], Ok(valid.clone()), false, 1),
+            (large.clone(), Ok(drift), false, 2),
+            (large.clone(), Err("last page failed".to_string()), false, 2),
+            (related.clone(), Ok(related), false, 2),
+            (large.clone(), Ok(large), true, 2),
             (
                 vec![json!({"number":123,"state":"open","title":"Unrelated","body":null})],
                 Ok(vec![
                     json!({"number":123,"state":"open","title":"Unrelated","body":null}),
                 ]),
                 true,
+                2,
             ),
         ] {
             let a = setup();
@@ -809,7 +810,7 @@ mod tests {
             };
             let result = retry_manual_with(&a, id, remote, inventory).await;
             let job = a.db.jg(id).unwrap();
-            assert_eq!(reads.get(), 2);
+            assert_eq!(reads.get(), expected_reads);
             if expected {
                 assert_eq!(result, Ok(true));
                 assert_eq!(calls, 2);

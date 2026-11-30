@@ -514,7 +514,13 @@ def scout_pagination_scenario(source_binary):
                         log = (root / "process.log").read_text(errors="replace")
                         raise AssertionError(f"Scout {phase}: {scan}; log tail: {log[-4000:]}")
                     time.sleep(0.1)
-            assert len(list(root.glob(f"scout-{phase}-scan-*"))) >= 2, phase
+            scans = len(list(root.glob(f"scout-{phase}-scan-*")))
+            if phase == "missing-body":
+                # Both reads used to be unconditional. A malformed first
+                # inventory must now stop before the second remote scan.
+                assert scans == 1, (phase, scans)
+            else:
+                assert scans >= 2, (phase, scans)
             assert not list(root.glob(f"scout-{phase}-mutation-*")), phase
             with closing(db_connection(root)) as db:
                 opened = db.execute("select num from github_issues where repo='o/r' and is_open=1 order by num").fetchall()
