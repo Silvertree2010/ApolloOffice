@@ -2291,31 +2291,15 @@ async fn watch_pr(
                     .collect::<Vec<_>>()
                     .join("\n\n")
             );
-            let mut o = Ask::new("watcher", a.md("watcher"), P("watcher"), pr);
-            o.repo = Some(r.clone());
-            o.ef = Some("low");
-            let (_, js) = ask(a, o).await?;
-            if !js["act"].is_boolean() {
-                return Err(X::E("Watcher gave no readable action verdict".into()));
-            }
+            let decision = crate::steward::decide_comment_review(a, &r, pr, ma, me).await?;
             let by = okc
                 .iter()
                 .filter_map(|c| c["by"].as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let act = js["act"].as_bool().unwrap_or(false);
-            if ma {
-                let reply = js["reply"].as_str().unwrap_or("").trim();
-                if !reply.is_empty() {
-                    outbound = json!({"author":me,"body":crate::sh::head(reply,1500)});
-                }
-            }
-            if act && ma {
-                let ch = js["change"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| X::E("missing requested change".into()))?
-                    .to_string();
+            let act = decision.action_requested;
+            outbound = decision.reply;
+            if let Some(ch) = decision.change {
                 let data = json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "test_cmd": p["d"]["test_cmd"],"source_head":source_head});
                 recheck_review_evidence(&r, n, me, &v, &observed_comments, &cr).await?;
                 let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
@@ -2354,7 +2338,7 @@ async fn watch_pr(
                     "Change requested",
                     &format!(
                         "{tag} ({by}): {ch}\n\nDraft reply:\n{}\n{}",
-                        js["draft"].as_str().unwrap_or("-"),
+                        decision.draft.as_str().unwrap_or("-"),
                         v["url"].as_str().unwrap_or("")
                     ),
                     4,
@@ -2380,7 +2364,7 @@ async fn watch_pr(
                             okc.last().and_then(|c| c["t"].as_str()).unwrap_or(""),
                             600
                         ),
-                        js["draft"].as_str().unwrap_or("-"),
+                        decision.draft.as_str().unwrap_or("-"),
                         v["url"].as_str().unwrap_or("")
                     ),
                     3,

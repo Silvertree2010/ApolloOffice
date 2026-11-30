@@ -379,6 +379,65 @@ pub fn assess(prs: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+// The Steward interprets the review verdict. Keep the existing Watcher
+// provider role and maintainer authorization; neither a provider verdict
+// nor an unprivileged comment can independently authorize a repair.
+pub(crate) struct CommentReviewDecision {
+    pub(crate) action_requested: bool,
+    pub(crate) change: Option<String>,
+    pub(crate) reply: Value,
+    pub(crate) draft: Value,
+}
+
+fn comment_review_decision(
+    verdict: &Value,
+    maintainer: bool,
+    author: &str,
+) -> crate::app::R<CommentReviewDecision> {
+    use crate::app::X;
+    let action_requested = verdict["act"]
+        .as_bool()
+        .ok_or_else(|| X::E("Watcher gave no readable action verdict".into()))?;
+    let change = if action_requested && maintainer {
+        Some(
+            verdict["change"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| X::E("missing requested change".into()))?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let reply = verdict["reply"].as_str().unwrap_or("").trim();
+    let reply = if maintainer && !reply.is_empty() {
+        json!({"author":author,"body":crate::sh::head(reply,1500)})
+    } else {
+        Value::Null
+    };
+    Ok(CommentReviewDecision {
+        action_requested,
+        change,
+        reply,
+        draft: verdict["draft"].clone(),
+    })
+}
+
+pub(crate) async fn decide_comment_review(
+    a: &Ax,
+    repo: &str,
+    prompt: String,
+    maintainer: bool,
+    author: &str,
+) -> crate::app::R<CommentReviewDecision> {
+    use crate::ai::{ask, p, Ask};
+    let mut request = Ask::new("watcher", a.md("watcher"), p("watcher"), prompt);
+    request.repo = Some(repo.to_string());
+    request.ef = Some("low");
+    let (_, verdict) = ask(a, request).await?;
+    comment_review_decision(&verdict, maintainer, author)
+}
+
 // Retain the legacy permission: only a locally tracked open PR whose
 // source branch belongs to the authenticated user. Do not require the
 // newer auto-merge or repair opt-in for this existing conflict workflow.
@@ -692,6 +751,26 @@ pub async fn run(a: Ax) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_review_decision_preserves_maintainer_boundary() {
+        let verdict = json!({"act":true,"change":"fix","reply":"reply","draft":"draft"});
+        let decision = comment_review_decision(&verdict, false, "owner").unwrap();
+        assert!(decision.action_requested);
+        assert!(decision.change.is_none());
+        assert!(decision.reply.is_null());
+        let decision = comment_review_decision(&verdict, true, "owner").unwrap();
+        assert_eq!(decision.change.as_deref(), Some("fix"));
+        assert_eq!(decision.reply, json!({"author":"owner","body":"reply"}));
+        assert_eq!(decision.draft, "draft");
+        assert!(comment_review_decision(&json!({"act":"true"}), true, "owner").is_err());
+        assert!(comment_review_decision(&json!({"act":true}), true, "owner").is_err());
+        let negative = json!({"act":false,"change":"ignored","reply":"ack"});
+        let decision = comment_review_decision(&negative, true, "owner").unwrap();
+        assert!(!decision.action_requested);
+        assert!(decision.change.is_none());
+        assert_eq!(decision.reply["body"], "ack");
+    }
 
     #[tokio::test]
     async fn validacao_concluida_acorda_steward_sem_esperar_cinco_minutos() {

@@ -305,7 +305,7 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
   - [#337 CI corrigido 46464284837](https://github.com/croquete1/ApolloOffice/actions/runs/46464284837/job/142008583151) verde: admissão final bloqueia reservas incompatíveis, rejeita alteração da identidade PR e faz rollback do recibo. Integrada em `23dfa8d8e3d36cf7526680e0e6d2004f77a4adbc`; pós-merge pendente. F03.1/2 continuam abertos.
 
-  - #337 pós-merge 46491155268 verde. #339 CI 46491435068 Windows verde, Ubuntu Rustfmt falhou antes de compilação; aplicar diff oficial e repetir CI. F03 permanece aberto.
+  - #337 pós-merge 46491155268 verde. [#339](https://github.com/croquete1/ApolloOffice/pull/339) [CI final 46494728501](https://github.com/croquete1/ApolloOffice/actions/runs/46494728501) verde Ubuntu/Windows (572/525 Rust aprovados, 6/1 ignorados). Daemon comprova bloqueio antecipado de review/rebase/mergecheck sem fornecedor, consumo de retry, ack ou POST; conflito injetado durante análise preserva gate tardio, recuperação e replay. Integrada em `e2be5143a7ff2f409ed7a4a14ec7e380f8ee1e2f`; [pós-merge 46496812873](https://github.com/croquete1/ApolloOffice/actions/runs/46496812873) em fila na observação. #338 pós-merge 46492741272 verde. #340 CI anterior 46493057887 verde, nova base por validar; F03.1/2 continuam abertos. Sem revisão externa independente.
 
 ### F04 / P0 — SQLite
 - [ ] Result explícito em operações críticas, sem confundir erro com ausência de registos; migrações versionadas e transacionais.
