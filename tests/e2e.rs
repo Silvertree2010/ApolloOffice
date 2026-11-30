@@ -108,7 +108,23 @@ async fn private_repo() {
     full_run(true).await;
 }
 
+// Write directly to stderr so successful libtest cases emit measurements
+// without disabling capture for every test or exposing fixture diagnostics.
+fn e2e_timing(case: &str, stage: &str, started: Instant) -> Instant {
+    use std::io::Write as _;
+    let now = Instant::now();
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "CI E2E timing case={case} stage={stage} elapsed_ms={}",
+        now.duration_since(started).as_millis()
+    );
+    now
+}
+
 async fn full_run(pv: bool) {
+    let case = if pv { "private" } else { "public" };
+    let total = Instant::now();
+    let phase = total;
     let t =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{}-{pv}", std::process::id()));
     let _ = std::fs::remove_dir_all(&t);
@@ -170,6 +186,7 @@ async fn full_run(pv: bool) {
         .stderr(Stdio::null())
         .spawn()
         .unwrap());
+    let phase = e2e_timing(case, "fixture_setup", phase);
     let o = format!("http://127.0.0.1:{port}");
     let c = reqwest::Client::builder()
         // All fixture HTTP requests are loopback; never use a host proxy.
@@ -288,6 +305,7 @@ async fn full_run(pv: bool) {
             .as_u16(),
         403
     );
+    let phase = e2e_timing(case, "readiness_auth", phase);
     let h = post(
         "/api/host",
         json!({"op": "set", "id": "local", "dk": false}),
@@ -307,6 +325,7 @@ async fn full_run(pv: bool) {
         json!({"op": "set", "full": "o/r", "ci": "bash t/run.sh", "hunt": false}),
     )
     .await;
+    let phase = e2e_timing(case, "registration", phase);
     let t0 = Instant::now();
     let jid = loop {
         let s = get("/api/state").await;
@@ -350,6 +369,7 @@ async fn full_run(pv: bool) {
         "{}",
         j["df"]
     );
+    let phase = e2e_timing(case, "pipeline_to_approval", phase);
     let r = post(
         "/api/act",
         json!({"a": "approve", "id": jid, "pt": "Make add sum its arguments"}),
@@ -374,6 +394,7 @@ async fn full_run(pv: bool) {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    let phase = e2e_timing(case, "submission_and_recovery", phase);
     let ps: Value =
         serde_json::from_str(&std::fs::read_to_string(fk.join("prs.json")).unwrap()).unwrap();
     assert_eq!(ps.as_array().unwrap().len(), 1);
@@ -456,4 +477,6 @@ async fn full_run(pv: bool) {
     assert!(String::from_utf8_lossy(&o.stdout).contains("$1 + $2"));
     let s = get("/api/state").await;
     assert_eq!(s["pr"][0]["num"], 100);
+    e2e_timing(case, "verification", phase);
+    e2e_timing(case, "total", total);
 }
