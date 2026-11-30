@@ -3,6 +3,7 @@
 Run the built Linux binary in a disposable network namespace without credentials.
 The fake GitHub CLI models the external side effect, not the Watcher logic.
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
@@ -541,8 +542,16 @@ if __name__ == "__main__":
     isolated_network()
     if len(sys.argv) != 2:
         raise SystemExit("usage: watcher_process_acceptance.py /path/to/apollo-office")
-    for accepted in (True, False):
-        scenario(Path(sys.argv[1]).resolve(strict=True), accepted)
-    scenario(Path(sys.argv[1]).resolve(strict=True), True, cursor_restart=True)
-    pagination_scenario(Path(sys.argv[1]).resolve(strict=True))
-    scout_pagination_scenario(Path(sys.argv[1]).resolve(strict=True))
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    # Each case owns its temporary HOME, database, fake CLI and process group.
+    # Keep the restart sequence inside each case serial.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(scenario, binary, True),
+            pool.submit(scenario, binary, False),
+            pool.submit(scenario, binary, True, cursor_restart=True),
+            pool.submit(pagination_scenario, binary),
+            pool.submit(scout_pagination_scenario, binary),
+        ]
+        for future in futures:
+            future.result()
