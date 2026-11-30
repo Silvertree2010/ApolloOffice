@@ -1786,7 +1786,7 @@ fn same_comment_inventory(before: &[Value], after: &[Value]) -> bool {
     }
 }
 
-async fn recheck_review_evidence(
+pub(crate) async fn recheck_review_evidence(
     repo: &str,
     number: i64,
     me: &str,
@@ -2301,21 +2301,25 @@ async fn watch_pr(
             outbound = decision.reply;
             if let Some(ch) = decision.change {
                 let data = json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "test_cmd": p["d"]["test_cmd"],"source_head":source_head});
-                recheck_review_evidence(&r, n, me, &v, &observed_comments, &cr).await?;
                 let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
-                if !a
-                    .db
-                    .queue_review_with_attempt(
-                        &r,
-                        n,
-                        &up,
-                        &ack_ids,
-                        &request,
-                        attempt
-                            .as_ref()
-                            .ok_or_else(|| X::E("Missing review attempt".into()))?,
-                    )
-                    .map_err(|e| X::E(e.to_string()))?
+                if !crate::steward::admit_comment_review(
+                    a,
+                    crate::steward::CommentReviewEvidence {
+                        repo: &r,
+                        number: n,
+                        updated: &up,
+                        login: me,
+                        original: &v,
+                        comments: &observed_comments,
+                        authorized_review_ids: &cr,
+                    },
+                    &ack_ids,
+                    &request,
+                    attempt
+                        .as_ref()
+                        .ok_or_else(|| X::E("Missing review attempt".into()))?,
+                )
+                .await?
                 {
                     a.say(
                         "watcher",

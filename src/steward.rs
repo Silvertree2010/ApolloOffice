@@ -438,6 +438,45 @@ pub(crate) async fn decide_comment_review(
     comment_review_decision(&verdict, maintainer, author)
 }
 
+// Keep the remote evidence refresh and the transactional admission together.
+// Watcher supplies observations; Steward owns the final review admission.
+pub(crate) struct CommentReviewEvidence<'a> {
+    pub(crate) repo: &'a str,
+    pub(crate) number: i64,
+    pub(crate) updated: &'a str,
+    pub(crate) login: &'a str,
+    pub(crate) original: &'a Value,
+    pub(crate) comments: &'a [Value],
+    pub(crate) authorized_review_ids: &'a [String],
+}
+
+pub(crate) async fn admit_comment_review(
+    a: &Ax,
+    evidence: CommentReviewEvidence<'_>,
+    ids: &[String],
+    request: &Value,
+    attempt: &crate::db::ReviewAttempt,
+) -> crate::app::R<bool> {
+    crate::wk::recheck_review_evidence(
+        evidence.repo,
+        evidence.number,
+        evidence.login,
+        evidence.original,
+        evidence.comments,
+        evidence.authorized_review_ids,
+    )
+    .await?;
+    a.db.queue_review_with_attempt(
+        evidence.repo,
+        evidence.number,
+        evidence.updated,
+        ids,
+        request,
+        attempt,
+    )
+    .map_err(|error| crate::app::X::E(error.to_string()))
+}
+
 // Retain the legacy permission: only a locally tracked open PR whose
 // source branch belongs to the authenticated user. Do not require the
 // newer auto-merge or repair opt-in for this existing conflict workflow.
