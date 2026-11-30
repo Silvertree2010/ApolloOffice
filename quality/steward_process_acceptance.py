@@ -65,7 +65,12 @@ def fake_gh():
         record("unexpected-mutation")
         return 98
     if args == ["api", "repos/o/r/pulls/1"]:
-        return out(fixture["rest"])
+        detail = fixture["rest"]
+        if stage == "foreign-author":
+            detail["user"] = {"login": "other-maintainer"}
+        elif stage == "foreign-head":
+            detail["head"]["repo"]["full_name"] = "other-maintainer/r"
+        return out(detail)
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&"):
         record("inventory")
         if stage == "inventory-unavailable":
@@ -288,6 +293,25 @@ def scenario(source_binary, submit=False):
                     db.execute("drop trigger fixture_capacity_failure")
                     db.execute("drop table capacity_fault")
             print("F04: daemon SQLITE_FULL on bounded filesystem, diagnostic and rollback verified", flush=True)
+
+            # The individual PR read is authoritative for branch ownership.
+            # Keep the inventory eligible; only the fresh REST identity differs.
+            blocked_key = "steward:update_blocked:o/r#1"
+            for stage in ("foreign-author", "foreign-head"):
+                with closing(db_connection(root)) as db, db:
+                    db.execute("delete from kv where k=?", (blocked_key,))
+                (root / "stage").write_text(stage)
+                with running(binary, root, env) as process:
+                    wait_for(root, process, lambda: read_value(root, blocked_key) is not None,
+                             stage)
+                blocked = read_value(root, blocked_key)
+                assert blocked["status"] == "blocked"
+                assert blocked["head"] == OLD and blocked["base"] == BASE
+                assert read_value(root, KEY) is None
+                assert not list(root.glob(f"{stage}-mutation-*"))
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select * from jobs order by id").fetchall() == before_jobs
+                print(f"F03: {stage} rejected without reservation or PUT", flush=True)
 
             # Positive control: same opted-in fixture must now reach the
             # original ambiguous PUT when the complete inventory is restored.
