@@ -1,4 +1,5 @@
 """F06: run real Watcher/Guard calls via isolated fake subscription CLIs."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -234,7 +235,14 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: provider_process_acceptance.py /path/to/apollo-office")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    scenario(binary, "cc", "codex")
-    scenario(binary, "codex", "cc")
-    scenario(binary, "cc", "codex", free_first=True)
-    scenario(binary, "codex", "cc", free_first=True)
+    # Each scenario owns a disposable HOME, DB, CLI and daemon process.
+    # Preserve its restart order; bound parallelism across independent cases.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(scenario, binary, "cc", "codex"),
+            pool.submit(scenario, binary, "codex", "cc"),
+            pool.submit(scenario, binary, "cc", "codex", free_first=True),
+            pool.submit(scenario, binary, "codex", "cc", free_first=True),
+        ]
+        for future in futures:
+            future.result()
