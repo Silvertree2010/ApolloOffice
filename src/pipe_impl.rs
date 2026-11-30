@@ -1610,8 +1610,31 @@ fn try_slot(a: &Ax, h: &str, restartable: bool) -> bool {
     true
 }
 
-async fn slot(a: &Ax, h: &str) {
-    while !try_slot(a,h,false) { sl(5000).await; }
+static CI_SLOT_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn wake_ci_slots() {
+    CI_SLOT_WAKE.notify_waiters();
+}
+
+// Non-restartable work keeps its checkout and its completion capacity.
+// However, cancellation or revoked authorization must interrupt the wait.
+async fn slot(a: &Ax, j: &Job) -> R<()> {
+    loop {
+        let wake = CI_SLOT_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        kill(a, j)?;
+        if try_slot(a, &j.h(), false) {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = sl(5_000) => {}
+            _ = wake => {
+                // Coalesce bursts from other workers without busy polling.
+                sl(1_000).await;
+            }
+        }
+    }
 }
 
 fn verified_checkpoint(j: &Job) -> bool {
@@ -1625,6 +1648,7 @@ fn unslot(a: &Ax, h: &str) {
     if let Some(n) = a.sem.lock().unwrap().get_mut(h) {
         *n = n.saturating_sub(1);
     }
+    wake_ci_slots();
 }
 
 async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
@@ -1718,7 +1742,7 @@ async fn ci_with_policy(a: &Ax, j: &mut Job, allow_defer:bool) -> R<String> {
         begin_ci_state(a, j)?;
         if !try_slot(a,&j.h(),true) { return Err(X::Defer("CI capacity unavailable or resource pressure".into())); }
     } else {
-        slot(a,&j.h()).await;
+        slot(a, j).await?;
     }
     struct SlotGuard(Ax, String);
     impl Drop for SlotGuard {
@@ -6536,15 +6560,15 @@ fn mk_hunt(a: &Ax) -> bool {
 
 // Never advance a persisted retry deadline. This is only an earlier
 // opportunity to reconsider eligibility, not permission to admit work.
-fn lane_poll_delay(a: &Ax, at: i64) -> u64 {
+fn lane_poll_delay(a: &Ax, scan_started: i64, at: i64) -> u64 {
     let next = a.db.try_n(
         "select coalesce(min(s.retry_after),0) from job_schedule s
          join jobs j on j.id=s.job
          where j.st in ('ready','submit') and s.retry_after>?",
-        pa![at],
+        pa![scan_started],
     );
     match next {
-        Ok(next) if next > at => next.saturating_sub(at).clamp(1_000, 20_000) as u64,
+        Ok(next) if next > scan_started => next.saturating_sub(at).clamp(1_000, 20_000) as u64,
         _ => 20_000,
     }
 }
@@ -6595,8 +6619,11 @@ async fn lane(a: Ax, h: String, k: i64) {
         let wake = crate::app::SCHEDULE_WAKE.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
+        let scan_started = now();
         let Some(id) = pick(&a, &h, !reserve_for_fixes).await else {
-            wait_for_lane_event(wake, lane_poll_delay(&a, now())).await;
+            // A retry can become due during pick's remote reads. Keep that
+            // deadline in the idle calculation instead of sleeping 20s.
+            wait_for_lane_event(wake, lane_poll_delay(&a, scan_started, now())).await;
             continue;
         };
         let r = a.db.jg(id).map(|j| j.repo).unwrap_or_default();

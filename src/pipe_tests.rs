@@ -787,6 +787,48 @@ mod t {
         assert!(a.lk.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn saturated_ci_slot_wait_observes_cancellation_and_capacity_release() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ci,on_) values('fixture-ci',1,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let j = Job::of(json!({"id":42,"kind":"fix","d":{"h":"fixture-ci"}}));
+        assert!(try_slot(&a, &j.h(), false));
+        let waiting = slot(&a, &j);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        a.db.ks("kill:42", &json!(true));
+        wake_ci_slots();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+                .await
+                .unwrap(),
+            Err(X::Drop(_))
+        ));
+        assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&1));
+        a.db.ks("kill:42", &json!("invalid"));
+        assert!(matches!(slot(&a, &j).await, Err(X::Defer(_))));
+        assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&1));
+
+        a.db.ks("kill:42", &json!(false));
+        let waiting = slot(&a, &j);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        unslot(&a, &j.h());
+        tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&1));
+        unslot(&a, &j.h());
+        assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&0));
+    }
+
     #[test]
     fn cancellation_state_is_strict_and_database_errors_defer_work() {
         let db = crate::db::Db::mem();
@@ -1873,7 +1915,7 @@ mod t {
             "apollo-office".into(),
         ));
         let at = 100_000;
-        assert_eq!(lane_poll_delay(&a, at), 20_000);
+        assert_eq!(lane_poll_delay(&a, at, at), 20_000);
         let id = a.db.jnew(
             "o/r",
             1,
@@ -1902,13 +1944,16 @@ mod t {
             "insert into job_schedule(job,retry_after) values(?,?),(?,?)",
             pa![id, at + 5_000, terminal, at + 500],
         );
-        assert_eq!(lane_poll_delay(&a, at), 5_000);
-        assert_eq!(lane_poll_delay(&a, at + 4_900), 1_000);
+        assert_eq!(lane_poll_delay(&a, at, at), 5_000);
+        assert_eq!(lane_poll_delay(&a, at + 4_900, at + 4_900), 1_000);
         assert!(!a.db.schedule_eligible(id, "o/r", at + 4_999).unwrap());
         assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).unwrap());
-        assert_eq!(lane_poll_delay(&a, at + 5_000), 20_000);
+        assert_eq!(lane_poll_delay(&a, at + 5_000, at + 5_000), 20_000);
+        // The deadline expired during remote selection, not before it.
+        assert_eq!(lane_poll_delay(&a, at, at + 5_000), 1_000);
+        assert_eq!(lane_poll_delay(&a, at, at + 7_000), 1_000);
         a.db.run("alter table job_schedule rename to saved_schedule", pa![]);
-        assert_eq!(lane_poll_delay(&a, at), 20_000);
+        assert_eq!(lane_poll_delay(&a, at, at), 20_000);
         assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).is_err());
     }
 

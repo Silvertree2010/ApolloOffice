@@ -142,6 +142,10 @@ fn owner_job_transition(
     }
     tx.commit()?;
     crate::app::chg();
+    crate::app::schedule_wake();
+    if !approve {
+        crate::pipe::wake_ci_slots();
+    }
     Ok(())
 }
 
