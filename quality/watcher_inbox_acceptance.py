@@ -72,6 +72,9 @@ def provider():
     (root / f'{stage}-{role}').touch()
     if stage == 'before-guard' and role == 'guard':
         time.sleep(60)  # parent kills the process group at this checkpoint
+    if stage == 'active-job-during-analysis' and role == 'watcher':
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into jobs(repo,num,pr,kind,st,title,url,why,d,t0,t1) values('o/r',1,1,'review','approve','Active fixture','url','fixture','{}',1,1)")
     if stage == 'provider-failure' and role == 'watcher':
         print('fixture provider failed', file=sys.stderr)
         return 1
@@ -235,11 +238,33 @@ def scenario(source_binary):
             assert_pending()
             assert query(root, 'select count(*) from jobs') == [(0,)]
             assert not list(root.glob('post-*'))
-        with closing(db_connection(root)) as db, db:
-            db.execute("insert into jobs(repo,num,pr,kind,st,title,url,why,d,t0,t1) values('o/r',1,1,'review','approve','Active fixture','url','fixture','{}',1,1)")
-        run_stage(binary, root, env, 'active-job', lambda: event(root, 'new review deferred until active review finishes') and query(root, 'select analysis_ticket from watcher_retry') == [(None,)])
+        # Expired retry window: an existing job must block before either
+        # model CLI, preserving the retry counter and durable inbox.
+        for kind in ('review', 'rebase', 'mergecheck'):
+            stage = f'active-job-{kind}'
+            with closing(db_connection(root)) as db, db:
+                db.execute("insert into jobs(repo,num,pr,kind,st,title,url,why,d,t0,t1) values('o/r',1,1,?,'approve','Active fixture','url','fixture','{}',1,1)", (kind,))
+                db.execute('update watcher_retry set next_attempt_at=0')
+            before = query(root, 'select * from watcher_retry')
+            assert len(before) == 1
+            run_stage(binary, root, env, stage,
+                      lambda: event(root, 'review analysis deferred by admission gate'))
+            assert_pending()
+            assert query(root, 'select * from watcher_retry') == before
+            assert query(root, 'select kind,st from jobs') == [(kind, 'approve')]
+            assert not list(root.glob(f'{stage}-*'))
+            assert not list(root.glob('post-*'))
+            with closing(db_connection(root)) as db, db:
+                db.execute('delete from jobs')
+        # Preserve the original late-admission protection: introduce a job
+        # after the ticket is acquired, at the provider boundary.
+        run_stage(binary, root, env, 'active-job-during-analysis',
+                  lambda: event(root, 'new review deferred until active review finishes')
+                  and query(root, 'select analysis_ticket from watcher_retry') == [(None,)])
         assert_pending()
+        assert (root / 'active-job-during-analysis-watcher').exists()
         assert query(root, 'select count(*) from jobs') == [(1,)]
+        assert not list(root.glob('post-*'))
         with closing(db_connection(root)) as db, db:
             db.execute('delete from jobs')
             db.execute("create trigger fixture_ack_failure before insert on cm begin select raise(abort,'fixture ack failure'); end")

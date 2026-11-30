@@ -1881,7 +1881,16 @@ impl Db {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
-        if Self::remote_pr_operation_pending(&tx, repo, number)? {
+        let blocked = || -> rusqlite::Result<bool> {
+            let active: bool = tx.query_row(
+                "select exists(select 1 from jobs where repo=? and pr=?
+                 and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))",
+                rusqlite::params![repo, number],
+                |row| row.get(0),
+            )?;
+            Ok(active || Self::remote_pr_operation_pending(&tx, repo, number)?)
+        };
+        if blocked()? {
             return Ok(None);
         }
         let changed=tx.execute("insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at)
@@ -1918,7 +1927,7 @@ impl Db {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
-        if Self::remote_pr_operation_pending(&tx, repo, number)? {
+        if blocked()? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -5163,6 +5172,51 @@ mod watcher_inbox_tests {
 #[cfg(test)]
 mod watcher_retry_tests {
     use super::*;
+
+    #[test]
+    fn active_pr_jobs_defer_analysis_without_consuming_retry_window() {
+        let db = Db::mem();
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run(
+            "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
+            crate::pa![json!({"watcher_head":head}).to_string()],
+        );
+        let claim = || db.claim_review_attempt("o/r", 1, "t", head, 100);
+        for kind in ["review", "rebase", "mergecheck"] {
+            db.run(
+                "insert into jobs(repo,pr,kind,st) values('o/r',1,?,'ready')",
+                crate::pa![kind.to_string()],
+            );
+            assert!(claim().unwrap().is_none());
+            assert_eq!(db.n("select count(*) from watcher_retry", vec![]), 0);
+            db.run("update jobs set st='done'", vec![]);
+        }
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger analysis_conflict after insert on watcher_retry
+             begin insert into jobs(repo,pr,kind,st) values('o/r',1,'rebase','ready'); end;",
+            )
+            .unwrap();
+        assert!(claim().is_err());
+        assert_eq!(db.n("select count(*) from watcher_retry", vec![]), 0);
+        assert_eq!(
+            db.n("select count(*) from jobs where st='ready'", vec![]),
+            0
+        );
+        db.run("drop trigger analysis_conflict", vec![]);
+        db.run(
+            "insert into jobs(repo,pr,kind,st) values('o/r',2,'review','ready')",
+            vec![],
+        );
+        let ticket = claim().unwrap().unwrap();
+        let row = db.one("select attempts,next_attempt_at from watcher_retry", vec![]);
+        let row = row.unwrap();
+        assert_eq!(row["attempts"], 1);
+        assert_eq!(row["next_attempt_at"], 600100);
+        drop(ticket);
+    }
 
     #[test]
     fn analysis_ticket_is_exclusive_and_stale_release_cannot_clear_replacement() {

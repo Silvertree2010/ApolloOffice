@@ -2126,6 +2126,11 @@ async fn watch_pr(
             a.db.claim_review_attempt_for_base(&r, n, &up, target, now())
                 .map_err(|e| X::E(e.to_string()))?
         else {
+            a.say(
+                "watcher",
+                &format!("{tag}: review analysis deferred by admission gate"),
+                None,
+            );
             return Ok(());
         };
         Some(attempt)
