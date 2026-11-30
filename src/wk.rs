@@ -315,11 +315,13 @@ async fn scout1(a: &Ax) -> R<()> {
                 if !scout_repo_enabled(a, &r) {
                     continue;
                 }
-                let previous = a.db.kg(&format!("iscan:{r}"));
-                a.db.ks(&format!("iscan:{r}"), &json!({
-                    "at":previous["at"],"count":previous["count"],"limit":previous["limit"],
-                    "truncated":previous["truncated"],"error":crate::sh::head(&error,300),"error_at":now()
-                }));
+                if let Err(db_error) = a.db.record_issue_scan_failure(&r, &error, now()) {
+                    a.say(
+                        "scout",
+                        &format!("{r}: falha ao guardar erro de sincronização: {db_error}"),
+                        None,
+                    );
+                }
                 a.say(
                     "scout",
                     &format!("{r}: não foi possível atualizar os issues do GitHub"),

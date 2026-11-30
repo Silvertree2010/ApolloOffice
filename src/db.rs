@@ -816,6 +816,64 @@ impl Db {
             .unwrap_or(0)
     }
 
+    /// Record a failed scan without replacing the last successful inventory.
+    pub fn record_issue_scan_failure(
+        &self,
+        repo: &str,
+        error: &str,
+        at: i64,
+    ) -> rusqlite::Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let enabled: bool = tx.query_row(
+            "select exists(select 1 from rp where full=? and on_=1 and iss=1 and ci<>'')",
+            [repo],
+            |row| row.get(0),
+        )?;
+        if !enabled || at <= 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let key = format!("iscan:{repo}");
+        let raw: Option<String> =
+            tx.query_row("select (select v from kv where k=?1)", [&key], |row| {
+                row.get(0)
+            })?;
+        let prior: Value = match raw {
+            Some(raw) => serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+            None => json!({"at":null,"count":null,"limit":null,"truncated":null}),
+        };
+        if !prior.is_object()
+            || prior["at"].as_i64().is_some_and(|t| t > at)
+            || prior["error_at"].as_i64().is_some_and(|t| t > at)
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let receipt = json!({
+            "at":prior["at"],"count":prior["count"],"limit":prior["limit"],
+            "truncated":prior["truncated"],"error":crate::sh::head(error,300),"error_at":at
+        })
+        .to_string();
+        if tx.execute(
+            "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+            rusqlite::params![key, receipt],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from kv where k=?1 and v=?2)
+             and exists(select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')",
+            rusqlite::params![key, receipt, repo],
+            |row| row.get(0),
+        )?;
+        if !retained {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
     /// Apply a complete issue scan atomically. A failed write cannot close unseen issues.
     pub fn replace_issue_snapshot(
         &self,
@@ -3143,6 +3201,39 @@ mod issue_snapshot_tests {
     fn issue(number: i64) -> Value {
         json!({"number":number,"title":"Bug","url":"https://github.com/o/r/issues/1",
             "updatedAt":"2026-01-01T00:00:00Z","labels":[],"assignees":[]})
+    }
+
+    #[test]
+    fn issue_scan_failure_preserves_success_and_reports_database_errors() {
+        let db = Db::mem();
+        assert!(db.record_issue_scan_failure("o/r", "network", 10).is_err());
+        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.record_issue_scan_failure("o/r", "network", 10).unwrap();
+        assert!(db.kg("iscan:o/r")["at"].is_null());
+        db.replace_issue_snapshot("o/r", &[issue(1)], 20).unwrap();
+        let rows = db.all("select * from github_issues", vec![]);
+        db.record_issue_scan_failure("o/r", "page failed", 30)
+            .unwrap();
+        let receipt = db.kg("iscan:o/r");
+        assert_eq!(receipt["at"], 20);
+        assert_eq!(receipt["count"], 1);
+        assert_eq!(receipt["error_at"], 30);
+        assert_eq!(receipt["error"], "page failed");
+        assert_eq!(db.all("select * from github_issues", vec![]), rows);
+        assert!(db.record_issue_scan_failure("o/r", "old", 29).is_err());
+        db.run(
+            "create trigger scan_fault after update on kv when new.k='iscan:o/r' begin update kv set v='{}' where k=new.k; end",
+            vec![],
+        );
+        assert!(db
+            .record_issue_scan_failure("o/r", "write fault", 40)
+            .is_err());
+        assert_eq!(db.kg("iscan:o/r"), receipt);
+        assert_eq!(db.all("select * from github_issues", vec![]), rows);
+        db.run("drop trigger scan_fault", vec![]);
+        db.run("update rp set on_=0 where full='o/r'", vec![]);
+        assert!(db.record_issue_scan_failure("o/r", "disabled", 50).is_err());
+        assert_eq!(db.kg("iscan:o/r"), receipt);
     }
 
     #[test]
