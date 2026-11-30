@@ -732,8 +732,16 @@ RUN set -eu; \
       arm64) asset=fnm-arm64.zip; checksum=4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599 ;; \
       *) echo "fnm unavailable on this architecture; retaining pinned system Node"; exit 0 ;; \
     esac; \
-    if http=$(curl --fail --location --retry 3 --silent --show-error --write-out '%{http_code}' "https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset" -o /tmp/fnm.zip); then :; \
-    else rc=$?; printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
+    url="https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset"; \
+    if http=$(curl --fail --location --retry 3 --silent --show-error --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then :; \
+    else rc=$?; \
+      if [ "$rc" = 22 ] && [ "$http" = 618 ]; then \
+        rm -f /tmp/fnm.zip; \
+        echo 'APOLLO_FNM_REFRESH_618' >&2; \
+        if http=$(curl --fail --location --silent --show-error --max-time 60 --header 'Cache-Control: no-cache' --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then rc=0; else rc=$?; fi; \
+      fi; \
+      if [ "$rc" != 0 ]; then printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
+    fi; \
     if ! echo "$checksum  /tmp/fnm.zip" | sha256sum --check --status; then echo 'APOLLO_FNM_CHECKSUM_FAILED' >&2; exit 1; fi; \
     unzip -j /tmp/fnm.zip fnm -d /usr/local/bin; \
     chmod 755 /usr/local/bin/fnm; \
