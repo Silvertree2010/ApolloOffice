@@ -59,14 +59,16 @@ def provider():
     message = sys.stdin.read()
     if prompt.startswith('You are Guard'):
         role = 'guard'
-        if 'i201' not in message:
+        comment_id = 'i202' if stage == 'untrusted-author' else 'i201'
+        if comment_id not in message:
             return 98
-        result = {'i201': {'inj': False, 'why': 'fixture'}}
+        result = {comment_id: {'inj': False, 'why': 'fixture'}}
     elif prompt.startswith('You are Watcher'):
         role = 'watcher'
         if 'Fixture requested change' not in message:
             return 98
-        result = {'act': True, 'change': 'Correct fixture bug', 'draft': '', 'reply': ''}
+        result = {'act': True, 'change': 'Correct fixture bug', 'draft': '',
+                  'reply': 'Unauthorized fixture reply' if stage == 'untrusted-author' else ''}
     else:
         return 99
     (root / f'{stage}-{role}').touch()
@@ -310,6 +312,40 @@ def scenario(source_binary):
         assert query(root, 'select count(*) from jobs') == [(1,)]
         assert query(root, 'select count(*) from cm') == [(1,)]
         assert query(root, 'select state from watcher_inbox') == [('done',)]
+        assert not list(root.glob('post-*'))
+
+
+        # The real Steward must not let an ordinary comment authorize a
+        # repair or outbound reply even with an actionable provider verdict.
+        comments = json.loads((root / 'remote.json').read_text())
+        comments.append({'id': 202, 'user': {'login': 'external', 'id': 3},
+                         'author_association': 'NONE', 'body': 'Fixture requested change',
+                         'created_at': timestamp, 'updated_at': timestamp})
+        (root / 'remote.json').write_text(json.dumps(comments))
+        with closing(db_connection(root)) as db, db:
+            db.execute("update jobs set st='done'")
+            db.execute("delete from kv where k='ws:o/r#1'")
+            db.execute("update prs set d=json_set(d,'$.comment_seen_at','previous') where repo='o/r' and num=1")
+        jobs_before = query(root, 'select * from jobs order by id')
+        run_stage(binary, root, env, 'untrusted-author',
+                  lambda: event(root, 'not a maintainer, not applied')
+                  and query(root, "select state from watcher_inbox where comment_id='i202'") == [('done',)])
+        assert (root / 'untrusted-author-guard').exists()
+        assert (root / 'untrusted-author-watcher').exists()
+        assert query(root, 'select id from cm order by id') == [('o/r:i201',), ('o/r:i202',)]
+        assert query(root, 'select * from jobs order by id') == jobs_before
+        assert query(root, 'select count(*) from watcher_retry') == [(0,)]
+        assert query(root, 'select count(*) from watcher_outbox') == [(0,)]
+        assert not list(root.glob('post-*'))
+        with closing(db_connection(root)) as db, db:
+            db.execute("delete from kv where k='ws:o/r#1'")
+            db.execute("update prs set d=json_set(d,'$.comment_seen_at','previous') where repo='o/r' and num=1")
+        run_stage(binary, root, env, 'untrusted-replay',
+                  lambda: bool(query(root, "select v from kv where k='ws:o/r#1'")))
+        assert query(root, 'select * from jobs order by id') == jobs_before
+        assert query(root, 'select count(*) from cm') == [(2,)]
+        assert query(root, 'select count(*) from watcher_outbox') == [(0,)]
+        assert not list(root.glob('untrusted-replay-*'))
         assert not list(root.glob('post-*'))
 
 
