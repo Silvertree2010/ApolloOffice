@@ -107,9 +107,16 @@ def github():
                 review["state"] = "CHANGES_REQUESTED"
             return out([review])
     if args[:2] == ["api", "graphql"] and any("reviewThreads" in arg for arg in args):
-        return out({"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}
-        }}}}})
+        previous = len(list(root.glob(f"{stage}-threads-*")))
+        record("threads")
+        threads = {"totalCount": 0, "nodes": [],
+                   "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        if previous % 2 == 1:
+            if stage == "late-unresolved-thread":
+                threads.update(totalCount=1, nodes=[{"id": "T1", "isResolved": False}])
+            elif stage == "late-incomplete-threads":
+                threads["totalCount"] = 1
+        return out({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}})
     return fake_gh()
 
 
@@ -161,7 +168,8 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
             print(f"F03 final merge: {stage} rejected before reservation and PUT", flush=True)
 
         for stage in (() if lost or failure else ("late-ci", "late-review", "late-protection-rules",
-                      "late-protection-removed", "late-protection-missing")):
+                      "late-protection-removed", "late-protection-missing",
+                      "late-unresolved-thread", "late-incomplete-threads")):
             (root / "stage").write_text(stage)
             with running(binary, root, env) as process:
                 # The third inventory begins only after the first complete
@@ -169,12 +177,14 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
                 wait_for(root, process, lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
                          and len(list(root.glob(f"{stage}-checks-*"))) >= 2
                          and len(list(root.glob(f"{stage}-reviews-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-threads-*"))) >= 2
                          and len(list(root.glob(f"{stage}-branch-*"))) >= 2
                          and len(list(root.glob(f"{stage}-protection-*"))) >= (
                              1 if stage in ("late-protection-removed", "late-protection-missing") else 2
                          ), stage)
             assert not list(root.glob(f"{stage}-mutation-*"))
             assert not (root / "merged").exists()
+            assert read_value(root, "steward:merge_attempt:o/r#1") is None
             with closing(db_connection(root)) as db:
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
