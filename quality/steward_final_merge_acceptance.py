@@ -189,6 +189,34 @@ def scenario(source_binary, lost=False, revoke=False, failure=None):
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
             print(f"F03 final merge: {stage} rejected before PUT", flush=True)
+        if not lost and not failure:
+            # Even a fully green, reviewed PR cannot merge while a prior
+            # branch update for that PR has an unresolved remote outcome.
+            stage = "pending-branch-update"
+            key = "steward:update:o/r#1"
+            with closing(db_connection(root)) as db, db:
+                activation = db.execute("select merge_activation from rp where full='o/r'").fetchone()[0]
+                pending = {"head": HEAD, "base": BASE, "at": 100,
+                           "status": "uncertain", "merge_activation": activation}
+                db.execute("insert into kv(k,v) values(?,?)",
+                           (key, json.dumps(pending, separators=(",", ":"), sort_keys=True)))
+            (root / "stage").write_text(stage)
+            with running(binary, root, env) as process:
+                wait_for(root, process, lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
+                         and len(list(root.glob(f"{stage}-checks-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-threads-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-files-*"))) >= 2,
+                         stage)
+            assert read_value(root, key) == pending
+            assert read_value(root, "steward:merge_attempt:o/r#1") is None
+            assert not list(root.glob(f"{stage}-mutation-*"))
+            assert not (root / "merged").exists()
+            with closing(db_connection(root)) as db, db:
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
+                # Remove the synthetic fixture only; not a production recovery path.
+                db.execute("delete from kv where k=?", (key,))
+            print("F03 final merge: pending branch update fences merge reservation and PUT", flush=True)
         stage = failure or ("lost-response" if lost else "positive")
         (root / "stage").write_text(stage)
         if failure == "receipt-failure":
