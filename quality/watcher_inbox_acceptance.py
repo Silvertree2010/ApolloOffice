@@ -26,7 +26,23 @@ def github():
                 if stage == 'base-inventory-failure':
                     print('fixture: comment inventory unavailable', file=sys.stderr)
                     return 1
-            print((root / 'remote.json').read_text())
+            rows = json.loads((root / 'remote.json').read_text())
+            if stage in ('comment-page-failure', 'comment-page-duplicate',
+                         'untrusted-author', 'untrusted-replay'):
+                # Real gh --paginate emits consecutive arrays, not one
+                # flattened array. Put the new human comment on page two.
+                first = [dict(rows[0], id=1000 + i,
+                              user={'login': 'fixture[bot]', 'id': 42})
+                         for i in range(100)]
+                (root / f'inventory-{stage}-page1').touch()
+                print(json.dumps(first), flush=True)
+                if stage == 'comment-page-failure':
+                    print('fixture: comment page two unavailable', file=sys.stderr)
+                    return 1
+                if stage == 'comment-page-duplicate':
+                    rows = [first[0], *rows]
+                (root / f'inventory-{stage}-page2').touch()
+            print(json.dumps(rows))
             return 0
         if endpoint in ('repos/o/r/pulls/1/reviews?per_page=100', 'repos/o/r/pulls/1/comments?per_page=100'):
             print('[]')
@@ -327,9 +343,28 @@ def scenario(source_binary):
             db.execute("delete from kv where k='ws:o/r#1'")
             db.execute("update prs set d=json_set(d,'$.comment_seen_at','previous') where repo='o/r' and num=1")
         jobs_before = query(root, 'select * from jobs order by id')
+        inbox_before = query(root, 'select * from watcher_inbox order by comment_id')
+        # A partial page or duplicate ID must never become an accepted
+        # inventory, even when the first page contains no actionable rows.
+        for stage, reason in (
+                ('comment-page-failure', 'fixture: comment page two unavailable'),
+                ('comment-page-duplicate', 'duplicate paginated row ID')):
+            run_stage(binary, root, env, stage, lambda: event(root, reason))
+            assert (root / f'inventory-{stage}-page1').exists()
+            assert (root / f'inventory-{stage}-page2').exists() == (stage == 'comment-page-duplicate')
+            assert query(root, 'select * from watcher_inbox order by comment_id') == inbox_before
+            assert query(root, 'select id from cm order by id') == [('o/r:i201',)]
+            assert query(root, 'select * from jobs order by id') == jobs_before
+            assert query(root, 'select count(*) from watcher_retry') == [(0,)]
+            assert query(root, 'select count(*) from watcher_outbox') == [(0,)]
+            assert not query(root, "select v from kv where k='ws:o/r#1'")
+            assert not (root / f'{stage}-invoked').exists()
+            assert not list(root.glob('post-*'))
         run_stage(binary, root, env, 'untrusted-author',
                   lambda: event(root, 'not a maintainer, not applied')
                   and query(root, "select state from watcher_inbox where comment_id='i202'") == [('done',)])
+        assert (root / 'inventory-untrusted-author-page1').exists()
+        assert (root / 'inventory-untrusted-author-page2').exists()
         assert (root / 'untrusted-author-guard').exists()
         assert (root / 'untrusted-author-watcher').exists()
         assert query(root, 'select id from cm order by id') == [('o/r:i201',), ('o/r:i202',)]
