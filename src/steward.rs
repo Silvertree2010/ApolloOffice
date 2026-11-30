@@ -479,6 +479,56 @@ impl CommentReviewEvidence<'_> {
     }
 }
 
+// Keep receipt reconciliation, durable ingestion and retry admission in
+// Steward. The Watcher receives the outcome, not the database policy.
+pub(crate) enum ReviewPreparation {
+    Empty,
+    Deferred,
+    Reserved(crate::db::ReviewAttempt),
+}
+
+pub(crate) async fn prepare_comment_review(
+    a: &Ax,
+    evidence: &CommentReviewEvidence<'_>,
+    target: (&str, &str),
+    has_pending: bool,
+    received_ids: &[String],
+) -> crate::app::R<ReviewPreparation> {
+    use crate::app::X;
+    let repo = evidence.repo;
+    let number = evidence.number;
+    let updated = evidence.updated;
+    if has_pending {
+        evidence.recheck().await?;
+        let retired =
+            a.db.reconcile_review_receipts_for_base(repo, number, updated, target, received_ids)
+                .map_err(|e| X::E(e.to_string()))?;
+        if retired > 0 {
+            a.say(
+                "watcher",
+                &format!("{repo}#{number}: {retired} receipt(s) no longer in observed pending inventory; no acknowledgement or action"),
+                None,
+            );
+        }
+    }
+    a.db.receive_review_batch_for_base(repo, number, updated, target, received_ids)
+        .map_err(|e| X::E(e.to_string()))?;
+    let pending = !received_ids.is_empty()
+        || a.db
+            .has_pending_review(repo, number)
+            .map_err(|e| X::E(e.to_string()))?;
+    if !pending {
+        return Ok(ReviewPreparation::Empty);
+    }
+    let attempt =
+        a.db.claim_review_attempt_for_base(repo, number, updated, target, now())
+            .map_err(|e| X::E(e.to_string()))?;
+    Ok(match attempt {
+        Some(attempt) => ReviewPreparation::Reserved(attempt),
+        None => ReviewPreparation::Deferred,
+    })
+}
+
 pub(crate) async fn acknowledge_comment_review(
     a: &Ax,
     evidence: CommentReviewEvidence<'_>,

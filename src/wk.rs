@@ -2094,36 +2094,34 @@ async fn watch_pr(
         .as_str()
         .ok_or_else(|| X::E("open PR base SHA unavailable".into()))?;
     let target = (source_head.as_str(), source_base);
-    if has_pending {
-        recheck_review_evidence(&r, n, me, &v, &observed_comments, &cr).await?;
-        let retired =
-            a.db.reconcile_review_receipts_for_base(&r, n, &up, target, &received_ids)
-                .map_err(|e| X::E(e.to_string()))?;
-        if retired > 0 {
-            a.say("watcher",&format!("{tag}: {retired} receipt(s) no longer in observed pending inventory; no acknowledgement or action"),None);
-        }
-    }
-    a.db.receive_review_batch_for_base(&r, n, &up, target, &received_ids)
-        .map_err(|e| X::E(e.to_string()))?;
-    let pending = !received_ids.is_empty()
-        || a.db
-            .has_pending_review(&r, n)
-            .map_err(|e| X::E(e.to_string()))?;
-    let attempt = if pending {
-        let Some(attempt) =
-            a.db.claim_review_attempt_for_base(&r, n, &up, target, now())
-                .map_err(|e| X::E(e.to_string()))?
-        else {
+    let evidence = crate::steward::CommentReviewEvidence {
+        repo: &r,
+        number: n,
+        updated: &up,
+        login: me,
+        original: &v,
+        comments: &observed_comments,
+        authorized_review_ids: &cr,
+    };
+    let attempt = match crate::steward::prepare_comment_review(
+        a,
+        &evidence,
+        target,
+        has_pending,
+        &received_ids,
+    )
+    .await?
+    {
+        crate::steward::ReviewPreparation::Reserved(attempt) => Some(attempt),
+        crate::steward::ReviewPreparation::Empty => None,
+        crate::steward::ReviewPreparation::Deferred => {
             a.say(
                 "watcher",
                 &format!("{tag}: review analysis deferred by admission gate"),
                 None,
             );
             return Ok(());
-        };
-        Some(attempt)
-    } else {
-        None
+        }
     };
     let mut batch_acked = false;
     let mut outbound = Value::Null;
