@@ -1327,8 +1327,11 @@ mod t {
             1,
             "apollo-office".into(),
         ));
+        let started = std::time::Instant::now();
         ensure(&a, "local").await.unwrap();
+        eprintln!("CI Docker initial ensure: {:?}", started.elapsed());
         let host = ho(&a, "local").unwrap();
+        let started = std::time::Instant::now();
         let first = hx(
             &a,
             "local",
@@ -1336,9 +1339,11 @@ mod t {
             120,
         )
         .await;
+        eprintln!("CI Docker initial probe: {:?}", started.elapsed());
         assert_eq!(first.c, 0, "{}", first.all());
         let cache = first.o.trim();
         assert!(cache.starts_with("/tmp/apollo-npm-"));
+        let started = std::time::Instant::now();
         let next = hx(
             &a,
             "local",
@@ -1346,15 +1351,25 @@ mod t {
             300,
         )
         .await;
+        eprintln!("CI Docker Node 20 and cache: {:?}", started.elapsed());
         assert_eq!(next.c, 0, "{}", next.all());
+        let started = std::time::Instant::now();
         let pause = hraw(&host, &format!("docker pause {name}"), 30).await;
         assert_eq!(pause.c, 0, "{}", pause.all());
         assert!(ensure(&a, "local").await.is_err());
+        eprintln!("CI Docker pause rejection: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
         let unpause = hraw(&host, &format!("docker unpause {name}"), 30).await;
         assert_eq!(unpause.c, 0, "{}", unpause.all());
+        eprintln!("CI Docker unpause: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
         let stop = hraw(&host, &format!("docker stop {name}"), 60).await;
         assert_eq!(stop.c, 0, "{}", stop.all());
+        eprintln!("CI Docker stop: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
         ensure(&a, "local").await.unwrap();
+        eprintln!("CI Docker restart ensure: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
         let resumed = hx(
             &a,
             "local",
@@ -1362,6 +1377,7 @@ mod t {
             60,
         )
         .await;
+        eprintln!("CI Docker resumed probe: {:?}", started.elapsed());
         assert_eq!(resumed.c, 0, "{}", resumed.all());
     }
 
