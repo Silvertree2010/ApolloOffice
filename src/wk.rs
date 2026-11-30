@@ -2071,18 +2071,6 @@ async fn watch_pr(
     } else {
         vec![]
     };
-    let tr = |c: &Value| {
-        MA.contains(&c["as"].as_str().unwrap_or(""))
-            || (c["k"] == "review"
-                && c["t"]
-                    .as_str()
-                    .map(|t| t.starts_with("[review: CHANGES_REQUESTED]"))
-                    .unwrap_or(false)
-                && c["rid"]
-                    .as_str()
-                    .map(|x| cr.iter().any(|y| y == x))
-                    .unwrap_or(false))
-    };
     let observed_comments = cs.clone();
     let mut nw = Vec::new();
     for c in cs {
@@ -2230,7 +2218,11 @@ async fn watch_pr(
             })
             .collect();
         if !okc.is_empty() {
-            let mc: Vec<&Value> = okc.iter().filter(|c| tr(c)).cloned().collect();
+            let mc: Vec<&Value> = okc
+                .iter()
+                .filter(|c| crate::steward::maintainer_comment(c, &cr))
+                .cloned()
+                .collect();
             let ma = !mc.is_empty();
             let src: &Vec<&Value> = if ma { &mc } else { &okc };
             let pv = ghj(

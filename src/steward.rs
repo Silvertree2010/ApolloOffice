@@ -379,6 +379,21 @@ pub fn assess(prs: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+// Keep the legacy authorization policy in one place. A reviewer's push
+// permission applies only to its own CHANGES_REQUESTED review identity.
+pub(crate) fn maintainer_comment(comment: &Value, authorized_review_ids: &[String]) -> bool {
+    matches!(
+        comment["as"].as_str(),
+        Some("OWNER" | "MEMBER" | "COLLABORATOR")
+    ) || (comment["k"] == "review"
+        && comment["t"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("[review: CHANGES_REQUESTED]"))
+        && comment["rid"]
+            .as_str()
+            .is_some_and(|id| authorized_review_ids.iter().any(|allowed| allowed == id)))
+}
+
 // The Steward interprets the review verdict. Keep the existing Watcher
 // provider role and maintainer authorization; neither a provider verdict
 // nor an unprivileged comment can independently authorize a repair.
@@ -815,6 +830,32 @@ pub async fn run(a: Ax) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_authority_preserves_association_and_exact_review_permission() {
+        let ids = vec!["review-1".to_string()];
+        for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
+            let comment = json!({"as": association});
+            assert!(maintainer_comment(&comment, &[]));
+        }
+        let mut review = json!({
+            "as": "NONE",
+            "k": "review",
+            "t": "[review: CHANGES_REQUESTED] Fix",
+            "rid": "review-1"
+        });
+        assert!(maintainer_comment(&review, &ids));
+        assert!(!maintainer_comment(&review, &[]));
+        review["rid"] = json!("review-2");
+        assert!(!maintainer_comment(&review, &ids));
+        review["rid"] = json!("review-1");
+        review["k"] = json!("comment");
+        assert!(!maintainer_comment(&review, &ids));
+        review["k"] = json!("review");
+        review["t"] = json!("[review: APPROVED] Fix");
+        assert!(!maintainer_comment(&review, &ids));
+        assert!(!maintainer_comment(&json!({}), &ids));
+    }
 
     #[test]
     fn comment_review_decision_preserves_maintainer_boundary() {
