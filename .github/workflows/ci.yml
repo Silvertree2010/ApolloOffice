@@ -24,6 +24,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Control Room frontend tests (Node.js)
+        run: node --test
       - name: Read pinned development toolchain
         id: rust-version
         shell: bash
@@ -126,8 +128,6 @@ jobs:
             ip link set lo up
             exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$3" "$4"
           ' _ "$(id -u)" "$(id -g)" "$PWD/quality/provider_process_acceptance.py" "$PWD/target/release/apollo-office"
-      - name: Control Room frontend tests (Node.js)
-        run: node --test
       - name: Control Room browser smoke test (Chromium)
         if: runner.os == 'Linux'
         run: python3 quality/browser_smoke.py
