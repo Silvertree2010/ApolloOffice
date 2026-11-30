@@ -57,7 +57,10 @@ struct RecoverySnapshot {
     ci: String,
 }
 
-fn recovery_job(a: &Ax, id: i64) -> Option<(Job, RecoverySnapshot)> {
+const RECOVERY_READ_ERROR: &str = "Falha SQLite ao ler trabalho para recuperação";
+const RECOVERY_INVALID: &str = "Trabalho inexistente ou metadados inválidos";
+
+fn recovery_job(a: &Ax, id: i64) -> Result<(Job, RecoverySnapshot), &'static str> {
     let rows =
         a.db.try_all(
             "select jobs.*, rp.recovery_activation as recovery_activation, rp.ci as recovery_ci
@@ -65,18 +68,25 @@ fn recovery_job(a: &Ax, id: i64) -> Option<(Job, RecoverySnapshot)> {
              where jobs.id=? and not exists(select 1 from kv where k=?)",
             pa![id, format!("submit_publication:{id}")],
         )
-        .ok()?;
-    let row = rows.into_iter().next()?;
-    let activation = row["recovery_activation"].as_str()?.to_owned();
-    if activation.is_empty() {
-        return None;
-    }
+        .map_err(|_| RECOVERY_READ_ERROR)?;
+    let row = rows.into_iter().next().ok_or(RECOVERY_INVALID)?;
+    let activation = row["recovery_activation"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or(RECOVERY_INVALID)?
+        .to_owned();
     let snapshot = RecoverySnapshot {
-        updated: row["t1"].as_i64()?,
+        updated: row["t1"].as_i64().ok_or(RECOVERY_INVALID)?,
         activation,
-        ci: row["recovery_ci"].as_str()?.to_owned(),
+        ci: row["recovery_ci"]
+            .as_str()
+            .ok_or(RECOVERY_INVALID)?
+            .to_owned(),
     };
-    row["d"].is_object().then(|| (Job::of(row), snapshot))
+    if !row["d"].is_object() {
+        return Err(RECOVERY_INVALID);
+    }
+    Ok((Job::of(row), snapshot))
 }
 
 fn open_issue(issue: &Value, number: i64) -> bool {
@@ -126,8 +136,7 @@ where
     I: FnOnce(String) -> InventoryFut,
     InventoryFut: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
-    let (job, snapshot) =
-        recovery_job(a, id).ok_or("Trabalho inexistente ou metadados inválidos")?;
+    let (job, snapshot) = recovery_job(a, id)?;
     if !eligible(&job, false) {
         return Err("Drop não elegível para recuperação segura".into());
     }
@@ -161,8 +170,7 @@ where
 /// A escrita condicional impede duas recuperações do mesmo drop em simultâneo.
 #[cfg(test)]
 fn retry(a: &Ax, id: i64, automatic: bool) -> Result<bool, &'static str> {
-    let (job, snapshot) =
-        recovery_job(a, id).ok_or("Trabalho inexistente ou metadados inválidos")?;
+    let (job, snapshot) = recovery_job(a, id)?;
     retry_snapshot(a, &job, &snapshot, automatic)
 }
 
@@ -190,10 +198,13 @@ fn retry_snapshot_with_head(
         return Err("Apollo Office em pausa ou manutenção");
     }
     let repo =
-        a.db.one(
+        a.db.try_all(
             "select on_,ci,auto_recover_drops from rp where full=?",
             pa![j.repo.clone()],
         )
+        .map_err(|_| "Falha SQLite ao ler repositório para recuperação")?
+        .into_iter()
+        .next()
         .ok_or("Repositório inexistente")?;
     if repo["on_"] != 1 || repo["ci"].as_str().unwrap_or("").trim().is_empty() {
         return Err("Repositório inativo ou sem comando de testes");
@@ -202,10 +213,10 @@ fn retry_snapshot_with_head(
         return Err("Recuperação automática desativada");
     }
     if j.num > 0
-        && a.db.n(
+        && a.db.try_n(
             "select count(*) from jobs where repo=? and num=? and kind='fix' and id<>? and (st<>'drop' or pr is not null)",
             pa![j.repo.clone(), j.num, id],
-        ) != 0
+        ).map_err(|_| "Falha SQLite ao verificar trabalhos duplicados")? != 0
     {
         return Err("Já existe outro trabalho ativo para a mesma issue");
     }
@@ -431,8 +442,13 @@ where
             break;
         }
         if let Some(id) = item["id"].as_i64() {
-            let Some((job, snapshot)) = recovery_job(a, id) else {
-                continue;
+            let (job, snapshot) = match recovery_job(a, id) {
+                Ok(value) => value,
+                Err(RECOVERY_READ_ERROR) => {
+                    a.say("watcher", RECOVERY_READ_ERROR, None);
+                    continue;
+                }
+                Err(_) => continue,
             };
             let age = now().saturating_sub(snapshot.updated);
             if job.repo != repo
@@ -548,13 +564,31 @@ mod tests {
         assert_eq!(a.db.jg(id).unwrap().st, "drop");
     }
 
+    #[tokio::test]
+    async fn manual_recovery_distinguishes_database_error_from_absent_job() {
+        let a = setup();
+        let id = dropped(&a, "machine kept failing: timed out", json!({}));
+        let remote = |_: Vec<String>, _: u64| async {
+            panic!("remote must not be called before a valid recovery read")
+        };
+        let inventory = |_: String| std::future::ready(Ok(vec![]));
+        let absent = retry_manual_with(&a, i64::MAX, remote, inventory).await;
+        assert_eq!(absent, Err(RECOVERY_INVALID.into()));
+        a.db.run("alter table kv rename to recovery_saved_kv", pa![]);
+        let failed = retry_manual_with(&a, id, remote, inventory).await;
+        assert_eq!(failed, Err(RECOVERY_READ_ERROR.into()));
+        a.db.run("alter table recovery_saved_kv rename to kv", pa![]);
+        assert_eq!(a.db.jg(id).unwrap().st, "drop");
+        assert_eq!(attempts(&a.db.jg(id).unwrap()), Some(0));
+    }
+
     #[test]
     fn recovery_rejects_nonobject_metadata() {
         let a = setup();
         let id = dropped(&a, "machine kept failing: timed out", json!({}));
         for raw in ["null", "[]", "\"bad\"", "1", "{invalid"] {
             a.db.run("update jobs set d=? where id=?", pa![raw.to_string(), id]);
-            assert!(recovery_job(&a, id).is_none());
+            assert!(recovery_job(&a, id).is_err());
             assert!(retry(&a, id, false).is_err());
             assert!(retry(&a, id, true).is_err());
             assert_eq!(a.db.jg(id).unwrap().st, "drop");
