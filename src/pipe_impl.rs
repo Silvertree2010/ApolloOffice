@@ -1,7 +1,6 @@
 use crate::ai::{ask, p as P, wrap, Ask};
 use crate::app::{drop, e, sl, Ax, Rn, R, X};
 use crate::db::{now, Job};
-use crate::net::need;
 use crate::pa;
 use crate::sh::{gh, ghj, hb, hbid, ho, hosts, hx, hxl, q, Out};
 use regex::Regex;
@@ -3856,7 +3855,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
     if verified_checkpoint(j) || j.st=="submit" {
         crate::net::need_once(a,&["gh",&j.h()]).await?;
     } else {
-        need(a,"submit",&["gh",&j.h()]).await?;
+        job_need(a,j,"submit",&["gh",&j.h()]).await?;
     }
     if j.kind != "fix" {
         let p = ghj(
@@ -4727,7 +4726,27 @@ async fn clean(a: &Ax, j: &Job) {
     hx(a, &j.h(), &format!("cd \"{}\" 2>/dev/null && {{ git rebase --abort; git merge --abort; }} 2>/dev/null; cd \"{}\" 2>/dev/null && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/HEAD 2>/dev/null; true", dir(a, j), dir(a, j)), 600).await;
 }
 
-async fn stage<T, F, Fu>(a: &Ax, w: &str, mut f: F) -> R<T>
+// Preserve the production cooldown, including FAST test-mode scaling, but
+// poll cancellation while sleeping. No provider or network operation is
+// restarted merely because the owner changed a flag.
+async fn job_wait(a: &Ax, j: &Job, ms: u64) -> R<()> {
+    let ms = if crate::app::fast() { (ms / 100).max(300) } else { ms };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        kill(a, j)?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(remaining.min(std::time::Duration::from_secs(5))).await;
+    }
+}
+
+async fn job_need(a: &Ax, j: &Job, w: &str, keys: &[&str]) -> R<()> {
+    crate::net::need_checked(a, w, keys, || kill(a, j), |ms| job_wait(a, j, ms)).await
+}
+
+async fn stage<T, F, Fu>(a: &Ax, j: &Job, w: &str, mut f: F) -> R<T>
 where
     F: FnMut() -> Fu,
     Fu: std::future::Future<Output = R<T>>,
@@ -4739,13 +4758,13 @@ where
             Err(X::Lim(m)) | Err(X::Net(m)) if k < 8 && !crate::routing::enabled(a) => {
                 k += 1;
                 a.say(w, &format!("waiting: {}", crate::sh::head(&m, 120)), None);
-                let _ = need(a, w, &["gh", "an"]).await;
-                sl(if m.to_lowercase().contains("limit") {
+                job_need(a, j, w, &["gh", "an"]).await?;
+                job_wait(a, j, if m.to_lowercase().contains("limit") {
                     600_000
                 } else {
                     30_000
                 })
-                .await;
+                .await?;
             }
             Err(x) => return Err(x),
         }
@@ -5155,7 +5174,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
             }
         } else if j.st == "submit" {
             ok(a, &j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
-            stage(a, "submit", || {
+            stage(a, &j, "submit", || {
                 let mut jj = j.clone();
                 async move {
                     gate(a, &mut jj).await?;
@@ -5194,7 +5213,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
             kill(a, &j)?;
         } else {
             let mut jj = j.clone();
-            stage(a, "repro", || {
+            stage(a, &j, "repro", || {
                 let mut k = jj.clone();
                 async move {
                     prep(a, &mut k).await?;
@@ -5208,7 +5227,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
             kill(a, &j)?;
             if j.kind == "hunt" {
                 let mut jj = j.clone();
-                let n = stage(a, "hunter", || {
+                let n = stage(a, &j, "hunter", || {
                     let mut k = jj.clone();
                     async move { hunt(a, &mut k).await }
                 })
@@ -5234,9 +5253,9 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 )));
             }
             if j.kind == "fix" {
-                stage(a, "repro", || race(a, &j, "before repro")).await?;
+                stage(a, &j, "repro", || race(a, &j, "before repro")).await?;
                 let mut jj = j.clone();
-                stage(a, "repro", || {
+                stage(a, &j, "repro", || {
                     let mut k = jj.clone();
                     async move {
                         repro(a, &mut k).await?;
@@ -5248,10 +5267,10 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 j = jj;
             }
             kill(a, &j)?;
-            stage(a, "fixer", || race(a, &j, "before fix")).await?;
+            stage(a, &j, "fixer", || race(a, &j, "before fix")).await?;
             let mut jj = j.clone();
             if j.kind == "rebase" {
-                stage(a, "fixer", || {
+                stage(a, &j, "fixer", || {
                     let mut k = jj.clone();
                     async move {
                         reb(a, &mut k).await?;
@@ -5261,7 +5280,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 .await
                 .map(|x| jj = x)?;
             } else {
-                stage(a, "fixer", || {
+                stage(a, &j, "fixer", || {
                     let mut k = jj.clone();
                     async move {
                         fix(a, &mut k, String::new(), 0).await?;
@@ -5274,7 +5293,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
             j = jj;
             kill(a, &j)?;
             let mut jj = j.clone();
-            stage(a, "submit", || {
+            stage(a, &j, "submit", || {
                 let mut k = jj.clone();
                 async move {
                     gate(a, &mut k).await?;
@@ -5308,7 +5327,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
             }
         }
         let mut jj = j.clone();
-        let (u, n) = stage(a, "submit", || {
+        let (u, n) = stage(a, &j, "submit", || {
             let mut k = jj.clone();
             async move {
                 let r = submit(a, &mut k).await?;

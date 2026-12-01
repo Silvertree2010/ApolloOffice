@@ -389,6 +389,57 @@ where
     W: Fn(u64) -> Wait,
     Wait: std::future::Future<Output = ()>,
 {
+    need_checked_with(
+        a,
+        w,
+        ks,
+        probe_keys,
+        || Ok(()),
+        |ms| {
+            let pending = wait(ms);
+            async move {
+                pending.await;
+                Ok(())
+            }
+        },
+    )
+    .await
+}
+
+// Active work supplies its own cancellation and authorization checks. Do
+// not cancel an in-flight host probe; check again before trusting its result.
+pub async fn need_checked<C, W, Wait>(a: &Ax, w: &str, ks: &[&str], check: C, wait: W) -> R<()>
+where
+    C: Fn() -> R<()>,
+    W: Fn(u64) -> Wait,
+    Wait: std::future::Future<Output = R<()>>,
+{
+    need_checked_with(
+        a,
+        w,
+        ks,
+        |keys| async move { probe(a, &keys).await },
+        check,
+        wait,
+    )
+    .await
+}
+
+async fn need_checked_with<F, Fut, C, W, Wait>(
+    a: &Ax,
+    w: &str,
+    ks: &[&str],
+    probe_keys: F,
+    check: C,
+    wait: W,
+) -> R<()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    C: Fn() -> R<()>,
+    W: Fn(u64) -> Wait,
+    Wait: std::future::Future<Output = R<()>>,
+{
     let mut b = 30_000u64;
     let ks: Vec<String> = ks
         .iter()
@@ -396,7 +447,9 @@ where
         .map(|k| k.to_string())
         .collect();
     loop {
+        check()?;
         let miss = refresh_missing_with(a, &ks, &probe_keys).await;
+        check()?;
         if miss.is_empty() {
             return Ok(());
         }
@@ -414,7 +467,7 @@ where
             ),
             None,
         );
-        wait(b).await;
+        wait(b).await?;
         b = (b * 2).min(300_000);
     }
 }
@@ -687,6 +740,47 @@ mod gpu_telemetry_tests {
             PROBES.lock().unwrap().invalidate(key);
             FAIL.lock().unwrap().remove(key);
         }
+    }
+
+    #[tokio::test]
+    async fn checked_network_wait_stops_on_cancel_before_another_probe() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
+        let host = "fixture-cancel-network";
+        a.db.run(
+            "insert into hs(id,on_) values(?,1)",
+            crate::pa![host.to_string()],
+        );
+        let checks = std::cell::Cell::new(0);
+        let cancelled = std::cell::Cell::new(false);
+        let result = need_checked_with(
+            &a,
+            "repro",
+            &[host],
+            |_| {
+                checks.set(checks.get() + 1);
+                std::future::ready(())
+            },
+            || {
+                if cancelled.get() {
+                    Err(X::Drop("cancelled".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            |ms| {
+                assert_eq!(ms, 30_000);
+                cancelled.set(true);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(X::Drop(_))));
+        assert_eq!(checks.get(), 1);
     }
 
     #[tokio::test]

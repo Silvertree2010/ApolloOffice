@@ -829,6 +829,24 @@ mod t {
         assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&0));
     }
 
+    #[tokio::test]
+    async fn job_wait_rejects_cancelled_or_unreadable_authorization_before_sleep() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let j = Job::of(json!({"id":42,"kind":"fix","d":{}}));
+        a.db.ks("kill:42", &json!(true));
+        assert!(matches!(job_wait(&a, &j, 600_000).await, Err(X::Drop(_))));
+        a.db.ks("kill:42", &json!("invalid"));
+        assert!(matches!(job_wait(&a, &j, 600_000).await, Err(X::Defer(_))));
+        a.db.ks("kill:42", &json!(false));
+        assert!(job_wait(&a, &j, 1).await.is_ok());
+    }
+
     #[test]
     fn cancellation_state_is_strict_and_database_errors_defer_work() {
         let db = crate::db::Db::mem();
