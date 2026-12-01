@@ -2870,7 +2870,7 @@ fn persist_red_precommit(db: &crate::db::Db, j: &mut Job, key: &str, value: Valu
 
 fn persist_staged_handoff(db: &crate::db::Db, j: &mut Job, changes: &[(&str, Value)]) -> rusqlite::Result<()> {
     let invalid = || rusqlite::Error::InvalidQuery;
-    if changes.is_empty() || changes.iter().any(|(key, _)| !matches!(*key, "staged_red" | "red_output" | "staged_green")) || j.kind != "fix" {
+    if changes.is_empty() || changes.iter().any(|(key, _)| !matches!(*key, "staged_red" | "red_output" | "staged_green" | "staged_discard")) || j.kind != "fix" {
         return Err(invalid());
     }
     let mut c = db.0.lock().unwrap();
@@ -2889,10 +2889,14 @@ fn persist_staged_handoff(db: &crate::db::Db, j: &mut Job, changes: &[(&str, Val
     if !allowed()? {
         return Err(invalid());
     }
-    let raw: String = tx.query_row(
-        "select d from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='fix'",
-        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0], |row| row.get(0),
+    let (state, raw): (String, String) = tx.query_row(
+        "select st,d from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=?",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0], |row| Ok((row.get(0)?,row.get(1)?)),
     )?;
+    let rejection = changes.iter().any(|(key, value)| *key == "staged_discard" && value.is_object());
+    if state != "fix" && !(rejection && matches!(state.as_str(), "ci" | "review")) {
+        return Err(invalid());
+    }
     let mut data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
     if !data.is_object() || !j.d.is_object()
         || ["base","br","staged_red","staged_green","staged_discard","red_output"].iter().any(|field| data[*field] != j.d[*field])
@@ -2900,19 +2904,23 @@ fn persist_staged_handoff(db: &crate::db::Db, j: &mut Job, changes: &[(&str, Val
         return Err(invalid());
     }
     for (key, value) in changes {
-        data[*key] = value.clone();
+        if value.is_null() {
+            data.as_object_mut().ok_or_else(invalid)?.remove(*key);
+        } else {
+            data[*key] = value.clone();
+        }
     }
     let expected = data.to_string();
     let at = now();
     if tx.execute(
-        "update jobs set d=?,t1=? where id=? and repo=? and st='fix' and d=?",
-        rusqlite::params![expected,at,j.id,j.repo,raw],
+        "update jobs set d=?,t1=? where id=? and repo=? and st=? and d=?",
+        rusqlite::params![expected,at,j.id,j.repo,state,raw],
     )? != 1 {
         return Err(invalid());
     }
     let exact: bool = tx.query_row(
-        "select exists(select 1 from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='fix' and d=? and t1=?)",
-        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0,expected,at], |row| row.get(0),
+        "select exists(select 1 from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st=? and d=? and t1=?)",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0,state,expected,at], |row| row.get(0),
     )?;
     if !exact || !allowed()? {
         return Err(invalid());
@@ -3126,10 +3134,23 @@ fn drop_checkpoints(j: &mut Job) {
 /// reset of exactly this HEAD back to the base, in a single DB write. The next
 /// Fresh round may then reset (intentional discard), while a crash — which leaves
 /// no such authorisation — is refused instead of resetting (V4 window B / point 5).
-fn reject_candidate(a: &Ax, j: &mut Job, head: &str, base: &str) {
-    drop_checkpoints(j);
-    j.d["staged_discard"] = json!({"head": head, "base": base});
-    a.db.jd(j);
+fn reject_candidate(a: &Ax, j: &mut Job, head: &str, base: &str) -> R<()> {
+    if !crate::db::valid_git_sha(head) || !crate::db::valid_git_sha(base) || j.s("base") != base {
+        return drop("staged discard identity invalid; refusing to authorise reset");
+    }
+    persist_staged_handoff(&a.db, j, &[
+        ("staged_red", Value::Null),
+        ("staged_green", Value::Null),
+        ("staged_discard", json!({"head": head, "base": base})),
+    ]).map_err(|error| X::Defer(format!("staged rejection persistence failed: {error}")))
+}
+
+fn clear_staged_checkpoint(a: &Ax, j: &mut Job) -> R<()> {
+    persist_staged_handoff(&a.db, j, &[
+        ("staged_red", Value::Null),
+        ("staged_green", Value::Null),
+        ("staged_discard", Value::Null),
+    ]).map_err(|error| X::Defer(format!("staged checkpoint clearance failed: {error}")))
 }
 
 /// Decide how to resume a staged job, NEVER moving the branch ref off an accessible
@@ -3145,14 +3166,16 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
     // --- No RED checkpoint persisted ---
     if !cp.is_object() {
         if head == base {
+            if !j.d["staged_discard"].is_null() {
+                clear_staged_checkpoint(a, j)?;
+            }
             return Ok(Resume::Fresh); // clean branch, safe to build fresh
         }
         // Commits exist above the base with no checkpoint. Only an authorisation
         // persisted for exactly this HEAD (an intentional rejection) permits reset.
         let disc = j.d["staged_discard"].clone();
         if disc["head"].as_str() == Some(head.as_str()) && disc["base"].as_str() == Some(base) {
-            j.d.as_object_mut().unwrap().remove("staged_discard");
-            a.db.jd(j);
+            clear_staged_checkpoint(a, j)?;
             return Ok(Resume::Fresh); // authorised discard of a rejected candidate
         }
         return drop(format!("staged resume: {head_count} commit(s) on the branch above the base with no checkpoint and no discard authorisation (likely a crash after a RED/GREEN commit). HEAD={} base={}. Refusing to reset; manual inspection required.", crate::sh::head(&head, 12), crate::sh::head(base, 12)));
@@ -3166,8 +3189,7 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
     if tc.is_empty() || ts.is_empty() {
         // Corrupt checkpoint. Only safe to drop when the branch is at the base.
         if head == base {
-            drop_checkpoints(j);
-            a.db.jd(j);
+            clear_staged_checkpoint(a, j)?;
             return Ok(Resume::Fresh);
         }
         return drop(format!("staged resume: corrupt checkpoint with commits on the branch (HEAD={}); refusing to reset, manual inspection required", crate::sh::head(&head, 12)));
@@ -3221,8 +3243,7 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
         // Checkpoint exists but no commit was ever made (pending, crash before/at
         // commit). HEAD is the base, so dropping and rebuilding loses nothing.
         "0" => {
-            drop_checkpoints(j);
-            a.db.jd(j);
+            clear_staged_checkpoint(a, j)?;
             Ok(Resume::Fresh)
         }
         _ => drop(format!("staged resume: unexpected branch shape ({head_count} commits above base); refusing to reset, manual inspection required")),
@@ -3236,11 +3257,12 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
 async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Option<Value>> {
     let base = j.s("base");
     let br = j.s("br");
+    let resume = staged_resume(a, j, &base, &br).await?;
     use_(a, j, md);
     j.d["author"] = json!(md);
     a.db.jd(j);
 
-    let RedState { tc, ts, red_files, test_commit, title: red_title } = match staged_resume(a, j, &base, &br).await? {
+    let RedState { tc, ts, red_files, test_commit, title: red_title } = match resume {
         Resume::Finished(js) => return Ok(Some(js)),
         Resume::Green(s) => {
             a.say("fixer", &format!("resuming from the preserved RED commit: {}", s.ts.join(", ")), Some(j.id));
@@ -3274,8 +3296,7 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
                 .map_err(|error| X::Defer(format!("RED checkpoint persistence failed before commit: {error}")))?;
             if let Some(m) = red_commit(a, j, &tc, &ts, &red_title).await? {
                 // No commit was made; HEAD is still the base, so dropping is safe.
-                drop_checkpoints(j);
-                a.db.jd(j);
+                clear_staged_checkpoint(a, j)?;
                 *fb = m;
                 return Ok(None);
             }
@@ -3557,7 +3578,7 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             if st {
                 let head = ok(a, j, "git rev-parse HEAD", 60).await?;
                 let base = j.s("base");
-                reject_candidate(a, j, &head, &base);
+                reject_candidate(a, j, &head, &base)?;
             }
             continue;
         }
@@ -3576,7 +3597,7 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             if st {
                 let head = ok(a, j, "git rev-parse HEAD", 60).await?;
                 let base = j.s("base");
-                reject_candidate(a, j, &head, &base);
+                reject_candidate(a, j, &head, &base)?;
             }
             return drop(format!("{fb} on {}", j.h()));
         }
@@ -3590,7 +3611,7 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             if st {
                 let head = ok(a, j, "git rev-parse HEAD", 60).await?;
                 let base = j.s("base");
-                reject_candidate(a, j, &head, &base);
+                reject_candidate(a, j, &head, &base)?;
             }
             continue;
         }
@@ -3609,7 +3630,7 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             if st {
                 let head = ok(a, j, "git rev-parse HEAD", 60).await?;
                 let base = j.s("base");
-                reject_candidate(a, j, &head, &base);
+                reject_candidate(a, j, &head, &base)?;
             }
             continue;
         }

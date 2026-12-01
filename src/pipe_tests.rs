@@ -5089,9 +5089,48 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert!(matches!(staged_resume(&a, &mut job, &base, &br).await, Err(X::Drop(_))), "crash state must block");
         assert_eq!(head_sha(&repo), head, "blocked state left the branch intact");
         // Intentional rejection authorises discarding exactly this HEAD.
-        reject_candidate(&a, &mut job, &head, &base);
+        reject_candidate(&a, &mut job, &head, &base).unwrap();
         assert!(matches!(staged_resume(&a, &mut job, &base, &br).await.unwrap(), Resume::Fresh), "authorised discard resumes Fresh");
         assert!(job.d["staged_discard"].is_null(), "authorisation consumed");
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_discard_requires_durable_grant_and_consumption() {
+        let (a, id, dd, repo) = staged_fixture();
+        let mut job = a.db.jg(id).unwrap();
+        let base = job.s("base");
+        let (head, _) = red_ok(&a, &mut job, &repo).await;
+        let br = job.s("br");
+        let original = job.d.clone();
+        a.db.jset(id, &[("st", json!("review"))]);
+        a.db.0.lock().unwrap().execute_batch("create trigger fault after update on jobs begin update jobs set d=old.d where id=new.id; end").unwrap();
+        assert!(matches!(reject_candidate(&a,&mut job,&head,&base),Err(X::Defer(_))));
+        assert_eq!(job.d,original);
+        assert_eq!(a.db.jg(id).unwrap().d,original);
+        assert_eq!(head_sha(&repo),head);
+        a.db.run("drop trigger fault",pa![]);
+        reject_candidate(&a,&mut job,&head,&base).unwrap();
+        assert!(job.d["staged_red"].is_null());
+        assert_eq!(a.db.jg(id).unwrap().d,job.d);
+        a.db.jset(id, &[("st", json!("fix"))]);
+        let grant = job.d.clone();
+        a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs begin select raise(ignore); end").unwrap();
+        assert!(matches!(staged_resume(&a,&mut job,&base,&br).await,Err(X::Defer(_))));
+        assert_eq!(job.d,grant);
+        assert_eq!(a.db.jg(id).unwrap().d,grant);
+        assert_eq!(head_sha(&repo),head);
+        a.db.run("drop trigger fault",pa![]);
+        a.db.run("update jobs set d=json_remove(d,'$.staged_discard') where id=?",pa![id]);
+        assert!(matches!(staged_resume(&a,&mut job,&base,&br).await,Err(X::Defer(_))));
+        assert_eq!(head_sha(&repo),head);
+        job = a.db.jg(id).unwrap();
+        assert!(matches!(staged_resume(&a,&mut job,&base,&br).await,Err(X::Drop(_))));
+        reject_candidate(&a,&mut job,&head,&base).unwrap();
+        assert!(matches!(staged_resume(&a,&mut job,&base,&br).await.unwrap(),Resume::Fresh));
+        assert!(a.db.jg(id).unwrap().d["staged_discard"].is_null());
+        assert_eq!(head_sha(&repo),head);
         std::fs::remove_dir_all(dd).unwrap();
     }
 
