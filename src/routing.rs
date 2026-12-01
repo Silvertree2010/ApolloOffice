@@ -463,14 +463,21 @@ pub fn review_lesson(a: &Ax, key: &str, action: &str, note: &str, days: i64) -> 
     record["reviewed_by"] = json!("owner");
     // Approval is human judgement, not proof that the claim is objectively true.
     record["objective_verified"] = json!(false);
+    let expected = record.to_string();
     let changed = tx
         .execute(
             "update kv set v=? where k=? and v=?",
-            rusqlite::params![record.to_string(), key, raw],
+            rusqlite::params![expected, key, raw],
         )
         .map_err(|e| e.to_string())?;
     if changed != 1 {
         return Err("lesson changed during review".into());
+    }
+    let persisted: String = tx
+        .query_row("select v from kv where k=?", [key], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if persisted != expected {
+        return Err("lesson review was not persisted exactly".into());
     }
     tx.commit().map_err(|e| e.to_string())?;
     crate::app::chg();
@@ -481,17 +488,20 @@ pub fn approved_context(a: &Ax, repo: &str) -> String {
     if a.set()["supervised_lessons"] != true {
         return String::new();
     }
+    let at = crate::db::now();
     let rows = a.db.try_all(
         "select v from kv where k like 'lesson:%' and json_extract(v,'$.status')='approved'
-        and json_extract(v,'$.repo')=? and json_extract(v,'$.expires_at')>?
+        and json_extract(v,'$.repo')=? and json_type(v,'$.expires_at')='integer'
+        and json_extract(v,'$.expires_at')>?
         order by json_extract(v,'$.reviewed_at') desc limit 5",
-        crate::pa![repo.to_string(), crate::db::now()],
+        crate::pa![repo.to_string(), at],
     );
     rows.unwrap_or_default()
         .iter()
         .filter_map(|r| {
             let v: Value = serde_json::from_str(r["v"].as_str()?).ok()?;
             if v["reviewed_by"] != "owner"
+                || v["expires_at"].as_i64().is_none_or(|expiry| expiry <= at)
                 || !valid_hash(&v["source_sha"], 40)
                 || !valid_hash(&v["diff_sha256"], 64)
             {
@@ -667,6 +677,59 @@ mod tests {
         assert_eq!(report["independent_check_count"], 2);
         assert!(report["ci_evidence"].is_null());
         assert!(evidence_summary(&rows, &detail, "fix")["accepted_code_author"].is_null());
+    }
+
+    #[test]
+    fn approved_context_rejects_non_integer_expiry_and_expired_rules() {
+        let a = app();
+        a.db.ks("set", &json!({"supervised_lessons":true}));
+        let at = crate::db::now();
+        for (index, expiry) in [
+            json!(at + 86_400_000),
+            json!(at - 1),
+            json!((at - 1).to_string()),
+            json!({"future":true}),
+            json!(at as f64 + 86_400_000.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            a.db.ks(
+                &format!("lesson:1:{index:064x}"),
+                &json!({"status":"approved","repo":"o/r","reviewed_by":"owner",
+                    "source_sha":"a".repeat(40),"diff_sha256":"b".repeat(64),
+                    "reviewed_at":at,"expires_at":expiry,"owner_rule":format!("rule {index}")}),
+            );
+        }
+        assert_eq!(approved_context(&a, "o/r"), "rule 0");
+        assert!(approved_context(&a, "other/r").is_empty());
+    }
+
+    #[test]
+    fn lesson_review_requires_exact_persisted_payload() {
+        let a = app();
+        let key = format!("lesson:1:{}", "a".repeat(64));
+        let original = json!({"status":"pending_review","repo":"o/r",
+            "source_sha":"a".repeat(40),"diff_sha256":"b".repeat(64),"evidence":"test failure"});
+        a.db.ks(&key, &original);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger restore_lesson after update on kv
+                 when new.k like 'lesson:%' begin update kv set v=old.v where k=new.k; end;",
+            )
+            .unwrap();
+        assert!(review_lesson(&a, &key, "approve", "owner rule", 7).is_err());
+        assert_eq!(a.db.kg(&key), original);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger restore_lesson")
+            .unwrap();
+        review_lesson(&a, &key, "approve", "owner rule", 7).unwrap();
+        assert_eq!(a.db.kg(&key)["status"], "approved");
+        assert_eq!(a.db.kg(&key)["owner_rule"], "owner rule");
     }
 
     #[test]
