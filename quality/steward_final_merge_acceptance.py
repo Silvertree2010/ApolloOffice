@@ -59,6 +59,27 @@ def github():
             return 1
         return out(dict(fixture["rest"], state="closed", merged=True,
                         merge_commit_sha="e" * 40, merged_at="2026-01-01T00:00:00Z"))
+    # Exercise the final REST read, after the independent check/review/branch
+    # gates, not the initial discovery or the earlier inventory comparison.
+    if args == ["api", "repos/o/r/pulls/1"] and stage in (
+            "late-head", "late-base", "late-revocation"):
+        previous = len(list(root.glob(f"{stage}-detail-*")))
+        record("detail")
+        detail = fixture["rest"]
+        if previous % 2 == 1:
+            if stage == "late-head":
+                detail["head"]["sha"] = "f" * 40
+            elif stage == "late-base":
+                detail["base"]["sha"] = "d" * 40
+            else:
+                with closing(db_connection(root)) as db, db:
+                    changed = db.execute(
+                        "update rp set auto_merge=0 where full='o/r' and auto_merge=1"
+                    ).rowcount
+                    if changed != 1:
+                        raise AssertionError("fixture failed to revoke an active merge policy")
+            record("final-identity-gate")
+        return out(detail)
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
         return out([])
     if args == ["api", "repos/o/r/branches/main"]:
@@ -195,6 +216,47 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
             print(f"F03 final merge: {stage} rejected before PUT", flush=True)
+        if negative_group == "identity":
+            for stage in ("late-head", "late-base", "late-revocation"):
+                (root / "stage").write_text(stage)
+                with closing(db_connection(root)) as db:
+                    before_policy = db.execute(
+                        "select auto_merge,merge_activation from rp where full='o/r'"
+                    ).fetchone()
+                assert before_policy[0] == 1
+                with running(binary, root, env) as process:
+                    wait_for(root, process,
+                             lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
+                             and len(list(root.glob(f"{stage}-detail-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-checks-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-reviews-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-threads-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-branch-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-protection-*"))) >= 2
+                             and bool(list(root.glob(f"{stage}-final-identity-gate-*"))),
+                             stage)
+                assert not list(root.glob(f"{stage}-mutation-*"))
+                assert not (root / "merged").exists()
+                assert read_value(root, "steward:merge_attempt:o/r#1") is None
+                assert read_value(root, "steward:merged:o/r#1") is None
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                    assert db.execute(
+                        "select st,merged from prs where repo='o/r' and num=1"
+                    ).fetchone() == ("open", None)
+                    after_policy = db.execute(
+                        "select auto_merge,merge_activation from rp where full='o/r'"
+                    ).fetchone()
+                    if stage == "late-revocation":
+                        assert after_policy[0] == 0
+                        assert after_policy[1] != before_policy[1]
+                        # Explicit fixture-only owner opt-in for the subsequent
+                        # positive control, after the negative daemon exits.
+                        db.execute("update rp set auto_merge=1 where full='o/r'")
+                    else:
+                        assert after_policy == before_policy
+                print(f"F03 final merge: {stage} rejected before reservation and PUT",
+                      flush=True)
         if late:
             # Even a fully green, reviewed PR cannot merge while a prior
             # branch update for that PR has an unresolved remote outcome.
@@ -318,7 +380,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: steward_final_merge_acceptance.py /path/to/apollo-office")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    # Split the long negative chain into two independent fixtures. Each
+    # Split the negative chains into independent fixtures. Each
     # retains its own positive merge control, DB, HOME, CLI and ephemeral
     # daemon port. Start both longest groups first; restart sequences stay
     # serial within a fixture. Keep the existing two-worker resource bound.
@@ -326,6 +388,7 @@ if __name__ == "__main__":
         futures = [
             pool.submit(scenario, binary, negative_group="early"),
             pool.submit(scenario, binary, negative_group="late"),
+            pool.submit(scenario, binary, negative_group="identity"),
             pool.submit(scenario, binary, lost=True),
             pool.submit(scenario, binary, lost=True, revoke=True),
             pool.submit(scenario, binary, failure="receipt-failure"),
