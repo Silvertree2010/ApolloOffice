@@ -193,6 +193,19 @@ fn compare_inventory<T: PartialEq>(before: T, after: T, drift: &str) -> Result<T
     Ok(after)
 }
 
+/// A read-only change hint for an idle Scout. Any row (including a closed
+/// issue or PR) requires a full reconciliation; absence is never a snapshot.
+pub async fn issue_changes_since(repo: &str, since: &str) -> Result<bool, String> {
+    let endpoint = format!(
+        "repos/{repo}/issues?state=all&sort=updated&direction=desc&per_page=1&since={since}"
+    );
+    let response = ghj(&["api", &endpoint], 60).await?;
+    response
+        .as_array()
+        .map(|rows| !rows.is_empty())
+        .ok_or_else(|| "Invalid issue change hint".into())
+}
+
 /// Fetch the complete open issue listing, excluding pull requests returned by REST.
 /// A second inventory detects changes that could otherwise remove a live issue.
 pub async fn open_issues(repo: &str) -> Result<Vec<Value>, String> {

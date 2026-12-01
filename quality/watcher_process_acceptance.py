@@ -37,6 +37,25 @@ def fake_gh():
         return 0
     scout_phase = os.environ.get("SCOUT_PAGINATION_PHASE")
     if scout_phase:
+        probe = "repos/o/r/issues?state=all&sort=updated&direction=desc&per_page=1&since="
+        if len(args) == 2 and args[0] == "api" and args[1].startswith(probe):
+            (root / f"scout-{scout_phase}-probe-{uuid.uuid4().hex}").touch()
+            if scout_phase == "probe-error":
+                print("fixture: issue change probe failed", file=sys.stderr)
+                return 1
+            if scout_phase == "probe-changed":
+                print(json.dumps([{"number": 1, "state": "closed"}]))
+            elif scout_phase == "probe-invalid":
+                print(json.dumps({"unexpected": []}))
+            elif scout_phase == "probe-revoked":
+                with closing(db_connection(root)) as db, db:
+                    db.execute("update rp set iss=0 where full='o/r'")
+                    db.execute("update rp set iss=1 where full='o/r'")
+                    assert db.execute("select count(*) from kv where k='iscan_attempt:o/r'").fetchone() == (0,)
+                print("[]")
+            else:
+                print("[]")
+            return 0
         endpoint = "repos/o/r/issues?state=open&sort=created&direction=asc&per_page=100"
         if args == ["api", "--paginate", "-H", "Accept: application/vnd.github+json", endpoint]:
             previous = len(list(root.glob(f"scout-{scout_phase}-scan-*")))
@@ -579,6 +598,57 @@ def scout_pagination_scenario(source_binary):
                     if phase == "missing-body":
                         assert "issue #501 has incomplete or invalid metadata" in scan["error"].lower(), scan
             print(f"F09 Scout pagination: {phase}, exact issue snapshot and no job/mutation", flush=True)
+
+        # A recently completed full scan can be used only as a read-only
+        # hint baseline while no lanes exist. It is not marked fresh by a probe.
+        for phase in ("probe-empty", "probe-changed", "probe-error", "probe-invalid",
+                      "probe-revoked", "probe-due"):
+            if phase == "probe-due":
+                with closing(db_connection(root)) as db, db:
+                    db.execute("update kv set v=json_set(v,'$.at',?) where k='iscan:o/r'",
+                               (int(time.time() * 1000) - 16 * 60_000,))
+            before = receipt()
+            with closing(db_connection(root)) as db:
+                rows_before = db.execute("select * from github_issues order by num").fetchall()
+                prior_hints = db.execute(
+                    "select count(*) from ev where w='scout' and m like '%idle issue probe unchanged%'"
+                ).fetchone()[0]
+            with running(binary, root, {**env, "SCOUT_PAGINATION_PHASE": phase}) as process:
+                deadline = time.monotonic() + 45
+                while True:
+                    assert process.poll() is None, f"Scout daemon exited during {phase}"
+                    if phase == "probe-empty":
+                        with closing(db_connection(root)) as db:
+                            hints = db.execute(
+                                "select count(*) from ev where w='scout' and m like '%idle issue probe unchanged%'"
+                            ).fetchone()[0]
+                        if hints > prior_hints:
+                            break
+                    elif receipt()["at"] > before["at"]:
+                        break
+                    if time.monotonic() > deadline:
+                        raise AssertionError(f"Scout idle probe {phase}: {receipt()}")
+                    time.sleep(0.1)
+            probes = list(root.glob(f"scout-{phase}-probe-*"))
+            scans = list(root.glob(f"scout-{phase}-scan-*"))
+            if phase == "probe-empty":
+                assert probes and not scans, phase
+                assert receipt() == before
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select * from github_issues order by num").fetchall() == rows_before
+            else:
+                assert len(scans) >= 2, phase
+                scan = receipt()
+                assert scan["count"] == 501 and scan["error"] is None
+                assert scan["ticket"] != before["ticket"], phase
+                assert bool(probes) == (phase != "probe-due"), phase
+                with closing(db_connection(root)) as db:
+                    assert json.loads(db.execute("select v from kv where k='iscan_attempt:o/r'").fetchone()[0]) == scan["ticket"]
+                    assert db.execute("select num from github_issues where repo='o/r' and is_open=1 order by num").fetchall() == [(n,) for n in range(1, 502)], phase
+            assert not list(root.glob(f"scout-{phase}-mutation-*")), phase
+            with closing(db_connection(root)) as db:
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+            print(f"F09 idle Scout: {phase}, safe probe or full reconciliation", flush=True)
 
 
 if __name__ == "__main__":
