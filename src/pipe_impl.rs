@@ -4297,10 +4297,108 @@ fn persist_submit_receipt(db: &crate::db::Db, j: &Job, checkpoint: &Value, remot
     Ok((url,number))
 }
 
-async fn recover_submit_publication(a: &Ax, j: &Job, checkpoint: &Value) -> R<(String,i64)> {
+// Update checkpoints use the existing publication key, so startup recovery
+// and scheduling already retain the submit lane and forbid a new attempt.
+fn update_publication_matches(j: &Job, checkpoint: &Value) -> bool {
+    let p = &checkpoint["publication"];
+    let tree = p["tree"].as_str().unwrap_or("");
+    matches!(j.kind.as_str(),"review" | "rebase")
+        && checkpoint["repo"] == j.repo && checkpoint["number"].as_i64() == j.pr
+        && j.pr.is_some_and(|n| n>0) && p["operation"] == "update"
+        && p["job"] == j.id && p["kind"] == j.kind
+        && p["head"] == j.s("head") && p["branch"] == j.s("br")
+        && p["source"] == j.s("old") && p["base_branch"] == j.s("mn")
+        && crate::db::valid_git_sha(p["source"].as_str().unwrap_or(""))
+        && crate::db::valid_git_sha(p["base_sha"].as_str().unwrap_or(""))
+        && crate::db::valid_git_sha(p["head_sha"].as_str().unwrap_or(""))
+        && ci_tree_verified(&j.d,tree) && j.d["publish_tree"] == tree
+}
+
+// Validate the exact intent and job snapshot immediately before dispatch.
+fn update_dispatch_current(db: &crate::db::Db, j: &Job, checkpoint: &Value) -> rusqlite::Result<bool> {
+    if !update_publication_matches(j,checkpoint) { return Ok(false); }
+    let c = db.0.lock().unwrap();
+    c.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4
+         and pr is ?5 and t0=?6 and st='submit' and d=?7)
+         and exists(select 1 from kv where k=?8 and v=?9)
+         and exists(select 1 from rp where full=?2 and on_=1)
+         and coalesce((select v from kv where k=?10),'false')='false'",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,j.d.to_string(),
+            submit_publication_key(j),checkpoint.to_string(),format!("kill:{}",j.id)],
+        |row| row.get(0),
+    )
+}
+
+fn confirmed_update_target(j: &Job, checkpoint: &Value, remote: &Value, commit: &Value) -> bool {
+    let p = &checkpoint["publication"];
+    update_publication_matches(j,checkpoint)
+        && remote["state"] == "open"
+        && exact_submit_target(remote,&j.repo,j.pr.unwrap_or(0),p)
+        && remote["base"]["sha"] == p["base_sha"]
+        && commit["sha"] == p["head_sha"] && commit["tree"]["sha"] == p["tree"]
+}
+
+fn persist_confirmed_publication_sha(db: &crate::db::Db, j: &mut Job, checkpoint: &Value) -> rusqlite::Result<()> {
+    let invalid = || rusqlite::Error::InvalidQuery;
+    let sha = checkpoint["publication"]["head_sha"].as_str().filter(|s| crate::db::valid_git_sha(s)).ok_or_else(invalid)?;
+    let key = submit_publication_key(j);
+    let receipt = checkpoint.to_string();
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let raw: String = tx.query_row(
+        "select d from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6
+         and st='submit' and exists(select 1 from kv where k=?7 and v=?8)",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,key,receipt], |row| row.get(0),
+    )?;
+    let mut data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    if !data.is_object() || (!data["published_sha"].is_null() && data["published_sha"] != sha) {
+        return Err(invalid());
+    }
+    if checkpoint["publication"]["operation"] == "update" {
+        let mut stored = j.clone();
+        stored.d = data.clone();
+        if !update_publication_matches(&stored,checkpoint) { return Err(invalid()); }
+    }
+    data["published_sha"] = json!(sha);
+    let encoded = data.to_string();
+    if tx.execute("update jobs set d=?1 where id=?2 and st='submit' and d=?3",rusqlite::params![encoded,j.id,raw])? != 1 {
+        return Err(invalid());
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4
+         and pr is ?5 and t0=?6 and st='submit' and d=?7)
+         and exists(select 1 from kv where k=?8 and v=?9)",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,encoded,key,receipt], |row| row.get(0),
+    )?;
+    if !retained { return Err(invalid()); }
+    tx.commit()?;
+    j.d["published_sha"] = json!(sha);
+    crate::app::chg();
+    Ok(())
+}
+
+async fn recover_submit_publication(a: &Ax, j: &mut Job, checkpoint: &Value) -> R<(String,i64)> {
     let number = checkpoint["number"].as_i64().filter(|n| *n>0).ok_or_else(|| X::Defer("PR creation outcome uncertain; manual reconciliation required; no resend".into()))?;
     let remote = ghj(&["api",&format!("repos/{}/pulls/{number}",j.repo)],60).await.map_err(|e| X::Defer(format!("published PR verification unavailable: {e}")))?;
-    persist_submit_receipt(&a.db,j,checkpoint,&remote)
+    let result = if checkpoint["publication"]["operation"] == "update" {
+        if !update_publication_matches(j,checkpoint) {
+            return Err(X::Defer("update checkpoint identity changed; no resend".into()));
+        }
+        let p = &checkpoint["publication"];
+        let commit = ghj(&["api",&format!("repos/{}/git/commits/{}",p["head"].as_str().unwrap_or(""),p["head_sha"].as_str().unwrap_or(""))],60)
+            .await.map_err(|e| X::Defer(format!("published commit unavailable: {e}")))?;
+        if !confirmed_update_target(j,checkpoint,&remote,&commit) {
+            return Err(X::Defer("update outcome uncertain or target changed; manual reconciliation required; no resend".into()));
+        }
+        (submitted_pr_url(&j.repo,number),number)
+    } else {
+        if j.kind != "fix" { return Err(X::Defer("unknown publication checkpoint; no resend".into())); }
+        persist_submit_receipt(&a.db,j,checkpoint,&remote)?
+    };
+    persist_confirmed_publication_sha(&a.db,j,checkpoint)
+        .map_err(|e| X::Defer(format!("confirmed publication SHA not persisted: {e}; no resend")))?;
+    Ok(result)
 }
 
 // Record an already confirmed remote effect, not a new authorization.
@@ -4341,12 +4439,19 @@ fn finish_submit_job(db: &crate::db::Db, j: &Job, url: &str, number: i64) -> rus
                 || receipt["publication"]["job"] != j.id || receipt["publication"]["head_sha"] != proof {
                 return Err(invalid());
             }
-        } else if !matches!(j.kind.as_str(),"review" | "rebase") || j.pr != Some(number) || checkpoint.is_some() {
-            return Err(invalid());
+        } else {
+            let receipt: Value = serde_json::from_str(checkpoint.as_deref().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            let mut stored = j.clone();
+            stored.d = data.clone();
+            if !update_publication_matches(j,&receipt) || !update_publication_matches(&stored,&receipt)
+                || j.pr != Some(number) || receipt["publication"]["head_sha"] != proof {
+                return Err(invalid());
+            }
         }
     }
     // A registered new PR and its CI debt must survive the final transition.
-    // Review/rebase already bind an existing PR and have no creation intent.
+    // Review/rebase retain a distinct update intent in the same key.
     let registered = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<bool> {
         if dry || j.kind != "fix" { return Ok(true); }
         let charged = ci_budget_count(&data).ok_or_else(invalid)? as i64;
@@ -4728,34 +4833,56 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     )
     .await.map_err(|_| X::Defer("remote publication branch inventory unavailable; no push".into()))?;
     let rem = remote_branch_sha(&output,&br)?;
-    if let Some(source)=review_bound_head(j)?{
+    let update = if matches!(j.kind.as_str(),"review" | "rebase") {
         let number=j.pr.filter(|n|*n>0).ok_or_else(||X::Drop("PR operation has no original PR number".into()))?;
+        let old=j.s("old");
+        let source=review_bound_head(j)?.unwrap_or(&old);
         let remote=ghj(&["api",&format!("repos/{}/pulls/{number}",j.repo)],60).await.map_err(X::E)?;
-        rebase_base_matches(j, remote["base"]["ref"].as_str().unwrap_or(""), remote["base"]["sha"].as_str().unwrap_or(""))?;
+        let base_ref=remote["base"]["ref"].as_str().unwrap_or("");
+        let base_sha=remote["base"]["sha"].as_str().unwrap_or("");
+        rebase_base_matches(j,base_ref,base_sha)?;
         if !review_publish_target_matches(&remote,&j.repo,number,&hr,&br,source,&sha)
-            || remote["head"]["sha"].as_str()!=rem.as_deref(){
+            || remote["head"]["sha"].as_str()!=rem.as_deref()
+            || source != old || base_ref != j.s("mn") || !crate::db::valid_git_sha(base_sha) {
             return drop("PR operation publication target changed; no push; manual review required");
         }
-    }
+        Some(json!({"operation":"update","job":j.id,"kind":j.kind,"head":hr,"branch":br,
+                    "source":source,"base_branch":base_ref,"base_sha":base_sha,
+                    "head_sha":sha,"tree":j.s("publish_tree")}))
+    } else { None };
     kill(a, j)?;
     // A failed push receipt does not prove that the remote rejected the commit.
     // Keep this exact candidate and reconcile by read-only queries before
     // allowing any further publication or stage retry.
-    let push_result = if let Some(fo) = submit_branch_lease(&j.kind,&br,rem.as_deref(),&sha,&j.s("old"))? {
-        let imported_tree = lok(
-            a,
-            &j.repo,
-            &["rev-parse", &format!("{sha}^{{tree}}")],
-            false,
-            60,
-        ).await?;
-        let refspec = tested_publication_refspec(j, &sha, &imported_tree, &br)?;
+    let lease = submit_branch_lease(&j.kind,&br,rem.as_deref(),&sha,&j.s("old"))?;
+    let refspec = if lease.is_some() || update.is_some() {
+        let imported_tree = lok(a,&j.repo,&["rev-parse",&format!("{sha}^{{tree}}")],false,60).await?;
+        Some(tested_publication_refspec(j,&sha,&imported_tree,&br)?)
+    } else { None };
+    if lease.is_some() || update.is_some() {
         check_human_review_remote(j).await?;
-        kill(a, j)?;
+        kill(a,j)?;
+    }
+    let update_checkpoint = if let Some(publication) = update.as_ref() {
+        Some(begin_submit_publication(&a.db,j,&ti,publication,j.pr)
+            .map_err(|e| X::Defer(format!("could not persist PR update intent: {e}")))?)
+    } else { None };
+    let push_result = if let Some(fo) = lease {
+        let refspec = refspec.as_deref().ok_or_else(|| X::Defer("publication refspec unavailable; no push".into()))?;
+        if let Some(checkpoint) = update_checkpoint.as_ref() {
+            // No awaited preparation between the final local gates and push.
+            // Retain the intent if a gate fails; never treat it as permission
+            // to resend a potentially dispatched update after a restart.
+            kill(a,j)?;
+            if needs_owner_approval(a,j) || !update_dispatch_current(&a.db,j,checkpoint)
+                .map_err(|e| X::Defer(format!("PR update intent unavailable: {e}")))? {
+                return Err(X::Defer("PR update intent or authorization changed; no push".into()));
+            }
+        }
         lok(
             a,
             &j.repo,
-            &["push", "-q", &fo, &url, &refspec],
+            &["push", "-q", &fo, &url, refspec],
             true,
             600,
         )
@@ -4763,6 +4890,11 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     } else {
         Ok(String::new())
     };
+    if let Some(checkpoint) = update_checkpoint.as_ref() {
+        // The outcome of push (including a lost response) is reconciled by
+        // read-only PR/commit evidence; never invoke another push on retry.
+        return recover_submit_publication(a,j,checkpoint).await;
+    }
     let mut r2 = String::new();
     for i in 0..4 {
         if r2 == sha {
@@ -4791,11 +4923,6 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     // Apenas o SHA confirmado no GitHub pode ser usado por um futuro merge.
     j.d["published_sha"] = json!(sha);
     a.db.jd(j);
-    let pn = j.pr.unwrap_or(0);
-    if j.kind == "rebase" || j.kind == "review" {
-        let u = format!("https://github.com/{}/pull/{pn}", j.repo);
-        return Ok((u, pn));
-    }
     let hd = if hr == j.repo { br.clone() } else { format!("{}:{br}", hr.split('/').next().unwrap_or(&me)) };
     let publication = json!({
         "job": j.id, "test_cmd": f["test_cmd"], "tests": f["tests"],

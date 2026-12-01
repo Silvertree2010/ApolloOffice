@@ -3277,16 +3277,81 @@ mod t {
     }
 
     #[test]
+    fn confirmed_fix_receipt_restores_missing_sha_without_republication() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full) values('o/r')",pa![]);
+        let id = db.jnew("o/r",12,"fix","Fixture","","submit","",json!({}),None,0.0);
+        let mut j = db.jg(id).unwrap();
+        let sha = "a".repeat(40);
+        let p = json!({"job":id,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":sha,"base_branch":"main"});
+        let remote = json!({"number":12,"state":"open","html_url":"https://github.com/o/r/pull/12","base":{"repo":{"full_name":"o/r"},"ref":"main"},"head":{"repo":{"full_name":"o/r"},"ref":"fix","sha":sha}});
+        let checkpoint = begin_submit_publication(&db,&j,"Fixture",&p,Some(12)).unwrap();
+        persist_submit_receipt(&db,&j,&checkpoint,&remote).unwrap();
+        assert!(finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).is_err());
+        persist_confirmed_publication_sha(&db,&mut j,&checkpoint).unwrap();
+        finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).unwrap();
+        assert_eq!(db.jg(id).unwrap().d["published_sha"],sha);
+        assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint));
+    }
+
+    #[test]
     fn submission_completion_distinguishes_existing_pr_and_dry_run() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full) values('o/r')",pa![]);
         let sha = "a".repeat(40);
         for kind in ["review","rebase"] {
-            let id = db.jnew("o/r",12,kind,"Fixture","","submit","",json!({"published_sha":sha}),Some(12),0.0);
+            let old = "b".repeat(40);
+            let tree = "c".repeat(40);
+            let base = "d".repeat(40);
+            let id = db.jnew("o/r",12,kind,"Fixture","","submit","",json!({"head":"o/r","br":"fix","old":old,"mn":"main","ci_tree":tree,"ci_verified_at":1,"publish_tree":tree}),Some(12),0.0);
             let mut j = db.jg(id).unwrap();
-            j.d["published_sha"] = json!("b".repeat(40));
+            let p = json!({"operation":"update","job":id,"kind":kind,"head":"o/r","branch":"fix","source":old,"base_branch":"main","base_sha":base,"head_sha":sha,"tree":tree});
+            let checkpoint = begin_submit_publication(&db,&j,"Fixture",&p,Some(12)).unwrap();
+            assert!(update_dispatch_current(&db,&j,&checkpoint).unwrap());
+            let key = submit_publication_key(&j);
+            db.ks(&key,&json!({}));
+            assert!(!update_dispatch_current(&db,&j,&checkpoint).unwrap());
+            db.kd(&key);
+            assert!(!update_dispatch_current(&db,&j,&checkpoint).unwrap());
+            db.ks(&key,&checkpoint);
+            db.ks(&format!("kill:{id}"),&json!(true));
+            assert!(!update_dispatch_current(&db,&j,&checkpoint).unwrap());
+            db.kd(&format!("kill:{id}"));
+            db.run("update rp set on_=0 where full='o/r'",pa![]);
+            assert!(!update_dispatch_current(&db,&j,&checkpoint).unwrap());
+            db.run("update rp set on_=1 where full='o/r'",pa![]);
+            let mut altered = j.clone();
+            altered.d["ap"] = json!(true);
+            db.jd(&altered);
+            assert!(!update_dispatch_current(&db,&j,&checkpoint).unwrap());
+            db.jd(&j);
+            assert!(update_dispatch_current(&db,&j,&checkpoint).unwrap());
+            let mut remote = json!({"number":12,"state":"open","html_url":"https://github.com/o/r/pull/12","base":{"repo":{"full_name":"o/r"},"ref":"main","sha":base},"head":{"repo":{"full_name":"o/r"},"ref":"fix","sha":old}});
+            let commit = json!({"sha":sha,"tree":{"sha":tree}});
+            assert!(!confirmed_update_target(&j,&checkpoint,&remote,&commit));
+            remote["head"]["sha"] = json!(sha);
+            assert!(confirmed_update_target(&j,&checkpoint,&remote,&commit));
+            let mut wrong = commit.clone();
+            wrong["tree"]["sha"] = json!("e".repeat(40));
+            assert!(!confirmed_update_target(&j,&checkpoint,&remote,&wrong));
+            let mut wrong = remote.clone();
+            wrong["base"]["sha"] = json!("e".repeat(40));
+            assert!(!confirmed_update_target(&j,&checkpoint,&wrong,&commit));
+            assert!(begin_submit_publication(&db,&j,"Fixture",&p,Some(12)).is_err());
             assert!(finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).is_err());
-            j = db.jg(id).unwrap();
+            db.run("create trigger fault after update on jobs begin update jobs set d=old.d where id=new.id; end",pa![]);
+            assert!(persist_confirmed_publication_sha(&db,&mut j,&checkpoint).is_err());
+            assert!(j.d["published_sha"].is_null());
+            assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint.clone()));
+            db.run("drop trigger fault",pa![]);
+            persist_confirmed_publication_sha(&db,&mut j,&checkpoint).unwrap();
+            let mut drifted = j.clone();
+            drifted.d["publish_tree"] = json!("e".repeat(40));
+            db.jd(&drifted);
+            assert!(finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).is_err());
+            assert_eq!(db.jg(id).unwrap().st,"submit");
+            assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint.clone()));
+            db.jd(&j);
             finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).unwrap();
             assert_eq!(db.jg(id).unwrap().pr,Some(12));
         }
