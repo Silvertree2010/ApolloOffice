@@ -1202,7 +1202,7 @@ pub fn pending(cs: Vec<Value>, last: &str) -> Vec<Value> {
         .collect()
 }
 
-async fn comments(r: &str, n: i64, me: &str) -> R<Vec<Value>> {
+pub(crate) async fn comments(r: &str, n: i64, me: &str) -> R<Vec<Value>> {
     let bot = Regex::new(r"(?i)\[bot\]$|^github-actions$|^dependabot").unwrap();
     let (u1, u2, u3) = (
         format!("repos/{r}/issues/{n}/comments?per_page=100"),
@@ -1304,7 +1304,7 @@ impl PusherScan {
     }
 }
 
-async fn pushers(r: &str, n: i64) -> Result<Vec<String>, String> {
+pub(crate) async fn pushers(r: &str, n: i64) -> Result<Vec<String>, String> {
     let (owner, name) = r.split_once('/').ok_or("invalid repository")?;
     let query = r#"query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviews(first:100,after:$cursor,states:CHANGES_REQUESTED){totalCount nodes{id authorCanPushToRepository} pageInfo{hasNextPage endCursor}}}}}"#;
     let query_arg = format!("query={query}");
@@ -1703,7 +1703,7 @@ fn valid_pr_base(v: &Value) -> R<String> {
         .ok_or_else(|| X::E("missing PR base branch".into()))
 }
 
-fn pending_checked(cs: Vec<Value>, last: &str) -> R<Vec<Value>> {
+pub(crate) fn pending_checked(cs: Vec<Value>, last: &str) -> R<Vec<Value>> {
     if issue_updated_at(last).is_none()
         || cs
             .iter()
@@ -1817,7 +1817,9 @@ pub(crate) async fn recheck_review_evidence(
 
 // Guard's existing per-input limit is 3500 bytes. Never authorize a human
 // comment based on only its prefix, or acknowledge its deferred receipt.
-fn defer_oversized_comments(rows: &mut Vec<Value>) -> std::collections::BTreeSet<String> {
+pub(crate) fn defer_oversized_comments(
+    rows: &mut Vec<Value>,
+) -> std::collections::BTreeSet<String> {
     let mut deferred = std::collections::BTreeSet::new();
     rows.retain(|row| {
         if row["t"].as_str().is_none_or(|text| text.len() > 3500) {
@@ -2020,12 +2022,6 @@ async fn watch_pr(
         a.say("watcher", &format!("{tag} closed without merge"), None);
         return Ok(());
     }
-    let hd = format!(
-        "{}/{}",
-        v["headRepositoryOwner"]["login"].as_str().unwrap_or(""),
-        v["headRepository"]["name"].as_str().unwrap_or("")
-    );
-    let hrn = v["headRefName"].as_str().unwrap_or("").to_string();
     // The Watcher records the observed HEAD and wakes the Steward. Only
     // the Steward may decide whether to enqueue an automatic conflict repair.
     if v["mergeable"] == "CONFLICTING" && v["headRepositoryOwner"]["login"].as_str() == Some(me) {
@@ -2041,356 +2037,7 @@ async fn watch_pr(
         a.db.ks(&format!("ws:{tag}"), &json!(now()));
         return Ok(());
     }
-    let first = !p["d"]["seen"].as_bool().unwrap_or(false);
-    let cs = match comments(&r, n, me).await {
-        Ok(x) => x,
-        Err(e) => {
-            a.say(
-                "watcher",
-                &format!("{tag}: {}", crate::sh::head(&errm(&e), 200)),
-                None,
-            );
-            return Ok(());
-        }
-    };
-    let cr: Vec<String> = if v["reviewDecision"] == "CHANGES_REQUESTED" {
-        match pushers(&r, n).await {
-            Ok(ids) => ids,
-            Err(error) => {
-                a.say(
-                    "watcher",
-                    &format!(
-                        "{tag}: reviewer permissions unavailable: {}",
-                        crate::sh::head(&error, 160)
-                    ),
-                    None,
-                );
-                return Ok(());
-            }
-        }
-    } else {
-        vec![]
-    };
-    let observed_comments = cs.clone();
-    let mut nw = Vec::new();
-    for c in cs {
-        let id = c["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| X::E("PR comment has no identifier".into()))?;
-        if !a
-            .db
-            .comment_acknowledged(&r, id)
-            .map_err(|e| X::E(e.to_string()))?
-        {
-            nw.push(c);
-        }
-    }
-    let received_ids: Vec<String> = nw
-        .iter()
-        .filter_map(|c| c["id"].as_str().map(String::from))
-        .collect();
-    let source_base = v["baseRefOid"]
-        .as_str()
-        .ok_or_else(|| X::E("open PR base SHA unavailable".into()))?;
-    let target = (source_head.as_str(), source_base);
-    let evidence = crate::steward::CommentReviewEvidence {
-        repo: &r,
-        number: n,
-        updated: &up,
-        login: me,
-        original: &v,
-        comments: &observed_comments,
-        authorized_review_ids: &cr,
-    };
-    let attempt = match crate::steward::prepare_comment_review(
-        a,
-        &evidence,
-        target,
-        has_pending,
-        &received_ids,
-    )
-    .await?
-    {
-        crate::steward::ReviewPreparation::Reserved(attempt) => Some(attempt),
-        crate::steward::ReviewPreparation::Empty => None,
-        crate::steward::ReviewPreparation::Deferred => {
-            a.say(
-                "watcher",
-                &format!("{tag}: review analysis deferred by admission gate"),
-                None,
-            );
-            return Ok(());
-        }
-    };
-    let mut batch_acked = false;
-    let mut outbound = Value::Null;
-    if first && !nw.is_empty() {
-        let lc = ghj(
-            &[
-                "pr",
-                "view",
-                &n.to_string(),
-                "-R",
-                &r,
-                "--json",
-                "commits",
-                "--jq",
-                ".commits[-1].committedDate",
-            ],
-            60,
-        )
-        .await
-        .map_err(X::E)?;
-        nw = pending_checked(nw, lc.as_str().unwrap_or(""))?;
-    }
-    // Oversized comments remain in the durable inbox without acknowledgement.
-    // Other comments can be handled independently; the existing retry
-    // window stays active while any receipt remains pending.
-    let deferred = defer_oversized_comments(&mut nw);
-    let ack_ids: Vec<String> = received_ids
-        .iter()
-        .filter(|id| !deferred.contains(id.as_str()))
-        .cloned()
-        .collect();
-    if !deferred.is_empty() {
-        a.say(
-            "watcher",
-            &format!(
-                "{tag}: {} comment(s) exceed complete Guard input limit; manual review required",
-                deferred.len()
-            ),
-            None,
-        );
-        if nw.is_empty() && ack_ids.is_empty() {
-            if let Some(attempt) = attempt {
-                attempt.release().map_err(|e| X::E(e.to_string()))?;
-            }
-            return Ok(());
-        }
-    }
-    if !nw.is_empty() {
-        a.say(
-            "watcher",
-            &format!("{tag}: {} new comment(s)", nw.len()),
-            None,
-        );
-        let g = guard_repo(
-            a,
-            nw.iter()
-                .map(|c| {
-                    (
-                        c["id"].as_str().unwrap_or("").to_string(),
-                        c["t"].as_str().unwrap_or("").to_string(),
-                    )
-                })
-                .collect(),
-            "watcher",
-            &r,
-        )
-        .await?;
-        for c in nw.iter().filter(|c| {
-            g[c["id"].as_str().unwrap_or("")]["inj"]
-                .as_bool()
-                .unwrap_or(false)
-        }) {
-            a.note(
-                "Guard: suspicious comment",
-                &format!(
-                    "{tag} by {}: {}\n{}",
-                    c["by"].as_str().unwrap_or(""),
-                    g[c["id"].as_str().unwrap_or("")]["why"]
-                        .as_str()
-                        .unwrap_or(""),
-                    v["url"].as_str().unwrap_or("")
-                ),
-                4,
-            );
-        }
-        let okc: Vec<&Value> = nw
-            .iter()
-            .filter(|c| {
-                !g[c["id"].as_str().unwrap_or("")]["inj"]
-                    .as_bool()
-                    .unwrap_or(false)
-            })
-            .collect();
-        if !okc.is_empty() {
-            let mc: Vec<&Value> = okc
-                .iter()
-                .filter(|c| crate::steward::maintainer_comment(c, &cr))
-                .cloned()
-                .collect();
-            let ma = !mc.is_empty();
-            let src: &Vec<&Value> = if ma { &mc } else { &okc };
-            let pv = ghj(
-                &[
-                    "pr",
-                    "view",
-                    &n.to_string(),
-                    "-R",
-                    &r,
-                    "--json",
-                    "number,body,files,headRefOid,baseRefOid,updatedAt,changedFiles",
-                ],
-                60,
-            )
-            .await
-            .map_err(X::E)?;
-            if pv["number"] != n
-                || pv["headRefOid"] != source_head
-                || pv["baseRefOid"] != v["baseRefOid"]
-                || pv["updatedAt"] != up
-                || !pv["files"].as_array().is_some_and(|files| {
-                    pv["changedFiles"].as_u64() == Some(files.len() as u64)
-                        && files
-                            .iter()
-                            .all(|f| f["path"].as_str().is_some_and(|p| !p.is_empty()))
-                })
-            {
-                return Err(X::E("PR file list is unavailable".into()));
-            }
-            let fl = pv["files"]
-                .as_array()
-                .map(|x| {
-                    x.iter()
-                        .filter_map(|f| f["path"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            let pr = format!(
-                "PR {tag}: {}\n\n{}\n\n{}\n\n{}",
-                v["title"].as_str().unwrap_or(""),
-                wrap(
-                    "description",
-                    &crate::sh::head(pv["body"].as_str().unwrap_or(""), 4000)
-                ),
-                wrap("files", &crate::sh::head(&fl, 2000)),
-                src.iter()
-                    .map(|c| wrap(
-                        c["id"].as_str().unwrap_or(""),
-                        &format!(
-                            "{} by {} ({})\n\n{}",
-                            c["k"].as_str().unwrap_or(""),
-                            c["by"].as_str().unwrap_or(""),
-                            c["as"].as_str().unwrap_or(""),
-                            crate::sh::head(c["t"].as_str().unwrap_or(""), 4000)
-                        )
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            );
-            let decision = crate::steward::decide_comment_review(a, &r, pr, ma, me).await?;
-            let by = okc
-                .iter()
-                .filter_map(|c| c["by"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let act = decision.action_requested;
-            outbound = decision.reply;
-            if let Some(ch) = decision.change {
-                let data = json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "test_cmd": p["d"]["test_cmd"],"source_head":source_head});
-                let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
-                if !crate::steward::admit_comment_review(
-                    a,
-                    crate::steward::CommentReviewEvidence {
-                        repo: &r,
-                        number: n,
-                        updated: &up,
-                        login: me,
-                        original: &v,
-                        comments: &observed_comments,
-                        authorized_review_ids: &cr,
-                    },
-                    &ack_ids,
-                    &request,
-                    attempt
-                        .as_ref()
-                        .ok_or_else(|| X::E("Missing review attempt".into()))?,
-                )
-                .await?
-                {
-                    a.say(
-                        "watcher",
-                        &format!("{tag}: new review deferred until active review finishes"),
-                        None,
-                    );
-                    if let Some(attempt) = attempt {
-                        attempt.release().map_err(|e| X::E(e.to_string()))?;
-                    }
-                    return Ok(());
-                }
-                batch_acked = true;
-                a.flow("watcher", "fixer", "review");
-                a.say(
-                    "watcher",
-                    &format!("{tag}: change requested by {by}, sent to Fixer"),
-                    None,
-                );
-                a.note(
-                    "Change requested",
-                    &format!(
-                        "{tag} ({by}): {ch}\n\nDraft reply:\n{}\n{}",
-                        decision.draft.as_str().unwrap_or("-"),
-                        v["url"].as_str().unwrap_or("")
-                    ),
-                    4,
-                );
-            } else {
-                a.say(
-                    "watcher",
-                    &format!(
-                        "{tag}: {by} commented{}",
-                        if act && !ma {
-                            " (not a maintainer, not applied)"
-                        } else {
-                            ""
-                        }
-                    ),
-                    None,
-                );
-                a.note(
-                    &format!("Comment on {tag}"),
-                    &format!(
-                        "{by}: {}\n\nDraft reply:\n{}\n{}",
-                        crate::sh::head(
-                            okc.last().and_then(|c| c["t"].as_str()).unwrap_or(""),
-                            600
-                        ),
-                        decision.draft.as_str().unwrap_or("-"),
-                        v["url"].as_str().unwrap_or("")
-                    ),
-                    3,
-                );
-            }
-        }
-    }
-    // Advance the comment cursor only after successful analysis and queue persistence.
-    if !batch_acked {
-        crate::steward::acknowledge_comment_review(
-            a,
-            crate::steward::CommentReviewEvidence {
-                repo: &r,
-                number: n,
-                updated: &up,
-                login: me,
-                original: &v,
-                comments: &observed_comments,
-                authorized_review_ids: &cr,
-            },
-            target,
-            (&ack_ids, attempt.as_ref()),
-            &outbound,
-        )
-        .await?;
-    }
-
-    if let Some(attempt) = attempt {
-        attempt.release().map_err(|e| X::E(e.to_string()))?;
-    }
-    a.db.ks(&format!("ws:{tag}"), &json!(now()));
-    Ok(())
+    crate::steward::process_open_review(a, p, v, me, has_pending, up, source_head).await
 }
 
 pub(crate) fn reply_confirmed(rows: &[Value], author: &str, body: &str) -> bool {

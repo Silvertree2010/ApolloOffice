@@ -381,7 +381,7 @@ pub fn assess(prs: &[Value]) -> Vec<Value> {
 
 // Keep the legacy authorization policy in one place. A reviewer's push
 // permission applies only to its own CHANGES_REQUESTED review identity.
-pub(crate) fn maintainer_comment(comment: &Value, authorized_review_ids: &[String]) -> bool {
+fn maintainer_comment(comment: &Value, authorized_review_ids: &[String]) -> bool {
     matches!(
         comment["as"].as_str(),
         Some("OWNER" | "MEMBER" | "COLLABORATOR")
@@ -397,7 +397,7 @@ pub(crate) fn maintainer_comment(comment: &Value, authorized_review_ids: &[Strin
 // The Steward interprets the review verdict. Keep the existing Watcher
 // provider role and maintainer authorization; neither a provider verdict
 // nor an unprivileged comment can independently authorize a repair.
-pub(crate) struct CommentReviewDecision {
+struct CommentReviewDecision {
     pub(crate) action_requested: bool,
     pub(crate) change: Option<String>,
     pub(crate) reply: Value,
@@ -438,7 +438,7 @@ fn comment_review_decision(
     })
 }
 
-pub(crate) async fn decide_comment_review(
+async fn decide_comment_review(
     a: &Ax,
     repo: &str,
     prompt: String,
@@ -455,7 +455,7 @@ pub(crate) async fn decide_comment_review(
 
 // Keep the remote evidence refresh and the transactional admission together.
 // Watcher supplies observations; Steward owns the final review admission.
-pub(crate) struct CommentReviewEvidence<'a> {
+struct CommentReviewEvidence<'a> {
     pub(crate) repo: &'a str,
     pub(crate) number: i64,
     pub(crate) updated: &'a str,
@@ -481,13 +481,13 @@ impl CommentReviewEvidence<'_> {
 
 // Keep receipt reconciliation, durable ingestion and retry admission in
 // Steward. The Watcher receives the outcome, not the database policy.
-pub(crate) enum ReviewPreparation {
+enum ReviewPreparation {
     Empty,
     Deferred,
     Reserved(crate::db::ReviewAttempt),
 }
 
-pub(crate) async fn prepare_comment_review(
+async fn prepare_comment_review(
     a: &Ax,
     evidence: &CommentReviewEvidence<'_>,
     target: (&str, &str),
@@ -529,7 +529,7 @@ pub(crate) async fn prepare_comment_review(
     })
 }
 
-pub(crate) async fn acknowledge_comment_review(
+async fn acknowledge_comment_review(
     a: &Ax,
     evidence: CommentReviewEvidence<'_>,
     target: (&str, &str),
@@ -548,7 +548,7 @@ pub(crate) async fn acknowledge_comment_review(
     .map_err(|error| crate::app::X::E(error.to_string()))
 }
 
-pub(crate) async fn admit_comment_review(
+async fn admit_comment_review(
     a: &Ax,
     evidence: CommentReviewEvidence<'_>,
     ids: &[String],
@@ -565,6 +565,385 @@ pub(crate) async fn admit_comment_review(
         attempt,
     )
     .map_err(|error| crate::app::X::E(error.to_string()))
+}
+
+// Own the entire automatic open-PR review workflow in Steward. Watcher
+// persists the observation, detects changes and delegates here; it does not
+// select comments for repair, run review analysis or admit review work.
+pub(crate) async fn process_open_review(
+    a: &Ax,
+    p: Value,
+    v: Value,
+    me: &str,
+    has_pending: bool,
+    up: String,
+    source_head: String,
+) -> crate::app::R<()> {
+    use crate::ai::wrap;
+    use crate::app::X;
+    use crate::wk::{
+        comments, defer_oversized_comments, errm, guard_repo, pending_checked, pushers,
+    };
+
+    let r = p["repo"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| X::E("tracked PR without repository".into()))?
+        .to_string();
+    let n = p["num"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| X::E("tracked PR without number".into()))?;
+    let tag = format!("{r}#{n}");
+    let hd = format!(
+        "{}/{}",
+        v["headRepositoryOwner"]["login"].as_str().unwrap_or(""),
+        v["headRepository"]["name"].as_str().unwrap_or("")
+    );
+    let hrn = v["headRefName"].as_str().unwrap_or("").to_string();
+    let first = !p["d"]["seen"].as_bool().unwrap_or(false);
+    let cs = match comments(&r, n, me).await {
+        Ok(x) => x,
+        Err(e) => {
+            a.say(
+                "watcher",
+                &format!("{tag}: {}", crate::sh::head(&errm(&e), 200)),
+                None,
+            );
+            return Ok(());
+        }
+    };
+    let cr: Vec<String> = if v["reviewDecision"] == "CHANGES_REQUESTED" {
+        match pushers(&r, n).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                a.say(
+                    "watcher",
+                    &format!(
+                        "{tag}: reviewer permissions unavailable: {}",
+                        crate::sh::head(&error, 160)
+                    ),
+                    None,
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        vec![]
+    };
+    let observed_comments = cs.clone();
+    let mut nw = Vec::new();
+    for c in cs {
+        let id = c["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| X::E("PR comment has no identifier".into()))?;
+        if !a
+            .db
+            .comment_acknowledged(&r, id)
+            .map_err(|e| X::E(e.to_string()))?
+        {
+            nw.push(c);
+        }
+    }
+    let received_ids: Vec<String> = nw
+        .iter()
+        .filter_map(|c| c["id"].as_str().map(String::from))
+        .collect();
+    let source_base = v["baseRefOid"]
+        .as_str()
+        .ok_or_else(|| X::E("open PR base SHA unavailable".into()))?;
+    let target = (source_head.as_str(), source_base);
+    let evidence = CommentReviewEvidence {
+        repo: &r,
+        number: n,
+        updated: &up,
+        login: me,
+        original: &v,
+        comments: &observed_comments,
+        authorized_review_ids: &cr,
+    };
+    let attempt =
+        match prepare_comment_review(a, &evidence, target, has_pending, &received_ids).await? {
+            ReviewPreparation::Reserved(attempt) => Some(attempt),
+            ReviewPreparation::Empty => None,
+            ReviewPreparation::Deferred => {
+                a.say(
+                    "watcher",
+                    &format!("{tag}: review analysis deferred by admission gate"),
+                    None,
+                );
+                return Ok(());
+            }
+        };
+    let mut batch_acked = false;
+    let mut outbound = Value::Null;
+    if first && !nw.is_empty() {
+        let lc = ghj(
+            &[
+                "pr",
+                "view",
+                &n.to_string(),
+                "-R",
+                &r,
+                "--json",
+                "commits",
+                "--jq",
+                ".commits[-1].committedDate",
+            ],
+            60,
+        )
+        .await
+        .map_err(X::E)?;
+        nw = pending_checked(nw, lc.as_str().unwrap_or(""))?;
+    }
+    // Oversized comments remain in the durable inbox without acknowledgement.
+    // Other comments can be handled independently; the existing retry
+    // window stays active while any receipt remains pending.
+    let deferred = defer_oversized_comments(&mut nw);
+    let ack_ids: Vec<String> = received_ids
+        .iter()
+        .filter(|id| !deferred.contains(id.as_str()))
+        .cloned()
+        .collect();
+    if !deferred.is_empty() {
+        a.say(
+            "watcher",
+            &format!(
+                "{tag}: {} comment(s) exceed complete Guard input limit; manual review required",
+                deferred.len()
+            ),
+            None,
+        );
+        if nw.is_empty() && ack_ids.is_empty() {
+            if let Some(attempt) = attempt {
+                attempt.release().map_err(|e| X::E(e.to_string()))?;
+            }
+            return Ok(());
+        }
+    }
+    if !nw.is_empty() {
+        a.say(
+            "watcher",
+            &format!("{tag}: {} new comment(s)", nw.len()),
+            None,
+        );
+        let g = guard_repo(
+            a,
+            nw.iter()
+                .map(|c| {
+                    (
+                        c["id"].as_str().unwrap_or("").to_string(),
+                        c["t"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect(),
+            "watcher",
+            &r,
+        )
+        .await?;
+        for c in nw.iter().filter(|c| {
+            g[c["id"].as_str().unwrap_or("")]["inj"]
+                .as_bool()
+                .unwrap_or(false)
+        }) {
+            a.note(
+                "Guard: suspicious comment",
+                &format!(
+                    "{tag} by {}: {}\n{}",
+                    c["by"].as_str().unwrap_or(""),
+                    g[c["id"].as_str().unwrap_or("")]["why"]
+                        .as_str()
+                        .unwrap_or(""),
+                    v["url"].as_str().unwrap_or("")
+                ),
+                4,
+            );
+        }
+        let okc: Vec<&Value> = nw
+            .iter()
+            .filter(|c| {
+                !g[c["id"].as_str().unwrap_or("")]["inj"]
+                    .as_bool()
+                    .unwrap_or(false)
+            })
+            .collect();
+        if !okc.is_empty() {
+            let mc: Vec<&Value> = okc
+                .iter()
+                .filter(|c| maintainer_comment(c, &cr))
+                .cloned()
+                .collect();
+            let ma = !mc.is_empty();
+            let src: &Vec<&Value> = if ma { &mc } else { &okc };
+            let pv = ghj(
+                &[
+                    "pr",
+                    "view",
+                    &n.to_string(),
+                    "-R",
+                    &r,
+                    "--json",
+                    "number,body,files,headRefOid,baseRefOid,updatedAt,changedFiles",
+                ],
+                60,
+            )
+            .await
+            .map_err(X::E)?;
+            if pv["number"] != n
+                || pv["headRefOid"] != source_head
+                || pv["baseRefOid"] != v["baseRefOid"]
+                || pv["updatedAt"] != up
+                || !pv["files"].as_array().is_some_and(|files| {
+                    pv["changedFiles"].as_u64() == Some(files.len() as u64)
+                        && files
+                            .iter()
+                            .all(|f| f["path"].as_str().is_some_and(|p| !p.is_empty()))
+                })
+            {
+                return Err(X::E("PR file list is unavailable".into()));
+            }
+            let fl = pv["files"]
+                .as_array()
+                .map(|x| {
+                    x.iter()
+                        .filter_map(|f| f["path"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let pr = format!(
+                "PR {tag}: {}\n\n{}\n\n{}\n\n{}",
+                v["title"].as_str().unwrap_or(""),
+                wrap(
+                    "description",
+                    &crate::sh::head(pv["body"].as_str().unwrap_or(""), 4000)
+                ),
+                wrap("files", &crate::sh::head(&fl, 2000)),
+                src.iter()
+                    .map(|c| wrap(
+                        c["id"].as_str().unwrap_or(""),
+                        &format!(
+                            "{} by {} ({})\n\n{}",
+                            c["k"].as_str().unwrap_or(""),
+                            c["by"].as_str().unwrap_or(""),
+                            c["as"].as_str().unwrap_or(""),
+                            crate::sh::head(c["t"].as_str().unwrap_or(""), 4000)
+                        )
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            );
+            let decision = decide_comment_review(a, &r, pr, ma, me).await?;
+            let by = okc
+                .iter()
+                .filter_map(|c| c["by"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let act = decision.action_requested;
+            outbound = decision.reply;
+            if let Some(ch) = decision.change {
+                let data = json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "test_cmd": p["d"]["test_cmd"],"source_head":source_head});
+                let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
+                if !admit_comment_review(
+                    a,
+                    CommentReviewEvidence {
+                        repo: &r,
+                        number: n,
+                        updated: &up,
+                        login: me,
+                        original: &v,
+                        comments: &observed_comments,
+                        authorized_review_ids: &cr,
+                    },
+                    &ack_ids,
+                    &request,
+                    attempt
+                        .as_ref()
+                        .ok_or_else(|| X::E("Missing review attempt".into()))?,
+                )
+                .await?
+                {
+                    a.say(
+                        "watcher",
+                        &format!("{tag}: new review deferred until active review finishes"),
+                        None,
+                    );
+                    if let Some(attempt) = attempt {
+                        attempt.release().map_err(|e| X::E(e.to_string()))?;
+                    }
+                    return Ok(());
+                }
+                batch_acked = true;
+                a.flow("watcher", "fixer", "review");
+                a.say(
+                    "watcher",
+                    &format!("{tag}: change requested by {by}, sent to Fixer"),
+                    None,
+                );
+                a.note(
+                    "Change requested",
+                    &format!(
+                        "{tag} ({by}): {ch}\n\nDraft reply:\n{}\n{}",
+                        decision.draft.as_str().unwrap_or("-"),
+                        v["url"].as_str().unwrap_or("")
+                    ),
+                    4,
+                );
+            } else {
+                a.say(
+                    "watcher",
+                    &format!(
+                        "{tag}: {by} commented{}",
+                        if act && !ma {
+                            " (not a maintainer, not applied)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None,
+                );
+                a.note(
+                    &format!("Comment on {tag}"),
+                    &format!(
+                        "{by}: {}\n\nDraft reply:\n{}\n{}",
+                        crate::sh::head(
+                            okc.last().and_then(|c| c["t"].as_str()).unwrap_or(""),
+                            600
+                        ),
+                        decision.draft.as_str().unwrap_or("-"),
+                        v["url"].as_str().unwrap_or("")
+                    ),
+                    3,
+                );
+            }
+        }
+    }
+    // Advance the comment cursor only after successful analysis and queue persistence.
+    if !batch_acked {
+        acknowledge_comment_review(
+            a,
+            CommentReviewEvidence {
+                repo: &r,
+                number: n,
+                updated: &up,
+                login: me,
+                original: &v,
+                comments: &observed_comments,
+                authorized_review_ids: &cr,
+            },
+            target,
+            (&ack_ids, attempt.as_ref()),
+            &outbound,
+        )
+        .await?;
+    }
+
+    if let Some(attempt) = attempt {
+        attempt.release().map_err(|e| X::E(e.to_string()))?;
+    }
+    a.db.ks(&format!("ws:{tag}"), &json!(now()));
+    Ok(())
 }
 
 // Retain the legacy permission: only a locally tracked open PR whose

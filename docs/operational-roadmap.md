@@ -315,8 +315,10 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
   - [#362](https://github.com/croquete1/ApolloOffice/pull/362) CI 46545306246 verde Ubuntu/Windows; daemon isolado confirmou late-head, late-base, late-revocation sem reserva/PUT e controlo positivo com recibo. Sincronização com #361 exige novo CI. F03.2 permanece aberto: não inferir atomicidade distribuída nem autorização contra GitHub real.
 
+  - [#362](https://github.com/croquete1/ApolloOffice/pull/362) CI sincronizado 46546645793 verde Ubuntu/Windows (587 Rust/6 ignorados), três gates tardios e controlo positivo confirmados, integrada em `f6d817d6344821a9a99435f9b3139cc341e92728`; pós-merge 46547733342 em execução na observação. Lacuna F03.1: Watcher ainda coordenava Guard, seleção de comentários, análise e admissão apesar dos helpers Steward; lote seguinte move o fluxo integral sem mudar autorização, fornecedor, inputs ou recibos. F03.1/2 não encerrados sem aceitação do HEAD final.
+
 ### F04 / P0 — SQLite
-  - [#361](https://github.com/croquete1/ApolloOffice/pull/361) CI 46544450777 verde Ubuntu/Windows (587 Rust/6 ignorados); persistência Watcher com verificação de leitura, rollback e preservação de metadados concorrentes. Integrada em `4f50e76f2ad7a2c9fa0eba6676c43bb30bc9b38e`; pós-merge [46546505841](https://github.com/croquete1/ApolloOffice/actions/runs/46546505841) em execução na observação. F04.1/2 continuam abertos.
+  - [#361](https://github.com/croquete1/ApolloOffice/pull/361) CI 46544450777 verde Ubuntu/Windows (587 Rust/6 ignorados); persistência Watcher com verificação de leitura, rollback e preservação de metadados concorrentes. Integrada em `4f50e76f2ad7a2c9fa0eba6676c43bb30bc9b38e`; pós-merge [46546505841](https://github.com/croquete1/ApolloOffice/actions/runs/46546505841) verde Ubuntu/Windows. F04.1/2 continuam abertos.
   - [#355](https://github.com/croquete1/ApolloOffice/pull/355) CI 46535180196 verde, registo de falha Scout em transação e rollback verificados. Integrada em `e04913dd20c559580ee752e82b18b25d6780953a`, pós-merge 46536177546 verde Ubuntu/Windows.
 - [ ] Result explícito em operações críticas, sem confundir erro com ausência de registos; migrações versionadas e transacionais.
 - [ ] Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.
