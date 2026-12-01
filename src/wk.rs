@@ -1903,7 +1903,9 @@ async fn watch_pr(
     } else {
         0
     };
-    if gap > 0 && !has_pending {
+    // An unacknowledged observation must not inherit the old polling
+    // cooldown after a crash between metadata persistence and notification.
+    if gap > 0 && !has_pending && p["d"]["seen"] == true && p["d"]["comment_seen_at"] == p["upd"] {
         let sk = format!("ws:{r}#{n}");
         if !lu.contains_key(&r) {
             let m = match crate::gh::open_pr_updates(&r).await {
@@ -2037,7 +2039,10 @@ async fn watch_pr(
         a.db.ks(&format!("ws:{tag}"), &json!(now()));
         return Ok(());
     }
-    crate::steward::process_open_review(a, p, v, me, has_pending, up, source_head).await
+    // A notification is only a wake hint. The persisted PR metadata and
+    // cursor/receipts are the work source, including after process restart.
+    a.steward_review_wake.notify_one();
+    Ok(())
 }
 
 pub(crate) fn reply_confirmed(rows: &[Value], author: &str, body: &str) -> bool {

@@ -570,7 +570,7 @@ async fn admit_comment_review(
 // Own the entire automatic open-PR review workflow in Steward. Watcher
 // persists the observation, detects changes and delegates here; it does not
 // select comments for repair, run review analysis or admit review work.
-pub(crate) async fn process_open_review(
+async fn process_open_review(
     a: &Ax,
     p: Value,
     v: Value,
@@ -1216,6 +1216,112 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
 }
 
 // A revalidação aprovada deve antecipar a próxima reconciliação, sem dispensar gates.
+// The wake is intentionally not an authorization or a queue of remote
+// payloads. Recover outstanding observations from SQLite, and independently
+// refresh their identity before entering the existing review workflow.
+async fn review_observed_pr(a: &Ax, p: Value, me: &str) -> crate::app::R<()> {
+    use crate::app::X;
+    let repo = p["repo"]
+        .as_str()
+        .ok_or_else(|| X::E("missing PR repository".into()))?;
+    let number = p["num"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| X::E("missing PR number".into()))?;
+    let has_pending =
+        a.db.has_pending_review(repo, number)
+            .map_err(|error| X::E(error.to_string()))?;
+    if !has_pending && p["d"]["seen"] == true && p["d"]["comment_seen_at"] == p["upd"] {
+        return Ok(());
+    }
+    let Some(head) = p["d"]["watcher_head"]
+        .as_str()
+        .filter(|s| crate::db::valid_git_sha(s))
+    else {
+        return Ok(());
+    };
+    let Some(base) = p["d"]["watcher_base_sha"]
+        .as_str()
+        .filter(|s| crate::db::valid_git_sha(s))
+    else {
+        return Ok(());
+    };
+    let Some(updated) = p["upd"]
+        .as_str()
+        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+    else {
+        return Ok(());
+    };
+    let fresh = ghj(
+        &["pr", "view", &number.to_string(), "-R", repo, "--json",
+          "number,state,mergedAt,updatedAt,title,url,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision,headRefOid"],
+        60,
+    ).await.map_err(X::E)?;
+    if fresh["number"] != number
+        || fresh["state"] != "OPEN"
+        || !fresh["mergedAt"].is_null()
+        || fresh["headRefOid"] != head
+        || fresh["baseRefOid"] != base
+        || fresh["baseRefName"] != p["d"]["base"]
+        || fresh["updatedAt"] != updated
+    {
+        return Ok(());
+    }
+    if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (updated, head) = (updated.to_string(), head.to_string());
+    process_open_review(a, p, fresh, me, has_pending, updated, head).await
+}
+
+async fn review_observations(a: &Ax) -> crate::app::R<()> {
+    use crate::app::X;
+    let me = crate::gh::login(a).await;
+    if me.trim().is_empty() {
+        return Err(X::E("GitHub identity unavailable".into()));
+    }
+    let rows =
+        a.db.try_all(
+            "select prs.* from prs join rp on rp.full=prs.repo
+         where prs.st='open' and rp.on_=1 order by prs.repo,prs.num",
+            pa![],
+        )
+        .map_err(|error| X::E(error.to_string()))?;
+    for p in rows {
+        if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let tag = format!("{}#{}", p["repo"].as_str().unwrap_or("?"), p["num"]);
+        if let Err(error) = review_observed_pr(a, p, &me).await {
+            a.say(
+                "watcher",
+                &format!(
+                    "{tag}: processing deferred: {}",
+                    crate::sh::head(&crate::wk::errm(&error), 200)
+                ),
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+// Single consumer: no provider fan-out, no unbounded notification queue.
+// Periodic reconciliation recovers coalesced/lost wakes and restart gaps.
+pub(crate) async fn run_open_reviews(a: Ax) {
+    loop {
+        if !a.hold("watcher") && !a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Err(error) = review_observations(&a).await {
+                a.say("watcher", &crate::wk::errm(&error), None);
+            }
+        }
+        tokio::select! {
+            _ = a.steward_review_wake.notified() => {},
+            _ = sl(600_000) => {},
+        }
+    }
+}
+
 async fn wait_for_next_scan(a: &Ax) {
     tokio::select! {
         _ = sl(300_000) => {},

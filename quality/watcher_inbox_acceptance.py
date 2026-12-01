@@ -68,6 +68,11 @@ def github():
             print('[]')
             return 0
     stage = (root / 'stage').read_text()
+    if stage == 'before-guard' and args[:5] == ['pr', 'view', '2', '-R', 'o/r']:
+        # A separate PR becomes closed while the first review's Guard is blocked.
+        pr = json.loads((root / 'fixture.json').read_text())['pr']
+        print(json.dumps(dict(pr, number=2, state='CLOSED', url='https://github.com/o/r/pull/2')))
+        return 0
     # Change only the final PR read, after the model has produced a verdict.
     # Keep the timestamp and HEAD unchanged to exercise independent identity.
     if (stage in ('changed-base', 'wrong-pr') and
@@ -165,6 +170,25 @@ def run_stage(binary, root, env, stage, predicate):
             assert query(root, 'select count(*) from jobs') == [(0,)]
             assert query(root, 'select count(*) from cm') == [(0,)]
             print('F02 inbox restart checkpoint: concurrent-server-rejected', flush=True)
+            # Insert the second tracked PR only after the first Guard is known
+            # to be blocked. A synchronous Watcher cannot observe this closure.
+            with closing(db_connection(root)) as db, db:
+                db.execute("insert into prs(repo,num,st,upd,d) values('o/r',2,'open',?,'{}')",
+                           (datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),))
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                assert process.poll() is None
+                if query(root, "select st from prs where repo='o/r' and num=2") == [('closed',)]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError('Watcher blocked behind Steward review analysis')
+            assert query(root, 'select analysis_ticket,next_attempt_at from watcher_retry') == receipt
+            assert not (root / 'before-guard-watcher').exists()
+            assert query(root, 'select count(*) from jobs') == [(0,)]
+            print('F03: Watcher observed another PR while Steward Guard remained blocked', flush=True)
+            with closing(db_connection(root)) as db, db:
+                db.execute("delete from prs where repo='o/r' and num=2")
     print(f'F02 inbox restart checkpoint: {stage}', flush=True)
 
 

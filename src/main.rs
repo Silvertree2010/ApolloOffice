@@ -183,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(wk::vet(ax.clone()));
     tokio::spawn(wk::watch(ax.clone()));
     tokio::spawn(steward::run(ax.clone()));
+    tokio::spawn(steward::run_open_reviews(ax.clone()));
     tokio::spawn(codex_usage::watch(ax.clone()));
     if !a.quiet {
         println!(
