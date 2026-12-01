@@ -561,6 +561,78 @@ fn update_policy_allows(
     .map_err(|error| format!("branch update policy unavailable: {error}"))
 }
 
+enum RemoteReservation<'a> {
+    Merge(&'a str),
+    Branch(&'a Value),
+}
+
+// Re-read ownership and authorization from one SQLite snapshot immediately
+// before dispatch. Neither an earlier reservation nor policy alone suffices.
+fn reservation_current(
+    db: &crate::db::Db,
+    repo: &str,
+    number: i64,
+    local: bool,
+    activation: &str,
+    reservation: RemoteReservation<'_>,
+) -> rusqlite::Result<bool> {
+    if number <= 0 || !valid_merge_activation(activation) {
+        return Ok(false);
+    }
+    let merge_key = format!("steward:merge_attempt:{repo}#{number}");
+    let branch_key = format!("steward:update:{repo}#{number}");
+    let receipt_key = format!("steward:merged:{repo}#{number}");
+    let (key, record, merging) = match reservation {
+        RemoteReservation::Merge(raw) => (&merge_key, raw.to_string(), true),
+        RemoteReservation::Branch(value) => {
+            if value["merge_activation"] != activation || value["status"] != "attempted" {
+                return Ok(false);
+            }
+            (&branch_key, value.to_string(), false)
+        }
+    };
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction()?;
+    let authorized: bool = tx.query_row(
+        "select exists(select 1 from rp where full=?1 and on_=1
+         and auto_merge=1 and merge_activation=?2 and (?3=0 or local_merge=1)
+         and not exists(select 1 from jobs where repo=rp.full and pr=?4
+           and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
+         and not exists(select 1 from watcher_retry where repo=rp.full and num=?4
+           and analysis_ticket is not null)
+         and exists(select 1 from kv where k=?5 and v=?6)
+         and not exists(select 1 from kv where k=?7))",
+        rusqlite::params![repo, activation, local, number, key, record, receipt_key],
+        |row| row.get(0),
+    )?;
+    let conflict = if merging {
+        pending_branch_update(&tx, repo, number)?
+    } else {
+        tx.query_row(
+            "select exists(select 1 from kv where k=?)",
+            [&merge_key],
+            |row| row.get::<_, bool>(0),
+        )?
+    };
+    tx.commit()?;
+    Ok(authorized && !conflict)
+}
+
+fn reserved_operation_allows(
+    a: &Ax,
+    repo: &str,
+    number: i64,
+    local: bool,
+    activation: &str,
+    reservation: RemoteReservation<'_>,
+) -> Result<bool, String> {
+    if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(false);
+    }
+    reservation_current(&a.db, repo, number, local, activation, reservation)
+        .map_err(|error| format!("Final remote reservation unavailable: {error}"))
+}
+
 // Both update paths reserve the exact attempt before remote I/O. A storage
 // error, duplicate reservation or revoked policy never authorizes a PUT.
 fn reserve_branch_update(
@@ -741,8 +813,22 @@ async fn submit_reserved_branch_update(
     a: &Ax,
     repo: &str,
     number: i64,
+    local: bool,
     reservation: &Value,
 ) -> Result<(), String> {
+    let activation = reservation["merge_activation"]
+        .as_str()
+        .ok_or("missing reserved activation")?;
+    if !reserved_operation_allows(
+        a,
+        repo,
+        number,
+        local,
+        activation,
+        RemoteReservation::Branch(reservation),
+    )? {
+        return Err("Branch update reservation or authorization changed before dispatch".into());
+    }
     let head = reservation["head"]
         .as_str()
         .ok_or("missing reserved HEAD")?;
@@ -1772,7 +1858,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
                 return Ok(false);
             }
             let reservation = branch_update_reservation(activation, (&head, current_base), at);
-            submit_reserved_branch_update(a, repo, number, &reservation).await?;
+            submit_reserved_branch_update(a, repo, number, false, &reservation).await?;
         } else {
             let reason = "a PR não é uma branch própria do repositório ou faltam permissões";
             // A diagnostic must not erase a durable, possibly in-flight attempt.
@@ -1900,7 +1986,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
                     return Ok(false);
                 }
                 let reservation = branch_update_reservation(activation, (&head, base_sha), at);
-                submit_reserved_branch_update(a, repo, number, &reservation).await?;
+                submit_reserved_branch_update(a, repo, number, true, &reservation).await?;
             }
             return Ok(false);
         }
@@ -1981,7 +2067,14 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     else {
         return Ok(false);
     };
-    let authorization = update_policy_allows(a, repo, number, mode == MergeMode::Local, activation);
+    let authorization = reserved_operation_allows(
+        a,
+        repo,
+        number,
+        mode == MergeMode::Local,
+        activation,
+        RemoteReservation::Merge(&reservation),
+    );
     if !matches!(&authorization, Ok(true)) {
         release_unsent_merge_attempt(&a.db, &expected, &reservation)
             .map_err(|error| format!("Unsent merge reservation release failed: {error}"))?;
@@ -2405,6 +2498,87 @@ mod tests {
         release_unsent_merge_attempt(&db, &e, &ticket).unwrap();
         assert!(reserve(400_000).unwrap());
         assert!(merge().unwrap().is_none());
+    }
+
+    #[test]
+    fn final_dispatch_requires_exact_reservation_and_live_policy() {
+        let db = crate::db::Db::mem();
+        let e = sample_expected();
+        let repo = e.repo;
+        let number = e.number;
+        db.run(
+            "insert into rp(full,on_,auto_merge,local_merge) values(?,1,1,1)",
+            pa![repo.to_string()],
+        );
+        let row = db.one("select merge_activation from rp", pa![]).unwrap();
+        let activation = row["merge_activation"].as_str().unwrap();
+        let target = (e.head, e.base_sha);
+        let merge_key = format!("steward:merge_attempt:{repo}#{number}");
+        let branch_key = format!("steward:update:{repo}#{number}");
+        let receipt_key = format!("steward:merged:{repo}#{number}");
+        let branch = branch_update_reservation(activation, target, 100);
+        assert!(reserve_branch_update(&db, repo, number, activation, true, target, 100).unwrap());
+        let branch_current = || {
+            reservation_current(
+                &db,
+                repo,
+                number,
+                true,
+                activation,
+                RemoteReservation::Branch(&branch),
+            )
+        };
+        assert!(branch_current().unwrap());
+        db.ks(&branch_key, &json!({"status":"corrupt"}));
+        assert!(!branch_current().unwrap());
+        db.kd(&branch_key);
+        assert!(!branch_current().unwrap());
+        db.ks(&branch_key, &branch);
+        db.ks(&merge_key, &json!({}));
+        assert!(!branch_current().unwrap());
+        db.kd(&merge_key);
+        db.ks(&receipt_key, &json!({}));
+        assert!(!branch_current().unwrap());
+        db.kd(&receipt_key);
+        assert!(branch_current().unwrap());
+        db.kd(&branch_key);
+
+        let ticket = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
+        let merge_current = || {
+            reservation_current(
+                &db,
+                repo,
+                number,
+                true,
+                activation,
+                RemoteReservation::Merge(&ticket),
+            )
+        };
+        assert!(merge_current().unwrap());
+        let record: Value = serde_json::from_str(&ticket).unwrap();
+        db.ks(&merge_key, &json!({"nonce":"other"}));
+        assert!(!merge_current().unwrap());
+        db.kd(&merge_key);
+        assert!(!merge_current().unwrap());
+        db.ks(&merge_key, &record);
+        db.ks(&branch_key, &branch);
+        assert!(!merge_current().unwrap());
+        assert!(!branch_current().unwrap());
+        db.kd(&branch_key);
+        db.run(
+            "insert into jobs(repo,pr,kind,st) values(?,?,'review','ready')",
+            pa![repo.to_string(), number],
+        );
+        assert!(!merge_current().unwrap());
+        db.run("update jobs set st='done'", pa![]);
+        assert!(merge_current().unwrap());
+        db.run("update rp set auto_merge=0", pa![]);
+        assert!(!merge_current().unwrap());
+        db.run("update rp set auto_merge=1", pa![]);
+        assert!(!merge_current().unwrap());
+        db.kd(&merge_key);
+        db.ks(&branch_key, &branch);
+        assert!(!branch_current().unwrap());
     }
 
     #[test]
