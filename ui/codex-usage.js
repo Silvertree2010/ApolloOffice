@@ -25,6 +25,7 @@
     '  <div class="codex-quota-reset" data-reset>Reposição: —</div>',
     '  <div class="codex-quota-prediction" id="codexWeeklyForecast" role="status" aria-live="polite">A recolher histórico para estimar o risco semanal…</div>',
     '</div>',
+    '<div class="codex-quota-prediction" id="codexBackgroundPolicy" role="status">A consultar política preventiva…</div>',
     '<div class="codex-quota-footer" id="codexQuotaUpdated">A aguardar leitura do Codex CLI</div>'
   ].join("");
   if (!modern) {
@@ -36,6 +37,7 @@
   const status = panel.querySelector("#codexQuotaStatus");
   const footer = panel.querySelector("#codexQuotaUpdated");
   const prediction = panel.querySelector("#codexWeeklyForecast");
+  const policy = panel.querySelector("#codexBackgroundPolicy");
   const nodes = {
     five_hour: panel.querySelector('[data-codex-window="five_hour"]'),
     weekly: panel.querySelector('[data-codex-window="weekly"]')
@@ -129,11 +131,30 @@
     if (prediction.textContent !== message) prediction.textContent = message;
     prediction.dataset.risk = level;
   };
+  const renderPolicy = (live) => {
+    const p = usage?.background_policy;
+    const age = nowMs() - p?.observed_at;
+    let message = "Política preventiva: a aguardar avaliação do servidor.";
+    if (p?.scope === "codex_background" && Number.isFinite(age) && age >= 0 && age <= 360000) {
+      if (!live || p.fresh !== true) {
+        message = "Política preventiva: quota atual desconhecida; aguarda nova leitura.";
+      } else if (p.reason === "measured_reserve") {
+        message = "Última decisão: reserva de quota medida atingida; novas tarefas Codex de baixa prioridade adiadas.";
+      } else if (p.reason === "forecast_risk") {
+        message = "Última decisão: novas tarefas Codex de baixa prioridade adiadas por risco estimado, não por quota esgotada.";
+      } else if (p.reason === null) {
+        message = p.forecast_enabled === true
+          ? "Política preventiva ativa; sem adiamento por quota na última avaliação."
+          : "Previsão preventiva desativada; reserva medida mantém-se ativa.";
+      }
+    }
+    policy.textContent = message;
+  };
   const refresh = () => {
     if (!panel.isConnected) return;
     const at = Number(usage?.updated_at);
     const age = Number.isFinite(at) && at > 0 ? nowMs() - at : Infinity;
-    const live = usage?.status === "ok" && age >= -60000 && age < 600000;
+    const live = usage?.status === "ok" && age >= 0 && age <= 360000;
     const historical = age < Infinity;
     status.textContent = live ? "Atualizado" : usage?.status === "loading"
       ? "A consultar…" : historical ? "Dados anteriores" : "Sem ligação";
@@ -148,6 +169,7 @@
     renderWindow("five_hour");
     renderWindow("weekly");
     renderForecast(live);
+    renderPolicy(live);
   };
   const receiveState = (s) => {
     serverTime = Number(s?.t);

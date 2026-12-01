@@ -8,6 +8,7 @@ import http.client
 import json
 from pathlib import Path
 import shutil
+import shlex
 import socket
 import subprocess
 import sys
@@ -352,6 +353,120 @@ def profile_scenario(source_binary):
         print("F14: real profile API transitions, invalid input, rollback and restart; configured limits and models preserved", flush=True)
 
 
+def quota_policy_scenario(source_binary):
+    """Real read-only Codex RPC, forecast history, owner API and restart."""
+    with tempfile.TemporaryDirectory(prefix="apollo-quota-policy-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        codex = root / "codex"
+        response_file = root / "quota.json"
+        # This CLI accepts only the actual read-only handshake. No inference.
+        script = """import json,sys
+from pathlib import Path
+assert sys.argv[1:] == ["app-server"], sys.argv
+assert json.loads(input())["method"] == "initialize"
+print(json.dumps({"id":1,"result":{}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+assert json.loads(input()) == {"id":2,"method":"account/rateLimits/read"}
+print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.json").read_text())}), flush=True)
+"""
+        program = root / "rpc.py"
+        program.write_text(script)
+        codex.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(program))} \"$@\"\n")
+        codex.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_GH": "/bin/false", "APOLLO_OFFICE_CLAUDE": "/bin/false",
+               "APOLLO_OFFICE_CODEX": str(codex), "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        at = int(time.time() * 1000)
+        reset = at // 1000 + 86400
+        def quota(used, reset_at):
+            response_file.write_text(json.dumps({"rateLimits": {"limitId": "codex",
+                "primary": {"usedPercent": 10, "windowDurationMins": 300,
+                            "resetsAt": at // 1000 + 3600},
+                "secondary": {"usedPercent": used, "windowDurationMins": 10080,
+                              "resetsAt": reset_at}}}))
+        quota(50, reset)
+        token = "fixture-quota-owner"
+        settings = {"codex_hunt_reserve_percent": 15, "tokday": 1000, "budday": 0.01,
+                    "md": {"fixer": "codex:", "reviewer": "cc:sonnet"}}
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into ses(id,exp) values(?,?)", (token, at + 600_000))
+            db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps(dict.fromkeys(("scout", "guard", "vet", "watcher", "hunter",
+                                                  "repro", "fixer", "ci", "reviewer", "submit"), True)),))
+            db.execute("insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps(settings),))
+            db.execute("insert into kv(k,v) values('codex_weekly_usage_history_v1',?)",
+                       (json.dumps({"reset_at": reset, "samples": [[at-14400000, 20], [at-7200000, 35]],
+                                    "observed_at": at-7200000, "observed_used": 35}),))
+            db.execute("update hs set on_=0")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def request(path, payload=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET" if payload is None else "POST", path,
+                             None if payload is None else json.dumps(payload),
+                             {"Cookie": "ao=" + token, "Origin": f"http://127.0.0.1:{port}",
+                              "X-AO": "1", "Content-Type": "application/json"})
+                response = conn.getresponse()
+                body = response.read()
+                assert response.status == 200, (path, response.status, body[:500])
+                return json.loads(body)
+            finally:
+                conn.close()
+
+        def observed():
+            try:
+                return request("/api/state")["codex_usage"]["status"] == "ok"
+            except OSError:
+                return False
+
+        def verify(reason, enabled):
+            state = request("/api/state")["codex_usage"]
+            policy = state["background_policy"]
+            assert policy["reason"] == reason and policy["forecast_enabled"] is enabled, state
+            assert policy["fresh"] is True and policy["scope"] == "codex_background", policy
+            configured = request("/api/cfg")["set"]
+            assert configured["codex_forecast_deferral"] is enabled
+            for key in ("codex_hunt_reserve_percent", "tokday", "budday", "md"):
+                assert configured[key] == original[key], key
+            with closing(db_connection(root)) as db:
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                assert db.execute("select count(*) from cost").fetchone() == (0,)
+            return state
+
+        with running(binary, root, env, port=port) as process:
+            wait_for(root, process, observed, "quota RPC startup")
+            original = request("/api/cfg")["set"]
+            for key in ("codex_hunt_reserve_percent", "tokday", "budday"):
+                assert original[key] == settings[key], key
+            for role, model in settings["md"].items():
+                assert original["md"][role] == model, role
+            assert verify(None, False)["weekly_forecast"]["status"] == "at_risk"
+            request("/api/set", {"codex_forecast_deferral": True})
+            assert verify("forecast_risk", True)["weekly"]["remaining"] == 50
+        # A new quota window invalidates the historical forecast after restart.
+        quota(5, reset + 3600)
+        with running(binary, root, env, port=port) as process:
+            wait_for(root, process, observed, "quota RPC reset")
+            assert verify(None, True)["weekly_forecast"]["status"] == "insufficient"
+            request("/api/set", {"codex_forecast_deferral": False})
+            verify(None, False)
+        # Measured reserve still applies even with the forecast option disabled.
+        quota(95, reset + 3600)
+        with running(binary, root, env, port=port) as process:
+            wait_for(root, process, observed, "quota RPC measured reserve")
+            assert verify("measured_reserve", False)["weekly"]["remaining"] == 5
+        print("F07: actual daemon quota RPC, owner opt-in, restart/reset and measured reserve; no inference or jobs", flush=True)
+
+
 if __name__ == "__main__":
     isolated_network()
     if len(sys.argv) != 2:
@@ -360,3 +475,4 @@ if __name__ == "__main__":
     scenario(binary)
     startup_recovery_scenario(binary)
     profile_scenario(binary)
+    quota_policy_scenario(binary)

@@ -783,9 +783,18 @@ fn state(a: &Ax) -> Value {
             pr_counts[status] = row["n"].clone();
         }
     }
+    let settings = a.set();
+    let mut codex_usage = a
+        .codex_usage
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let at = now();
+    codex_usage["background_policy"] =
+        crate::codex_usage::background_status(&codex_usage, at, &settings);
     json!({
-        "t": now(), "v": crate::app::V,
-        "codex_usage": a.codex_usage.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        "t": at, "v": crate::app::V,
+        "codex_usage": codex_usage,
         "me": a.db.kg("name"),
         "o": o, "w": wv, "fl": fl, "ln": ln, "cil": cil, "hst": hst,
         "delivery": {

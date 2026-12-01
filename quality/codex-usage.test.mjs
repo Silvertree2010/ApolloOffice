@@ -40,12 +40,14 @@ function createHarness(initial) {
   const status = element();
   const footer = element();
   const forecast = element();
+  const policy = element();
   const windows = { five_hour: quotaWindow(), weekly: quotaWindow() };
   const panel = element();
   panel.querySelector = (selector) => ({
     "#codexQuotaStatus": status,
     "#codexQuotaUpdated": footer,
     "#codexWeeklyForecast": forecast,
+    "#codexBackgroundPolicy": policy,
     '[data-codex-window="five_hour"]': windows.five_hour,
     '[data-codex-window="weekly"]': windows.weekly
   })[selector] || null;
@@ -69,7 +71,7 @@ function createHarness(initial) {
     setInterval: () => 1, clearInterval() {}
   };
   new Script(script, { filename: "codex-usage.js" }).runInNewContext(context);
-  return { status, forecast, send: (next) => listener(next), side };
+  return { status, forecast, policy, send: (next) => listener(next), side };
 }
 
 function snapshot(status) {
@@ -110,4 +112,33 @@ test("future server snapshots replace the replayed forecast", () => {
   h.send(stale);
   assert.match(h.forecast.textContent, /Previsão suspensa/);
   assert.equal(h.forecast.dataset.risk, "unknown");
+});
+
+test("background policy distinguishes measured reserve, estimate and stale telemetry", () => {
+  const initial = snapshot("at_risk");
+  initial.codex_usage.background_policy = {
+    scope: "codex_background", observed_at: initial.t, fresh: true,
+    reason: "forecast_risk", forecast_enabled: true
+  };
+  const h = createHarness(initial);
+  assert.match(h.policy.textContent, /risco estimado, não por quota esgotada/);
+  const measured = structuredClone(initial);
+  measured.codex_usage.background_policy.reason = "measured_reserve";
+  h.send(measured);
+  assert.match(h.policy.textContent, /reserva de quota medida/);
+  const stale = structuredClone(initial);
+  stale.codex_usage.updated_at -= 360001;
+  h.send(stale);
+  assert.equal(h.status.textContent, "Dados anteriores");
+  assert.match(h.policy.textContent, /quota atual desconhecida/);
+  assert.match(h.forecast.textContent, /Previsão suspensa/);
+  const disabled = structuredClone(initial);
+  disabled.codex_usage.background_policy.reason = null;
+  disabled.codex_usage.background_policy.forecast_enabled = false;
+  h.send(disabled);
+  assert.match(h.policy.textContent, /Previsão preventiva desativada/);
+  const future = structuredClone(initial);
+  future.codex_usage.updated_at += 1;
+  h.send(future);
+  assert.equal(h.status.textContent, "Dados anteriores");
 });

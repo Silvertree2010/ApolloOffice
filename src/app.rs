@@ -585,20 +585,15 @@ impl App {
             return None;
         }
         let settings = self.set();
-        let reserve = settings["codex_hunt_reserve_percent"]
-            .as_f64()
-            .unwrap_or(15.0)
-            .clamp(0.0, 100.0);
         let usage = self.codex_usage.lock().unwrap_or_else(|e| e.into_inner());
-        let at = now();
-        if crate::codex_usage::hunt_reserve_reached(&usage, at, reserve) {
-            Some("Codex quota reserved for fixes and independent reviews")
-        } else if settings["codex_forecast_deferral"] == true
-            && crate::codex_usage::forecast_at_risk(&usage, at)
-        {
-            Some("Codex estimated weekly exhaustion; background work deferred")
-        } else {
-            None
+        match crate::codex_usage::background_reason(&usage, now(), &settings) {
+            Some("measured_reserve") => {
+                Some("Codex quota reserved for fixes and independent reviews")
+            }
+            Some("forecast_risk") => {
+                Some("Codex estimated weekly exhaustion; background work deferred")
+            }
+            _ => None,
         }
     }
 

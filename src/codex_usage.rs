@@ -117,6 +117,32 @@ pub fn forecast_at_risk(snapshot: &Value, at_ms: i64) -> bool {
         })
 }
 
+/// The dashboard and admission gate use the same policy decision.
+pub fn background_reason(snapshot: &Value, at: i64, settings: &Value) -> Option<&'static str> {
+    let reserve = settings["codex_hunt_reserve_percent"]
+        .as_f64()
+        .unwrap_or(15.0)
+        .clamp(0.0, 100.0);
+    if hunt_reserve_reached(snapshot, at, reserve) {
+        Some("measured_reserve")
+    } else if settings["codex_forecast_deferral"] == true && forecast_at_risk(snapshot, at) {
+        Some("forecast_risk")
+    } else {
+        None
+    }
+}
+
+/// A policy observation is not a guarantee of dispatch or a token reservation.
+pub fn background_status(snapshot: &Value, at: i64, settings: &Value) -> Value {
+    json!({
+        "reason": background_reason(snapshot, at, settings),
+        "forecast_enabled": settings["codex_forecast_deferral"] == true,
+        "fresh": fresh_usage(snapshot, at),
+        "observed_at": at,
+        "scope": "codex_background"
+    })
+}
+
 /// Escreve um pedido JSON-RPC e confirma que foi enviado.
 async fn write_rpc(input: &mut tokio::process::ChildStdin, v: Value) -> Result<(), String> {
     input
