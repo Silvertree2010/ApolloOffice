@@ -442,6 +442,36 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
         end;
     ",
     )?;
+    // In-flight Scout observations cannot survive a repository policy lifecycle.
+    tx.execute_batch(
+        "
+        create trigger if not exists scout_scan_repo_changed
+        after update of full,on_,iss,ci,feat,skl on rp
+        when old.full is not new.full or old.on_ is not new.on_
+          or old.iss is not new.iss or old.ci is not new.ci
+          or old.feat is not new.feat or old.skl is not new.skl
+        begin
+          delete from kv where k in ('iscan_attempt:'||old.full,'iscan_attempt:'||new.full);
+          select case when exists(select 1 from kv where k in
+            ('iscan_attempt:'||old.full,'iscan_attempt:'||new.full))
+            then raise(abort,'Scout scan revocation failed') end;
+        end;
+        create trigger if not exists scout_scan_repo_removed
+        after delete on rp
+        begin
+          delete from kv where k='iscan_attempt:'||old.full;
+          select case when exists(select 1 from kv where k='iscan_attempt:'||old.full)
+            then raise(abort,'Scout scan revocation failed') end;
+        end;
+        create trigger if not exists scout_scan_repo_inserted
+        after insert on rp
+        begin
+          delete from kv where k='iscan_attempt:'||new.full;
+          select case when exists(select 1 from kv where k='iscan_attempt:'||new.full)
+            then raise(abort,'Scout scan revocation failed') end;
+        end;
+    ",
+    )?;
     // Cancel unsent replies when repository authorization is revoked. Never
     // discard uncertain deliveries: they may already have reached GitHub.
     tx.execute_batch("
@@ -979,12 +1009,65 @@ impl Db {
                 })
     }
 
-    /// Record a failed scan without replacing the last successful inventory.
+    /// Reserve an opaque ticket before remote I/O. Starting another scan or
+    /// changing repository policy revokes the previous observation.
+    pub fn begin_issue_scan(&self, repo: &str) -> rusqlite::Result<String> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ticket = format!("{:032x}", rand::random::<u128>());
+        let key = format!("iscan_attempt:{repo}");
+        let encoded = json!(ticket).to_string();
+        if tx.execute(
+            "insert into kv(k,v) select ?1,?2 where exists(
+             select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')
+             on conflict(k) do update set v=excluded.v",
+            rusqlite::params![key, encoded, repo],
+        )? != 1
+            || !Self::issue_scan_ticket_current(&tx, repo, Some(&ticket))?
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        Ok(ticket)
+    }
+
+    fn issue_scan_ticket_current(
+        tx: &rusqlite::Transaction<'_>,
+        repo: &str,
+        ticket: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let Some(ticket) = ticket else {
+            return Ok(cfg!(test));
+        };
+        tx.query_row(
+            "select exists(select 1 from kv where k=?1 and v=?2)
+             and exists(select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')",
+            rusqlite::params![
+                format!("iscan_attempt:{repo}"),
+                json!(ticket).to_string(),
+                repo
+            ],
+            |row| row.get(0),
+        )
+    }
+
+    #[cfg(test)]
     pub fn record_issue_scan_failure(
         &self,
         repo: &str,
         error: &str,
         at: i64,
+    ) -> rusqlite::Result<()> {
+        self.record_issue_scan_failure_with_ticket(repo, error, at, None)
+    }
+
+    /// Record a failed scan without replacing the last successful inventory.
+    pub fn record_issue_scan_failure_with_ticket(
+        &self,
+        repo: &str,
+        error: &str,
+        at: i64,
+        ticket: Option<&str>,
     ) -> rusqlite::Result<()> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -993,7 +1076,7 @@ impl Db {
             [repo],
             |row| row.get(0),
         )?;
-        if !enabled || at <= 0 {
+        if !enabled || at <= 0 || !Self::issue_scan_ticket_current(&tx, repo, ticket)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let key = format!("iscan:{repo}");
@@ -1026,7 +1109,7 @@ impl Db {
             rusqlite::params![key, receipt, repo],
             |row| row.get(0),
         )?;
-        if !retained {
+        if !retained || !Self::issue_scan_ticket_current(&tx, repo, ticket)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -1034,12 +1117,23 @@ impl Db {
         Ok(())
     }
 
-    /// Apply a complete issue scan atomically. A failed write cannot close unseen issues.
+    #[cfg(test)]
     pub fn replace_issue_snapshot(
         &self,
         repo: &str,
         issues: &[Value],
         at: i64,
+    ) -> rusqlite::Result<()> {
+        self.replace_issue_snapshot_with_ticket(repo, issues, at, None)
+    }
+
+    /// Apply a complete issue scan atomically. A failed write cannot close unseen issues.
+    pub fn replace_issue_snapshot_with_ticket(
+        &self,
+        repo: &str,
+        issues: &[Value],
+        at: i64,
+        ticket: Option<&str>,
     ) -> rusqlite::Result<()> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1048,7 +1142,7 @@ impl Db {
             [repo],
             |row| row.get(0),
         )?;
-        if !enabled || at <= 0 {
+        if !enabled || at <= 0 || !Self::issue_scan_ticket_current(&tx, repo, ticket)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let key = format!("iscan:{repo}");
@@ -1121,7 +1215,11 @@ impl Db {
              and num not in (select value from json_each(?2))",
             rusqlite::params![repo, numbers],
         )?;
-        let scan = json!({"at":at,"count":issues.len(),"limit":null,"truncated":false,"error":null,"error_at":null}).to_string();
+        let mut scan = json!({"at":at,"count":issues.len(),"limit":null,"truncated":false,"error":null,"error_at":null});
+        if let Some(ticket) = ticket {
+            scan["ticket"] = json!(ticket);
+        }
+        let scan = scan.to_string();
         if tx.execute(
             "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
             rusqlite::params![key, scan],
@@ -1157,7 +1255,8 @@ impl Db {
             rusqlite::params![key, scan, repo],
             |row| row.get(0),
         )?;
-        if observed != expected || !retained {
+        if observed != expected || !retained || !Self::issue_scan_ticket_current(&tx, repo, ticket)?
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -3511,6 +3610,40 @@ mod issue_snapshot_tests {
         db.run("update rp set on_=0 where full='o/r'", vec![]);
         assert!(db.record_issue_scan_failure("o/r", "disabled", 50).is_err());
         assert_eq!(db.kg("iscan:o/r"), receipt);
+    }
+
+    #[test]
+    fn issue_scan_ticket_is_revoked_by_repository_lifecycle() {
+        let db = Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        let first = db.begin_issue_scan("o/r").unwrap();
+        db.replace_issue_snapshot_with_ticket("o/r", &[issue(1)], 10, Some(&first))
+            .unwrap();
+        let receipt = db.kg("iscan:o/r");
+        db.run("update rp set iss=0 where full='o/r'", vec![]);
+        db.run("update rp set iss=1 where full='o/r'", vec![]);
+        assert!(db
+            .replace_issue_snapshot_with_ticket("o/r", &[], 20, Some(&first))
+            .is_err());
+        let second = db.begin_issue_scan("o/r").unwrap();
+        db.run("delete from rp where full='o/r'", vec![]);
+        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        assert!(db
+            .record_issue_scan_failure_with_ticket("o/r", "late", 30, Some(&second))
+            .is_err());
+        assert_eq!(db.kg("iscan:o/r"), receipt);
+        let third = db.begin_issue_scan("o/r").unwrap();
+        let fourth = db.begin_issue_scan("o/r").unwrap();
+        assert!(db
+            .replace_issue_snapshot_with_ticket("o/r", &[], 40, Some(&third))
+            .is_err());
+        db.replace_issue_snapshot_with_ticket("o/r", &[issue(2)], 50, Some(&fourth))
+            .unwrap();
+        assert_eq!(db.kg("iscan:o/r")["ticket"], fourth);
+        assert_eq!(
+            db.n("select num from github_issues where is_open=1", vec![]),
+            2
+        );
     }
 
     #[test]

@@ -61,6 +61,11 @@ def fake_gh():
                         "update kv set v=json_set(v,'$.error',?,'$.error_at',?) where k='iscan:o/r'",
                         ("newer concurrent failure", time.time_ns() // 1_000_000),
                     )
+            if scout_phase == "revoked" and previous == 1:
+                with closing(db_connection(root)) as db, db:
+                    db.execute("update rp set iss=0 where full='o/r'")
+                    db.execute("update rp set iss=1 where full='o/r'")
+                    assert db.execute("select count(*) from kv where k='iscan_attempt:o/r'").fetchone() == (0,)
             for offset in range(0, len(rows), 100):
                 if scout_phase in ("page-failure", "rate-limit") and previous % 2 == 1 and offset == 500:
                     message = ("gh: API rate limit exceeded (HTTP 403)" if scout_phase == "rate-limit"
@@ -503,12 +508,16 @@ def scout_pagination_scenario(source_binary):
             with closing(db_connection(root)) as db:
                 return json.loads(db.execute("select v from kv where k='iscan:o/r'").fetchone()[0])
 
-        for phase in ("page-failure", "drift", "duplicate", "rate-limit", "missing-body", "stale-success", "stable"):
+        for phase in ("page-failure", "drift", "duplicate", "rate-limit", "missing-body", "revoked", "stale-success", "stable"):
             # Isolate negative phases, but let the final stable scan clear the
             # concurrent failure itself. Otherwise recovery would not be proved.
             if phase != "stable":
                 with closing(db_connection(root)) as db, db:
                     db.execute("update kv set v=json_set(v,'$.error',null,'$.error_at',null) where k='iscan:o/r'")
+            with closing(db_connection(root)) as db:
+                prior_rejections = db.execute(
+                    "select count(*) from ev where w='scout' and m like '%falha ao guardar snapshot de issues%'"
+                ).fetchone()[0]
             with running(binary, root, {**env, "SCOUT_PAGINATION_PHASE": phase}) as process:
                 deadline = time.monotonic() + 45
                 while True:
@@ -517,16 +526,17 @@ def scout_pagination_scenario(source_binary):
                     if phase == "stable":
                         if scan["count"] == 501 and scan["at"] > 1:
                             break
-                    elif phase == "stale-success":
+                    elif phase in ("stale-success", "revoked"):
                         # Do not stop merely because the fixture wrote a
                         # receipt. Wait for the real Scout to reject the scan.
                         assert scan["count"] == 1 and scan["at"] == 1, scan
                         with closing(db_connection(root)) as db:
                             rejected = db.execute(
-                                "select exists(select 1 from ev where w='scout' and m like '%falha ao guardar snapshot de issues%')"
+                                "select count(*) from ev where w='scout' and m like '%falha ao guardar snapshot de issues%'"
                             ).fetchone()[0]
-                        if rejected:
-                            assert scan["error"] == "newer concurrent failure", scan
+                        if rejected > prior_rejections:
+                            expected_error = "newer concurrent failure" if phase == "stale-success" else None
+                            assert scan["error"] == expected_error, scan
                             break
                     elif scan.get("error"):
                         break
@@ -548,7 +558,9 @@ def scout_pagination_scenario(source_binary):
                 if phase == "stable":
                     assert opened == [(n,) for n in range(1, 502)], phase
                     assert db.execute("select is_open from github_issues where num=900").fetchone() == (0,)
-                    assert receipt()["error"] is None
+                    scan = receipt()
+                    assert scan["error"] is None
+                    assert json.loads(db.execute("select v from kv where k='iscan_attempt:o/r'").fetchone()[0]) == scan["ticket"]
                 else:
                     assert opened == [(900,)], phase
                     scan = receipt()

@@ -285,6 +285,11 @@ const SCOUT_CURRENT_SQL: &str = "select count(*) from github_issues i join rp r 
      json_type(k.v,'$.at')='integer' and json_extract(k.v,'$.at')=?4
      and json_type(k.v,'$.error')='null' and json_type(k.v,'$.error_at')='null'
      and json_type(k.v,'$.truncated')='false'
+     and ((?5=1 and json_type(k.v,'$.ticket') is null
+          and not exists(select 1 from kv a where a.k='iscan_attempt:'||i.repo))
+          or (json_type(k.v,'$.ticket')='text' and exists(
+          select 1 from kv a where a.k='iscan_attempt:'||i.repo
+          and a.v=json_quote(json_extract(k.v,'$.ticket')))))
      else 0 end";
 
 // Test the common inventory predicate independently of writes.
@@ -296,7 +301,13 @@ fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
     matches!(
         a.db.try_n(
             SCOUT_CURRENT_SQL,
-            pa![repo.to_string(), num, updated.to_string(), at],
+            pa![
+                repo.to_string(),
+                num,
+                updated.to_string(),
+                at,
+                i64::from(cfg!(test))
+            ],
         ),
         Ok(1)
     )
@@ -319,7 +330,7 @@ fn record_scout_skip(
     let current = || -> rusqlite::Result<bool> {
         let count: i64 = tx.query_row(
             SCOUT_CURRENT_SQL,
-            rusqlite::params![repo, num, updated, at],
+            rusqlite::params![repo, num, updated, at, cfg!(test)],
             |row| row.get(0),
         )?;
         Ok(count == 1)
@@ -404,7 +415,7 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
     let current = || -> rusqlite::Result<bool> {
         let count: i64 = tx.query_row(
             SCOUT_CURRENT_SQL,
-            rusqlite::params![repo, num, updated, scan_at],
+            rusqlite::params![repo, num, updated, scan_at, cfg!(test)],
             |row| row.get(0),
         )?;
         Ok(count == 1)
@@ -508,6 +519,17 @@ async fn scout1(a: &Ax) -> R<()> {
         // Order observations by when I/O starts, not when a late result
         // happens to finish. Both success and failure use this same timestamp.
         let scan_started = now();
+        let ticket = match a.db.begin_issue_scan(&r) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                a.say(
+                    "scout",
+                    &format!("{r}: falha ao iniciar scan: {error}"),
+                    None,
+                );
+                continue;
+            }
+        };
         let is = match crate::gh::open_issues(&r).await {
             Ok(items) => items,
             Err(error) => {
@@ -515,7 +537,12 @@ async fn scout1(a: &Ax) -> R<()> {
                 if !scout_repo_enabled(a, &r) {
                     continue;
                 }
-                if let Err(db_error) = a.db.record_issue_scan_failure(&r, &error, scan_started) {
+                if let Err(db_error) = a.db.record_issue_scan_failure_with_ticket(
+                    &r,
+                    &error,
+                    scan_started,
+                    Some(&ticket),
+                ) {
                     a.say(
                         "scout",
                         &format!("{r}: falha ao guardar erro de sincronização: {db_error}"),
@@ -530,7 +557,9 @@ async fn scout1(a: &Ax) -> R<()> {
                 continue;
             }
         };
-        if let Err(error) = a.db.replace_issue_snapshot(&r, &is, scan_started) {
+        if let Err(error) =
+            a.db.replace_issue_snapshot_with_ticket(&r, &is, scan_started, Some(&ticket))
+        {
             a.say(
                 "scout",
                 &format!("{r}: falha ao guardar snapshot de issues: {error}"),
@@ -2742,6 +2771,41 @@ mod t {
         a.db.replace_issue_snapshot("o/r", issues, 40).unwrap();
         a.db.run("update rp set iss=0 where full='o/r'", pa![]);
         assert!(!scout_issue_current(&a, "o/r", 40, &issue));
+    }
+
+    #[test]
+    fn scout_ticketed_receipt_cannot_authorize_after_revocation() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let issue = json!({
+            "number": 1, "updatedAt": "2026-01-01T00:00:00Z",
+            "title": "Fixture", "url": "fixture",
+            "labels": [], "assignees": []
+        });
+        let issues = std::slice::from_ref(&issue);
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        let ticket = a.db.begin_issue_scan("o/r").unwrap();
+        a.db.replace_issue_snapshot_with_ticket("o/r", issues, 10, Some(&ticket))
+            .unwrap();
+        assert!(scout_issue_current(&a, "o/r", 10, &issue));
+        a.db.run("update rp set iss=0 where full='o/r'", pa![]);
+        a.db.run("update rp set iss=1 where full='o/r'", pa![]);
+        assert!(!scout_issue_current(&a, "o/r", 10, &issue));
+        assert!(record_scout_skip(&a, "o/r", 10, &issue, "stale", true).is_err());
+        let next = a.db.begin_issue_scan("o/r").unwrap();
+        a.db.replace_issue_snapshot_with_ticket("o/r", issues, 20, Some(&next))
+            .unwrap();
+        assert!(scout_issue_current(&a, "o/r", 20, &issue));
+        a.db.run(
+            "update kv set v=json_remove(v,'$.ticket') where k='iscan:o/r'",
+            pa![],
+        );
+        assert!(!scout_issue_current(&a, "o/r", 20, &issue));
     }
 
     #[test]
