@@ -115,9 +115,24 @@ def wait_for(root, process, predicate, label):
         if predicate():
             return
         time.sleep(0.1)
+    # Retain exact gate progress for intermittent failures, without changing
+    # deadlines or success predicates. The directory is a disposable fixture.
+    from collections import Counter
+    markers = Counter(
+        entry.name.rsplit("-", 1)[0]
+        for entry in root.iterdir()
+        if entry.is_file() and entry.name.startswith(label + "-")
+    )
+    log = (root / "process.log").read_text(errors="replace")
+    with closing(db_connection(root)) as db:
+        policy = db.execute(
+            "select auto_merge,merge_activation from rp where full='o/r'"
+        ).fetchone()
     raise AssertionError(f"Timeout during {label}: record={read_value(root, KEY)}, "
                          f"merge_error={read_value(root, ERROR)}, "
-                         f"scan_error={read_value(root, 'steward:error:o/r')}")
+                         f"scan_error={read_value(root, 'steward:error:o/r')}, "
+                         f"markers={dict(sorted(markers.items()))}, policy={policy}, "
+                         f"log tail={log[-4000:]}")
 
 
 def scenario(source_binary, submit=False):

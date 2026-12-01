@@ -145,6 +145,103 @@ def scenario(source_binary):
         assert replay[3] == [(1,), (2,), (9,), (10,), (6,)]
         print("F05 scheduler daemon: rollback, cross-row readback, SIGKILL restart, preserved review/rebase intents and deadlines, no replay", flush=True)
 
+def startup_recovery_scenario(source_binary):
+    """Test the startup transaction before the daemon can dispatch any work."""
+    with tempfile.TemporaryDirectory(prefix="apollo-startup-recovery-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
+               "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": "/bin/false",
+               "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+               "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        command = [str(binary), "--data", str(root / "data")]
+        subprocess.run([*command, "status"], env=env, cwd=root, check=True,
+                       capture_output=True, timeout=20)
+        future = int(time.time() * 1000) + 3_600_000
+        roles = ("scout", "guard", "vet", "watcher", "hunter", "repro",
+                 "fixer", "ci", "reviewer", "submit")
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into kv(k,v) values('hold',?)",
+                       (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("update hs set on_=0")
+            db.executemany(
+                "insert into jobs(id,repo,num,kind,st,d,prio,t0,t1) "
+                "values(?,'fixture/r',?,'fix',?,?,0,1,1)",
+                [(1, 1, "ci", '{"h":"local","br":"fix-1","ci_infra_attempts":2}'),
+                 (2, 2, "fix", '{"h":"local","opaque":"keep"}'),
+                 (3, 3, "submit", '{"ap":true,"h":"local","br":"fix-3"}'),
+                 (4, 4, "submit", '{"ap":false,"h":"local","br":"fix-4"}')])
+            db.execute("insert into kv(k,v) values('submit_publication:4',?)",
+                       ('{"uncertain":true}',))
+            db.executemany(
+                "insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) "
+                "values(?,1,?,'offline',42)", [(i, future) for i in range(1, 5)])
+            # Db::open legitimately retires retry receipts without an open PR.
+            # Seed the parent inventory before the receipt so status does not
+            # mistake this fixture for an orphan left by a closed PR.
+            stamp = "2026-01-01T00:00:00Z"
+            head = "a" * 40
+            db.execute("insert into prs(repo,num,st,upd,d) values('fixture/r',1,'open',?,?)",
+                       (stamp, json.dumps({"watcher_head": head})))
+            db.execute(
+                "insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at,analysis_ticket) "
+                "values('fixture/r',1,?,?,3,?,'stale-ticket')", (head, stamp, future))
+
+        def state():
+            with closing(db_connection(root)) as db:
+                return (
+                    db.execute("select id,st,d,prio,t0,t1 from jobs order by id").fetchall(),
+                    db.execute("select * from job_schedule order by job").fetchall(),
+                    db.execute("select k,v from kv where k like 'submit_publication:%' order by k").fetchall(),
+                    db.execute("select * from watcher_retry order by repo,num").fetchall(),
+                )
+
+        before = state()
+        # Opening the database for status is not a recovery operation.
+        subprocess.run([*command, "status"], env=env, cwd=root, check=True,
+                       capture_output=True, timeout=20)
+        observed = state()
+        assert observed == before, ("status modified recovery evidence", before, observed)
+        # The second recovered row mutates a previously recovered row.
+        # Startup must roll back both jobs and the earlier ticket reset.
+        with closing(db_connection(root)) as db, db:
+            db.execute("create trigger corrupt_recovery after update on jobs "
+                       "when new.id=2 and new.st='ready' "
+                       "begin update jobs set d='{}' where id=1; end")
+        failed = subprocess.run([*command, "--port", "0", "--quiet"], env=env, cwd=root,
+                                capture_output=True, text=True, timeout=20)
+        assert failed.returncode != 0, failed
+        assert "job recovery failed; workers not started" in failed.stderr, failed.stderr
+        observed = state()
+        assert observed == before, ("startup failure lost recovery evidence", before, observed)
+        with closing(db_connection(root)) as db, db:
+            db.execute("drop trigger corrupt_recovery")
+
+        with running(binary, root, env) as process:
+            deadline = time.monotonic() + 45
+            while state()[0][0][1] != "ready":
+                assert process.poll() is None, "recovery daemon exited"
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"startup recovery timed out: {state()}")
+                time.sleep(0.1)
+        after = state()
+        assert [row[1] for row in after[0]] == ["ready", "ready", "submit", "submit"]
+        for index, flag in ((0, "rs"), (1, "rp")):
+            expected = json.loads(before[0][index][2])
+            expected[flag] = True
+            assert json.loads(after[0][index][2]) == expected
+            assert after[0][index][3] == -2
+            assert after[0][index][4] == before[0][index][4]
+            assert after[0][index][5] > before[0][index][5]
+        assert after[0][2:] == before[0][2:]
+        assert after[1:3] == before[1:3]
+        assert after[3] == [(*before[3][0][:-1], None)]
+        print("F04 startup daemon: status read-only, failed startup rollback, "
+              "resume checkpoints and publication intents retained", flush=True)
+
+
 def profile_scenario(source_binary):
     # The namespace has only loopback; no real GitHub or provider access.
     with tempfile.TemporaryDirectory(prefix="apollo-profiles-") as directory:
@@ -261,4 +358,5 @@ if __name__ == "__main__":
         raise SystemExit("usage: scheduler_process_acceptance.py /path/to/apollo-office")
     binary = Path(sys.argv[1]).resolve(strict=True)
     scenario(binary)
+    startup_recovery_scenario(binary)
     profile_scenario(binary)
