@@ -277,6 +277,29 @@ fn scout_repo_enabled(a: &Ax, repo: &str) -> bool {
     )
 }
 
+// A completed inventory may become obsolete while Scout or Guard awaits I/O.
+// Reject a superseded receipt, disabled repository or issue no longer open.
+fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
+    let (Some(num), Some(updated)) = (issue["number"].as_i64(), issue["updatedAt"].as_str()) else {
+        return false;
+    };
+    matches!(
+        a.db.try_n(
+            "select count(*) from github_issues i join rp r on r.full=i.repo
+             join kv k on k.k='iscan:'||i.repo
+             where i.repo=?1 and i.num=?2 and i.updated=?3 and i.seen_at=?4 and i.is_open=1
+             and r.on_=1 and r.iss=1 and r.ci<>''
+             and case when json_valid(k.v) then
+                 json_type(k.v,'$.at')='integer' and json_extract(k.v,'$.at')=?4
+                 and json_type(k.v,'$.error')='null' and json_type(k.v,'$.error_at')='null'
+                 and json_type(k.v,'$.truncated')='false'
+                 else 0 end",
+            pa![repo.to_string(), num, updated.to_string(), at],
+        ),
+        Ok(1)
+    )
+}
+
 async fn scout1(a: &Ax) -> R<()> {
     need(a, "scout", &["gh"]).await?;
     a.st("scout", "work", None, "");
@@ -297,7 +320,6 @@ async fn scout1(a: &Ax) -> R<()> {
         let sk = skl(r["skl"].as_str().unwrap_or(""));
         let r = r["full"].as_str().unwrap_or("").to_string();
         let b = bl(a, &r);
-        let cap = 4 * b;
         let iv = ivl(a, &r);
         let cooling_down = iv > 0
             && a.db
@@ -465,7 +487,7 @@ async fn scout1(a: &Ax) -> R<()> {
         }
         a.say("scout", &format!("{r}: {} new issues", nw.len()), None);
         for b in nw.chunks(15) {
-            let room = (cap - qn(a, &r, "'vet','ready'")).max(0) as usize;
+            let room = (4 * bl(a, &r) - qn(a, &r, "'vet','ready'")).max(0) as usize;
             if room == 0 {
                 break;
             }
@@ -546,7 +568,11 @@ async fn scout1(a: &Ax) -> R<()> {
             .await?;
             for i in pk {
                 let _transition = a.update_transition.lock().unwrap();
-                if !scout_repo_enabled(a, &r) {
+                if !scout_issue_current(a, &r, scan_started, &i) {
+                    continue;
+                }
+                let capacity = 4 * bl(a, &r);
+                if capacity <= 0 || qn(a, &r, "'vet','ready'") >= capacity {
                     break;
                 }
                 let n = i["number"].as_i64().unwrap_or(0);
@@ -2544,6 +2570,37 @@ mod t {
         assert!(!scout_repo_enabled(&a, "o/r"));
         a.db.run("delete from rp where full='o/r'", pa![]);
         assert!(!scout_repo_enabled(&a, "o/r"));
+    }
+
+    #[test]
+    fn scout_rejects_stale_admission_receipts() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let issue = json!({
+            "number": 1, "updatedAt": "2026-01-01T00:00:00Z",
+            "title": "Fixture", "url": "fixture",
+            "labels": [], "assignees": []
+        });
+        let issues = std::slice::from_ref(&issue);
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
+        assert!(scout_issue_current(&a, "o/r", 10, &issue));
+        a.db.record_issue_scan_failure("o/r", "newer failure", 20)
+            .unwrap();
+        assert!(!scout_issue_current(&a, "o/r", 10, &issue));
+        a.db.replace_issue_snapshot("o/r", issues, 30).unwrap();
+        assert!(!scout_issue_current(&a, "o/r", 10, &issue));
+        assert!(scout_issue_current(&a, "o/r", 30, &issue));
+        a.db.run("update github_issues set is_open=0 where repo='o/r'", pa![]);
+        assert!(!scout_issue_current(&a, "o/r", 30, &issue));
+        a.db.replace_issue_snapshot("o/r", issues, 40).unwrap();
+        a.db.run("update rp set iss=0 where full='o/r'", pa![]);
+        assert!(!scout_issue_current(&a, "o/r", 40, &issue));
     }
 
     #[test]
