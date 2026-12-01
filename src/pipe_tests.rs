@@ -4332,6 +4332,48 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_postcommit_failure_preserves_git_and_recovers_without_replay() {
+        for phase in ["red", "green"] {
+            let (a, id, dd, repo) = staged_fixture();
+            let mut job = a.db.jg(id).unwrap();
+            let base = job.s("base");
+            let trigger = if phase == "red" {
+                "create trigger fault before update on jobs when json_extract(new.d,'$.staged_red.stage')='committed' begin select raise(ignore); end"
+            } else {
+                "create trigger fault before update on jobs when json_type(new.d,'$.staged_green')='object' begin select raise(ignore); end"
+            };
+            a.db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            {
+                let mut queue = a.sim.lock().unwrap();
+                queue.push_back(json!({"_files":{"t/sum_test.sh":RED_FAIL},"test_cmd":"bash t/run.sh","tests":["sum"],"title":"cover sum"}));
+                queue.push_back(json!({"_files":{"add.sh":"add() { echo $(( $1 + $2 )); }\n"},"title":"fix sum"}));
+            }
+            let mut feedback = String::new();
+            let result = staged_author(&a, &mut job, &mut feedback, "codex:").await;
+            assert!(matches!(result, Err(X::Defer(ref message)) if message.contains("commit checkpoint persistence failed")));
+            let head = head_sha(&repo);
+            assert_eq!(count_above(&repo,&base), if phase == "red" {"1"} else {"2"});
+            let persisted = a.db.jg(id).unwrap();
+            assert_eq!(persisted.d["staged_red"]["stage"], if phase == "red" {"pending"} else {"committed"});
+            assert!(persisted.d["staged_green"].is_null());
+            assert_eq!(a.sim.lock().unwrap().len(), if phase == "red" {1} else {0});
+            a.db.run("drop trigger fault", pa![]);
+            job = persisted;
+            let br = job.s("br");
+            let recovered = staged_resume(&a, &mut job, &base, &br).await.unwrap();
+            if phase == "red" {
+                assert!(matches!(recovered, Resume::Green(ref state) if state.test_commit == head));
+                assert_eq!(a.db.jg(id).unwrap().d["staged_red"]["test_commit"],head);
+            } else {
+                assert!(matches!(recovered, Resume::Finished(_)));
+            }
+            assert_eq!(head_sha(&repo), head);
+            std::fs::remove_dir_all(dd).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     const RED_FAIL: &str = "source ./add.sh\n[ \"$(add 2 3)\" = 5 ] && echo 'ok 1 - sum' || { echo 'not ok 1 - sum'; exit 1; }\n";
 
     #[cfg(unix)]

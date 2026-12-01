@@ -2862,8 +2862,15 @@ async fn commit_scope(a: &Ax, j: &Job, paths: &[String], msg: &str) -> R<Option<
 // The RED checkpoint must be durable before any Git commit. Merge only the
 // intended field into the current row, not a stale copy of all job metadata.
 fn persist_red_precommit(db: &crate::db::Db, j: &mut Job, key: &str, value: Value) -> rusqlite::Result<()> {
+    if !matches!(key, "staged_red" | "red_output") || (key == "red_output" && j.d["staged_red"]["stage"] != "pending") {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    persist_staged_handoff(db, j, &[(key, value)])
+}
+
+fn persist_staged_handoff(db: &crate::db::Db, j: &mut Job, changes: &[(&str, Value)]) -> rusqlite::Result<()> {
     let invalid = || rusqlite::Error::InvalidQuery;
-    if !matches!(key, "staged_red" | "red_output") || j.kind != "fix" {
+    if changes.is_empty() || changes.iter().any(|(key, _)| !matches!(*key, "staged_red" | "red_output" | "staged_green")) || j.kind != "fix" {
         return Err(invalid());
     }
     let mut c = db.0.lock().unwrap();
@@ -2888,12 +2895,13 @@ fn persist_red_precommit(db: &crate::db::Db, j: &mut Job, key: &str, value: Valu
     )?;
     let mut data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
     if !data.is_object() || !j.d.is_object()
-        || ["base","br","staged_red","staged_green","staged_discard",key].iter().any(|field| data[*field] != j.d[*field])
-        || (key == "red_output" && data["staged_red"]["stage"] != "pending")
+        || ["base","br","staged_red","staged_green","staged_discard","red_output"].iter().any(|field| data[*field] != j.d[*field])
     {
         return Err(invalid());
     }
-    data[key] = value;
+    for (key, value) in changes {
+        data[*key] = value.clone();
+    }
     let expected = data.to_string();
     let at = now();
     if tx.execute(
@@ -3203,9 +3211,10 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
                 red_files = ok(a, j, &format!("git diff --name-only {}..HEAD", q(base)), 60).await?.lines().map(|l| l.trim().to_string()).filter(|s| !s.is_empty()).collect();
             }
             // Finalise the checkpoint now that the RED commit is bound.
-            j.d["staged_red"] = json!({"test_commit": red, "test_cmd": tc, "tests": ts, "red_files": red_files, "title": title, "stage": "committed"});
-            j.d["red_output"] = json!(crate::sh::last(&o, 2000));
-            a.db.jd(j);
+            persist_staged_handoff(&a.db, j, &[
+                ("staged_red", json!({"test_commit": red, "test_cmd": tc, "tests": ts, "red_files": red_files, "title": title, "stage": "committed"})),
+                ("red_output", json!(crate::sh::last(&o, 2000))),
+            ]).map_err(|error| X::Defer(format!("recovered RED checkpoint persistence failed: {error}")))?;
             a.say("fixer", "resuming from the preserved RED commit", Some(j.id));
             Ok(Resume::Green(RedState { tc, ts, red_files, test_commit: red, title }))
         }
@@ -3274,8 +3283,8 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
             let red_files: Vec<String> = ok(a, j, &format!("git diff --name-only {}..HEAD", q(&base)), 60).await?.lines().map(|l| l.trim().to_string()).filter(|s| !s.is_empty()).collect();
             // Finalise: freeze command, names, the exact commit and files. GREEN
             // cannot change them and the verifier uses only these (B6 / A6 / P1-3).
-            j.d["staged_red"] = json!({"test_commit": test_commit, "test_cmd": tc, "tests": ts, "red_files": red_files, "title": red_title, "stage": "committed"});
-            a.db.jd(j);
+            persist_staged_handoff(&a.db, j, &[("staged_red", json!({"test_commit": test_commit, "test_cmd": tc, "tests": ts, "red_files": red_files, "title": red_title, "stage": "committed"}))])
+                .map_err(|error| X::Defer(format!("RED commit checkpoint persistence failed: {error}")))?;
             a.say("fixer", &format!("RED committed (test fails): {}", ts.join(", ")), Some(j.id));
             RedState { tc, ts, red_files, test_commit, title: red_title }
         }
@@ -3310,8 +3319,8 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
         // is recovered by staged_resume WITHOUT discarding the commit (V3-P1-2). The
         // caller clears both once it has accepted or rejected the pair.
         let green_commit_sha = ok(a, j, "git rev-parse HEAD", 60).await?;
-        j.d["staged_green"] = json!({"commit": green_commit_sha, "js": js});
-        a.db.jd(j);
+        persist_staged_handoff(&a.db, j, &[("staged_green", json!({"commit": green_commit_sha, "js": js}))])
+            .map_err(|error| X::Defer(format!("GREEN commit checkpoint persistence failed: {error}")))?;
         a.say("fixer", "GREEN committed (test passes)", Some(j.id));
         return Ok(Some(js));
     }
