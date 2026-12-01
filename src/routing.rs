@@ -184,6 +184,7 @@ pub fn adaptive_fixer(
     let raw = a.db.kg("set");
     let reviewer = a.md("reviewer");
     let mut candidates = Vec::new();
+    let mut excluded = Vec::new();
     for role in ["fixer", "big"] {
         if role == "big" && settings["big"] != true {
             continue;
@@ -192,19 +193,37 @@ pub fn adaptive_fixer(
             continue;
         };
         let provider = crate::prov::parse(model).0;
-        if !matches!(provider, "cc" | "codex")
-            || model.starts_with("ollama:")
-            || !independent_model(model, &reviewer)
-        {
-            continue;
-        }
-        if !candidates.contains(&model) && subscription_available(a, model) {
+        let blocker = if !support_subscription(model) || !matches!(provider, "cc" | "codex") {
+            Some("unsupported_subscription")
+        } else if !independent_model(model, &reviewer) {
+            Some("reviewer_not_independent")
+        } else if !subscription_available(a, model) {
+            Some("provider_unavailable")
+        } else if job.opt() {
+            a.codex_background_policy_reason(model)
+        } else {
+            None
+        };
+        if let Some(reason) = blocker {
+            excluded.push(json!({"role":role,"model":model,"reason":reason}));
+        } else if !candidates.contains(&model) {
             candidates.push(model);
         }
     }
     if candidates.is_empty() {
-        return Err(X::Lim("Adaptive Fixer: no available explicitly configured subscription model independent of the reviewer".into()));
+        let reasons = excluded
+            .iter()
+            .filter_map(|row| row["reason"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(X::Lim(format!(
+            "Adaptive Fixer: no eligible explicitly configured subscription model ({reasons})"
+        )));
     }
+    let preferred_blocker = excluded
+        .iter()
+        .find(|row| row["model"] == preferred)
+        .and_then(|row| row["reason"].as_str());
     let baseline = candidates
         .iter()
         .copied()
@@ -245,7 +264,8 @@ pub fn adaptive_fixer(
     Ok(Some(
         json!({"model":selected,"preferred":preferred,"reason":reason,
         "samples":samples.iter().filter(|r|candidates.iter().any(|m|r["model"]==*m)).collect::<Vec<_>>(),
-        "reviewer":reviewer,"at":crate::db::now()}),
+        "reviewer":reviewer,"preferred_blocker":preferred_blocker,"excluded":excluded,
+        "at":crate::db::now()}),
     ))
 }
 
@@ -750,6 +770,82 @@ mod adaptive_tests {
             adaptive_support(&a, "guard", "codex:"),
             Err(X::Lim(_))
         ));
+    }
+
+    #[test]
+    fn adaptive_optimization_respects_quota_and_explicit_author_routes() {
+        let a = std::sync::Arc::new(App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let ordinary = crate::db::Job::of(json!({"id":1,"repo":"o/r","kind":"fix","d":{}}));
+        let opt = crate::db::Job::of(json!({"id":2,"repo":"o/r","kind":"fix","d":{"opt":true}}));
+        a.db.ks(
+            "set",
+            &json!({"adaptive_routing":true,"big":true,"codex_forecast_deferral":true,
+                "md":{"fixer":"codex:","big":"cc:sonnet","reviewer":"cc:haiku"}}),
+        );
+        let at = crate::db::now();
+        *a.codex_usage.lock().unwrap() = json!({
+            "status":"ok","updated_at":at,
+            "five_hour":{"remaining":60,"resets_at":at/1000+3600},
+            "weekly":{"remaining":60,"resets_at":at/1000+86400},
+            "weekly_forecast":{"status":"at_risk","estimated":true,
+                "method":"recent_24h","observed_hours":4.0,
+                "projected_exhaust_at":at/1000+7200}
+        });
+        let chosen = adaptive_fixer(&a, &opt, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen["model"], "cc:sonnet");
+        assert_eq!(chosen["reason"], "preferred_unavailable_or_not_independent");
+        assert_eq!(chosen["preferred_blocker"], "forecast_risk");
+        assert_eq!(chosen["excluded"][0]["reason"], "forecast_risk");
+        assert_eq!(
+            adaptive_fixer(&a, &ordinary, "codex:", false, 0)
+                .unwrap()
+                .unwrap()["model"],
+            "codex:"
+        );
+        a.codex_usage.lock().unwrap()["weekly_forecast"]["status"] = json!("on_track");
+        assert_eq!(
+            adaptive_fixer(&a, &opt, "codex:", false, 0)
+                .unwrap()
+                .unwrap()["model"],
+            "codex:"
+        );
+        a.codex_usage.lock().unwrap()["five_hour"]["remaining"] = json!(10);
+        let measured = adaptive_fixer(&a, &opt, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(measured["model"], "cc:sonnet");
+        assert_eq!(measured["preferred_blocker"], "measured_reserve");
+        for unsupported in [
+            "unknown:sonnet",
+            "ollama:qwen3:8b",
+            "openai:gpt-6",
+            "garbage",
+        ] {
+            a.db.ks(
+                "set",
+                &json!({"adaptive_routing":true,"big":true,
+                    "md":{"fixer":"codex:","big":unsupported,"reviewer":"cc:haiku"}}),
+            );
+            let Err(X::Lim(reason)) = adaptive_fixer(&a, &opt, "codex:", false, 0) else {
+                panic!("unexpected eligible route");
+            };
+            assert!(reason.contains("measured_reserve"));
+            assert!(reason.contains("unsupported_subscription"));
+        }
+        a.codex_usage.lock().unwrap()["status"] = json!("stale");
+        assert_eq!(
+            adaptive_fixer(&a, &opt, "codex:", false, 0)
+                .unwrap()
+                .unwrap()["model"],
+            "codex:"
+        );
     }
 
     #[test]

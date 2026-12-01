@@ -580,13 +580,17 @@ impl App {
 
     /// Forecasts are advisory; only explicitly opted-in background work
     /// can defer before the measured reserve threshold is reached.
-    fn codex_background_reason(&self, model: &str) -> Option<&'static str> {
+    pub(crate) fn codex_background_policy_reason(&self, model: &str) -> Option<&'static str> {
         if crate::prov::parse(model).0 != "codex" {
             return None;
         }
         let settings = self.set();
         let usage = self.codex_usage.lock().unwrap_or_else(|e| e.into_inner());
-        match crate::codex_usage::background_reason(&usage, now(), &settings) {
+        crate::codex_usage::background_reason(&usage, now(), &settings)
+    }
+
+    fn codex_background_reason(&self, model: &str) -> Option<&'static str> {
+        match self.codex_background_policy_reason(model) {
             Some("measured_reserve") => {
                 Some("Codex quota reserved for fixes and independent reviews")
             }
