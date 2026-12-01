@@ -64,7 +64,12 @@
     if (hours) return hours + " h " + minutes + " min";
     return minutes + " min " + (seconds % 60) + " s";
   };
-  const renderWindow = (name) => {
+  const validReset = (w) => Number.isSafeInteger(w?.resets_at) && w.resets_at > 0
+    && Number.isFinite(new Date(w.resets_at * 1000).getTime());
+  const currentWindow = (w) => validReset(w) && w.resets_at * 1000 > nowMs()
+    && typeof w.remaining === "number" && Number.isFinite(w.remaining)
+    && w.remaining >= 0 && w.remaining <= 100;
+  const renderWindow = (name, live) => {
     const node = nodes[name], w = usage?.[name];
     const amount = node.querySelector("[data-remaining]");
     const bar = node.querySelector('[role="progressbar"]');
@@ -72,26 +77,26 @@
     const reset = node.querySelector("[data-reset]");
     const remaining = typeof w?.remaining === "number" && Number.isFinite(w.remaining)
       && w.remaining >= 0 && w.remaining <= 100 ? w.remaining : null;
-    node.classList.toggle("codex-quota-missing", remaining === null);
-    if (remaining === null) {
-      amount.textContent = "Indisponível";
+    const current = live && currentWindow(w);
+    node.classList.toggle("codex-quota-missing", !current);
+    node.classList.toggle("codex-quota-low", current && remaining <= 20);
+    if (!current) {
+      amount.textContent = remaining === null ? "Indisponível"
+        : Math.round(remaining * 10) / 10 + "% (última leitura)";
       bar.removeAttribute("aria-valuenow");
       fill.style.width = "0%";
-      reset.textContent = "Sem dados para esta janela";
+      reset.textContent = remaining === null ? "Sem dados para esta janela"
+        : !validReset(w) ? "Hora de reposição indisponível; valor histórico"
+        : w.resets_at * 1000 <= nowMs() ? "Período terminado; aguarda nova leitura"
+        : "Dados anteriores; aguarda nova leitura";
       return;
     }
     const pct = Math.round(remaining * 10) / 10;
     amount.textContent = pct.toLocaleString("pt-PT", { maximumFractionDigits: 1 }) + "% restante";
     fill.style.width = pct + "%";
     bar.setAttribute("aria-valuenow", String(pct));
-    node.classList.toggle("codex-quota-low", remaining <= 20);
-    const ts = Number(w.resets_at);
-    if (!Number.isFinite(ts) || ts <= 0) {
-      reset.textContent = "Hora de reposição indisponível";
-    } else {
-      const remainingSec = Math.ceil(ts - nowMs() / 1000);
-      reset.textContent = duration(remainingSec) + " · " + formatter.format(new Date(ts * 1000));
-    }
+    const remainingSec = Math.ceil(w.resets_at - nowMs() / 1000);
+    reset.textContent = duration(remainingSec) + " · " + formatter.format(new Date(w.resets_at * 1000));
   };
   const renderForecast = (live) => {
     const f = usage?.weekly_forecast;
@@ -99,6 +104,8 @@
     let message = "A recolher histórico para estimar o risco semanal (mínimo 2 h).";
     if (!live) {
       message = "Previsão suspensa: é necessária uma leitura Codex atualizada.";
+    } else if (!currentWindow(usage?.weekly)) {
+      message = "A aguardar uma leitura válida do período semanal atual.";
     } else if (usage?.weekly?.remaining === 0 || f?.status === "exhausted") {
       level = "exhausted";
       message = "Quota semanal esgotada. Aguarde a próxima reposição.";
@@ -134,9 +141,17 @@
   const renderPolicy = (live) => {
     const p = usage?.background_policy;
     const age = nowMs() - p?.observed_at;
+    // The policy is a historical server decision. Do not retain it across
+    // a quota-window boundary while waiting for the next server snapshot.
+    const windowChanged = ["five_hour", "weekly"].some(name => {
+      const w = usage?.[name];
+      return validReset(w) && w.resets_at * 1000 > p?.observed_at
+        && w.resets_at * 1000 <= nowMs();
+    });
     let message = "Política preventiva: a aguardar avaliação do servidor.";
     if (p?.scope === "codex_background" && Number.isFinite(age) && age >= 0 && age <= 360000) {
-      if (!live || p.fresh !== true) {
+      if (!live || p.fresh !== true || windowChanged
+        || !["five_hour", "weekly"].some(name => currentWindow(usage?.[name]))) {
         message = "Política preventiva: quota atual desconhecida; aguarda nova leitura.";
       } else if (p.reason === "measured_reserve") {
         message = "Última decisão: reserva de quota medida atingida; novas tarefas Codex de baixa prioridade adiadas.";
@@ -154,7 +169,8 @@
     if (!panel.isConnected) return;
     const at = Number(usage?.updated_at);
     const age = Number.isFinite(at) && at > 0 ? nowMs() - at : Infinity;
-    const live = usage?.status === "ok" && age >= 0 && age <= 360000;
+    const live = usage?.status === "ok" && age >= 0 && age <= 360000
+      && ["five_hour", "weekly"].some(name => currentWindow(usage?.[name]));
     const historical = age < Infinity;
     status.textContent = live ? "Atualizado" : usage?.status === "loading"
       ? "A consultar…" : historical ? "Dados anteriores" : "Sem ligação";
@@ -166,8 +182,8 @@
       footer.textContent = usage?.status === "loading"
         ? "A consultar o Codex CLI…" : "Sem dados: confirme a autenticação do Codex CLI";
     }
-    renderWindow("five_hour");
-    renderWindow("weekly");
+    renderWindow("five_hour", live);
+    renderWindow("weekly", live);
     renderForecast(live);
     renderPolicy(live);
   };

@@ -55,7 +55,8 @@ function createHarness(initial) {
     querySelector() { return null; },
     append(child) { this.child = child; }
   };
-  let listener;
+  let listener, tick;
+  let monotonic = 1000;
   const AO = {
     S: initial,
     subscribeState(fn) { listener = fn; return () => {}; }
@@ -67,11 +68,12 @@ function createHarness(initial) {
   };
   const context = {
     window: { AO }, document, Intl, Date,
-    performance: { now: () => 1000 },
-    setInterval: () => 1, clearInterval() {}
+    performance: { now: () => monotonic },
+    setInterval: (fn) => { tick = fn; return 1; }, clearInterval() {}
   };
   new Script(script, { filename: "codex-usage.js" }).runInNewContext(context);
-  return { status, forecast, policy, send: (next) => listener(next), side };
+  return { status, forecast, policy, windows, send: (next) => listener(next), side,
+    advance: (ms) => { monotonic += ms; tick(); } };
 }
 
 function snapshot(status) {
@@ -141,4 +143,52 @@ test("background policy distinguishes measured reserve, estimate and stale telem
   future.codex_usage.updated_at += 1;
   h.send(future);
   assert.equal(h.status.textContent, "Dados anteriores");
+});
+
+test("expired quota window loses current percentage and forecast even without new server data", () => {
+  const initial = snapshot("at_risk");
+  initial.codex_usage.weekly.resets_at = initial.t / 1000 + 1;
+  initial.codex_usage.weekly.remaining = 0;
+  initial.codex_usage.background_policy = {
+    scope: "codex_background", observed_at: initial.t, fresh: true,
+    reason: "measured_reserve", forecast_enabled: true
+  };
+  const h = createHarness(initial);
+  const weekly = h.windows.weekly;
+  const amount = weekly.querySelector("[data-remaining]");
+  const bar = weekly.querySelector('[role="progressbar"]');
+  assert.equal(bar.attributes["aria-valuenow"], "0");
+  assert.match(h.forecast.textContent, /Quota semanal esgotada/);
+  h.advance(1000);
+  assert.match(amount.textContent, /última leitura/);
+  assert.equal(bar.attributes["aria-valuenow"], undefined);
+  assert.equal(bar.querySelector("i").style.width, "0%");
+  assert.match(h.forecast.textContent, /período semanal atual/);
+  assert.match(h.policy.textContent, /quota atual desconhecida/);
+  assert.equal(h.status.textContent, "Atualizado"); // five-hour window still live
+  h.send(snapshot("on_track"));
+  assert.equal(bar.attributes["aria-valuenow"], "59");
+  assert.match(h.forecast.textContent, /Ao ritmo observado/);
+});
+
+test("stale, invalid-reset and future quota never appear as current measurements", () => {
+  const initial = snapshot("at_risk");
+  const h = createHarness(initial);
+  const weekly = h.windows.weekly;
+  const bar = weekly.querySelector('[role="progressbar"]');
+  h.advance(360001);
+  assert.equal(h.status.textContent, "Dados anteriores");
+  assert.equal(bar.attributes["aria-valuenow"], undefined);
+  assert.match(weekly.querySelector("[data-remaining]").textContent, /última leitura/);
+  for (const reset of [null, "99999999999", Number.MAX_SAFE_INTEGER]) {
+    const next = snapshot("at_risk");
+    next.codex_usage.weekly.resets_at = reset;
+    h.send(next);
+    assert.equal(bar.attributes["aria-valuenow"], undefined);
+    assert.match(h.forecast.textContent, /período semanal atual/);
+  }
+  const future = snapshot("at_risk");
+  future.codex_usage.updated_at += 1;
+  h.send(future);
+  assert.equal(bar.attributes["aria-valuenow"], undefined);
 });
