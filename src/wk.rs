@@ -2863,6 +2863,107 @@ mod t {
     }
 
     #[test]
+    fn scout_admission_competes_across_connections_and_survives_reopen() {
+        let path =
+            std::env::temp_dir().join(format!("apollo-scout-race-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let open = || {
+            std::sync::Arc::new(crate::app::App::new(
+                crate::db::Db::open(&file).unwrap(),
+                path.clone(),
+                1,
+                "x".into(),
+            ))
+        };
+        let a = open();
+        let issue = |number| {
+            json!({
+                "number": number, "updatedAt": "2026-01-01T00:00:00Z",
+                "title": "Fixture", "url": "fixture",
+                "labels": [], "assignees": []
+            })
+        };
+        let issues = [issue(1), issue(2)];
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.replace_issue_snapshot("o/r", &issues, 10).unwrap();
+        let left = open();
+        let right = open();
+        let admit = |app: &Ax, issue: &Value, capacity| {
+            let data = json!({"source_updated_at": issue["updatedAt"]});
+            admit_scout_issue(
+                app,
+                ScoutAdmission {
+                    repo: "o/r",
+                    scan_at: 10,
+                    issue,
+                    capacity,
+                    state: "vet",
+                    reason: "fixture",
+                    data: &data,
+                },
+            )
+        };
+        left.db
+            .0
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        {
+            let mut connection = a.db.0.lock().unwrap();
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let error = admit(&left, &issues[0], 1).unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            transaction.rollback().unwrap();
+        }
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        left.db
+            .0
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (one, two) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                barrier.wait();
+                admit(&left, &issues[0], 1)
+            });
+            let two = scope.spawn(|| {
+                barrier.wait();
+                admit(&right, &issues[1], 1)
+            });
+            (one.join().unwrap().unwrap(), two.join().unwrap().unwrap())
+        });
+        let (winner, loser, id) = match (one, two) {
+            (Some(id), None) => (0, 1, id),
+            (None, Some(id)) => (1, 0, id),
+            other => panic!("expected exactly one committed admission: {other:?}"),
+        };
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        std::mem::drop(left);
+        std::mem::drop(right);
+        std::mem::drop(a);
+        {
+            let a = open();
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+            assert_eq!(admit(&a, &issues[winner], 2).unwrap(), None);
+            assert_eq!(admit(&a, &issues[loser], 1).unwrap(), None);
+            a.db.run("update jobs set st='done' where id=?", pa![id]);
+            assert!(admit(&a, &issues[loser], 1).unwrap().is_some());
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 2);
+            assert_eq!(admit(&a, &issues[winner], 3).unwrap(), None);
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn vet_keeps_optimizations_separate_from_features() {
         let mut optimization = json!({"feat":true});
         vet_classification(&mut optimization, true);
