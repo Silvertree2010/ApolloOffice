@@ -364,6 +364,7 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 - [ ] Reservas concorrentes sem extrapolação fictícia; indicar razão do encaminhamento e retoma. Testar reset, dados desconhecidos e limites manuais.
 
 ### F08 / P1 — Routing adaptativo
+  - #389 CI 46740845660 verde Ubuntu/Windows (607 Rust/6 ignorados Ubuntu; 144 JS), motivos explícitos de exclusão de modelos e reserva preventiva; integrada 7fc661c04969fb269d5cfd1b6dd83d85d3535c4e. Pós-merge #388 46740542328 verde. Próximo lote: histórico comparável por classe de trabalho, excluindo duplicados, timestamps inválidos e job atual; leitura omitida quando não pode influenciar seleção. Métrica first_author_pass não equivale a PR integrado ou custo por entrega. F08 permanece aberta.
   - #389 CI inicial 46738891589 verde à primeira em Ubuntu/Windows (606 Rust/6 ignorados Ubuntu; 143 JS), teste adaptive_optimization_respects_quota_and_explicit_author_routes. Seleção de autores opt respeita reserva medida/previsão; rejeita identificadores ambíguos; mantém prioridade e revisão independente. Base sincronizada após #388 sem sobreposição de routing.rs; novo CI integral necessário. F08 permanece aberta.
 - [ ] Seleção entre modelos configurados (ex.: Codex/Claude), por papel, complexidade, eficácia medida, custo e disponibilidade. Sem Qwen por omissão ou fallback implícito.
 - [ ] Preservar revisão independente e limites; decisões explicáveis e opção de política fixa. Testar falhas, modelos não autorizados, ausência de histórico e revisão.
