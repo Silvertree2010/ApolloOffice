@@ -1001,6 +1001,9 @@ fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<
     {
         s["resource_profile"] = json!(x);
     }
+    if let Some(x) = b["codex_forecast_deferral"].as_bool() {
+        s["codex_forecast_deferral"] = json!(x);
+    }
     if let Some(x) = b["codex_hunt_reserve_percent"]
         .as_f64()
         .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))

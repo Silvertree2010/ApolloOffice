@@ -2582,6 +2582,82 @@ mod t {
     }
 
     #[tokio::test]
+    async fn forecast_deferral_preserves_priority_admission_and_resumes_background() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,hunt,ci) values('o/hunt',1,'true'),('o/opt',0,'true'),('o/fix',0,'true')", pa![]);
+        db.run("insert into hs(id,ln,dk,on_) values('local',3,0,1)", pa![]);
+        db.ks(
+            "set",
+            &json!({"md":{"hunter":"codex:","fixer":"codex:"},"codex_forecast_deferral":true}),
+        );
+        let hunt = db.jnew(
+            "o/hunt",
+            0,
+            "hunt",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            99.0,
+        );
+        let opt = db.jnew(
+            "o/opt",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({"opt":true}),
+            None,
+            0.0,
+        );
+        let fix = db.jnew(
+            "o/fix",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let t = now();
+        *a.codex_usage.lock().unwrap() = json!({
+            "status":"ok","updated_at":t,
+            "weekly":{"remaining":60.0,"resets_at":t/1000+86400},
+            "weekly_forecast":{"status":"at_risk","estimated":true,
+                "method":"recent_24h","observed_hours":4.0,
+                "projected_exhaust_at":t/1000+7200}
+        });
+        assert!(!admit(&a, "o/hunt", "local", hunt));
+        assert!(!admit(&a, "o/opt", "local", opt));
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert!(a.act.lock().unwrap().is_empty());
+        assert!(admit(&a, "o/fix", "local", fix));
+        assert!(!admit(&a, "o/hunt", "local", hunt));
+        assert!(!admit(&a, "o/opt", "local", opt));
+        assert_eq!(a.db.jg(hunt).unwrap().st, "ready");
+        assert_eq!(a.db.jg(opt).unwrap().st, "ready");
+        assert!(a.lk.lock().unwrap().contains(&fix));
+        a.codex_usage.lock().unwrap()["weekly_forecast"]["status"] = json!("on_track");
+        assert!(admit(&a, "o/opt", "local", opt));
+        assert!(admit(&a, "o/hunt", "local", hunt));
+        assert_eq!(a.lk.lock().unwrap().len(), 3);
+        assert!(a.lk.lock().unwrap().contains(&fix));
+    }
+
+    #[tokio::test]
     async fn queued_hunt_rechecks_repository_policy_at_admission() {
         let db = crate::db::Db::mem();
         db.run(

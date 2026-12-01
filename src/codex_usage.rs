@@ -63,13 +63,16 @@ fn parse_limits(response: &Value, at: i64) -> Result<Value, &'static str> {
     }))
 }
 
-/// Only fresh observations from an unexpired window can reserve capacity.
-pub fn hunt_reserve_reached(snapshot: &Value, at_ms: i64, reserve: f64) -> bool {
-    if snapshot["status"] != "ok"
-        || !snapshot["updated_at"].as_i64().is_some_and(|t| {
+fn fresh_usage(snapshot: &Value, at_ms: i64) -> bool {
+    snapshot["status"] == "ok"
+        && snapshot["updated_at"].as_i64().is_some_and(|t| {
             t > 0 && t <= at_ms && at_ms.saturating_sub(t) <= 2 * POLL_INTERVAL.as_millis() as i64
         })
-    {
+}
+
+/// Only fresh observations from an unexpired window can reserve capacity.
+pub fn hunt_reserve_reached(snapshot: &Value, at_ms: i64, reserve: f64) -> bool {
+    if !fresh_usage(snapshot, at_ms) {
         return false;
     }
     ["five_hour", "weekly"].iter().any(|key| {
@@ -83,6 +86,35 @@ pub fn hunt_reserve_reached(snapshot: &Value, at_ms: i64, reserve: f64) -> bool 
                 left.is_finite() && (0.0..=100.0).contains(&left) && left <= reserve
             })
     })
+}
+
+/// Optional early deferral for background work, not a measured quota limit.
+/// Reject stale, expired, malformed or unsupported estimates.
+pub fn forecast_at_risk(snapshot: &Value, at_ms: i64) -> bool {
+    if !fresh_usage(snapshot, at_ms) {
+        return false;
+    }
+    let weekly = &snapshot["weekly"];
+    let estimate = &snapshot["weekly_forecast"];
+    let reset = weekly["resets_at"]
+        .as_i64()
+        .and_then(|t| t.checked_mul(1000));
+    let projected = estimate["projected_exhaust_at"]
+        .as_i64()
+        .and_then(|t| t.checked_mul(1000));
+    let observed = snapshot["updated_at"].as_i64().unwrap_or(0);
+    estimate["status"] == "at_risk"
+        && estimate["estimated"] == true
+        && estimate["method"] == "recent_24h"
+        && estimate["observed_hours"]
+            .as_f64()
+            .is_some_and(|v| (2.0..=24.0).contains(&v))
+        && weekly["remaining"]
+            .as_f64()
+            .is_some_and(|v| v > 0.0 && v <= 100.0)
+        && reset.zip(projected).is_some_and(|(reset, projected)| {
+            reset > at_ms && projected > observed && projected < reset
+        })
 }
 
 /// Escreve um pedido JSON-RPC e confirma que foi enviado.
@@ -354,6 +386,40 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"use
 #[cfg(test)]
 mod reserve_tests {
     use super::*;
+
+    #[test]
+    fn forecast_deferral_requires_fresh_valid_estimate_and_live_window() {
+        let at = 1_800_000_000_000_i64;
+        let baseline = json!({
+            "status":"ok","updated_at":at,
+            "weekly":{"remaining":60.0,"resets_at":at/1000+86400},
+            "weekly_forecast":{"status":"at_risk","estimated":true,
+                "method":"recent_24h","observed_hours":4.0,
+                "projected_exhaust_at":at/1000+7200}
+        });
+        assert!(forecast_at_risk(&baseline, at));
+        assert!(!hunt_reserve_reached(&baseline, at, 15.0));
+        assert!(!forecast_at_risk(&baseline, at + 360_001));
+        assert!(!forecast_at_risk(&baseline, at - 1));
+        for (field, invalid) in [
+            ("status", json!("near_limit")),
+            ("estimated", json!(false)),
+            ("method", json!("unknown")),
+            ("observed_hours", json!(1.0)),
+            ("projected_exhaust_at", json!(at / 1000 + 86400)),
+            ("projected_exhaust_at", Value::Null),
+        ] {
+            let mut candidate = baseline.clone();
+            candidate["weekly_forecast"][field] = invalid;
+            assert!(!forecast_at_risk(&candidate, at), "{field}");
+        }
+        let mut expired = baseline.clone();
+        expired["weekly"]["resets_at"] = json!(at / 1000);
+        assert!(!forecast_at_risk(&expired, at));
+        let mut stale = baseline;
+        stale["status"] = json!("stale");
+        assert!(!forecast_at_risk(&stale, at));
+    }
 
     #[test]
     fn reserve_uses_fresh_unexpired_windows_only() {

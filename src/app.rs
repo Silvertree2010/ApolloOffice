@@ -205,6 +205,7 @@ pub fn dset() -> Value {
         "tokday": 0,
         "budday": 0,
         "codex_hunt_reserve_percent": 15,
+        "codex_forecast_deferral": false,
         "resource_profile": "manual",
         "adaptive_routing": false,
         "adaptive_support_routing": false,
@@ -577,18 +578,32 @@ impl App {
         self.db.provider_admission(provider, at, lease_ms)
     }
 
-    /// Reserve observed capacity for high-priority fixes and independent reviews.
-    /// No prediction or stale measurement is treated as actual remaining quota.
-    pub fn codex_low_priority_blocked(&self, model: &str) -> bool {
+    /// Forecasts are advisory; only explicitly opted-in background work
+    /// can defer before the measured reserve threshold is reached.
+    fn codex_background_reason(&self, model: &str) -> Option<&'static str> {
         if crate::prov::parse(model).0 != "codex" {
-            return false;
+            return None;
         }
-        let reserve = self.set()["codex_hunt_reserve_percent"]
+        let settings = self.set();
+        let reserve = settings["codex_hunt_reserve_percent"]
             .as_f64()
             .unwrap_or(15.0)
             .clamp(0.0, 100.0);
         let usage = self.codex_usage.lock().unwrap_or_else(|e| e.into_inner());
-        crate::codex_usage::hunt_reserve_reached(&usage, now(), reserve)
+        let at = now();
+        if crate::codex_usage::hunt_reserve_reached(&usage, at, reserve) {
+            Some("Codex quota reserved for fixes and independent reviews")
+        } else if settings["codex_forecast_deferral"] == true
+            && crate::codex_usage::forecast_at_risk(&usage, at)
+        {
+            Some("Codex estimated weekly exhaustion; background work deferred")
+        } else {
+            None
+        }
+    }
+
+    pub fn codex_low_priority_blocked(&self, model: &str) -> bool {
+        self.codex_background_reason(model).is_some()
     }
 
     /// Bound concurrent low-priority calls without pretending to predict tokens.
@@ -604,10 +619,8 @@ impl App {
         let permit = self.codex_background.try_acquire().map_err(|_| {
             X::Lim("Codex background slot occupied; capacity reserved for priority work".into())
         })?;
-        if self.codex_low_priority_blocked(model) {
-            return Err(X::Lim(
-                "Codex quota reserved for fixes and independent reviews".into(),
-            ));
+        if let Some(reason) = self.codex_background_reason(model) {
+            return Err(X::Lim(reason.into()));
         }
         Ok(Some(permit))
     }
@@ -777,6 +790,41 @@ mod quota_reservation_tests {
             .finish_provider_probe("codex", &ticket, ready + 1, true)
             .unwrap());
         assert!(a.provider_limit("codex:").is_none());
+    }
+
+    #[test]
+    fn opt_in_forecast_defers_only_codex_background_and_recovers() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        let t = now();
+        *a.codex_usage.lock().unwrap() = json!({
+            "status":"ok","updated_at":t,
+            "weekly":{"remaining":60.0,"resets_at":t/1000+86400},
+            "weekly_forecast":{"status":"at_risk","estimated":true,
+                "method":"recent_24h","observed_hours":4.0,
+                "projected_exhaust_at":t/1000+7200}
+        });
+        assert!(!a.codex_low_priority_blocked("codex:"));
+        a.db.ks("set", &json!({"codex_forecast_deferral":true}));
+        assert!(a.codex_low_priority_blocked("codex:"));
+        assert!(!a.codex_low_priority_blocked("cc:sonnet"));
+        assert!(a.provider_limit("codex:").is_none());
+        assert!(a.reserve_codex_background("codex:", true).is_err());
+        assert!(a
+            .reserve_codex_background("codex:", false)
+            .unwrap()
+            .is_none());
+        assert!(a
+            .reserve_codex_background("cc:sonnet", true)
+            .unwrap()
+            .is_none());
+        a.codex_usage.lock().unwrap()["weekly_forecast"]["status"] = json!("on_track");
+        assert!(a
+            .reserve_codex_background("codex:", true)
+            .unwrap()
+            .is_some());
+        a.codex_usage.lock().unwrap()["weekly_forecast"]["status"] = json!("at_risk");
+        a.codex_usage.lock().unwrap()["status"] = json!("stale");
+        assert!(!a.codex_low_priority_blocked("codex:"));
     }
 
     #[test]
