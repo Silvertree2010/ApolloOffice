@@ -3130,6 +3130,57 @@ mod t {
     }
 
     #[test]
+    fn publication_checkpoint_writes_require_exact_readback_and_rollback() {
+        let (db,j,publication,remote) = submission_fixture();
+        let key = submit_publication_key(&j);
+        for fault in [
+            "create trigger fault before insert on kv when new.k='submit_publication:7' begin select raise(ignore); end",
+            "create trigger fault after insert on kv when new.k='submit_publication:7' begin update kv set v='{}' where k=new.k; end",
+            "create trigger fault after insert on kv when new.k='submit_publication:7' begin insert into kv(k,v) values('kill:7','true'); end",
+            "create trigger fault after insert on kv when new.k='submit_publication:7' begin update jobs set st='drop' where id=7; end",
+            "create trigger fault after insert on kv when new.k='submit_publication:7' begin update rp set on_=0 where full='o/r'; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(begin_submit_publication(&db,&j,"Title",&publication,None).is_err(),"{fault}");
+            assert!(load_submit_publication(&db,&j).unwrap().is_none());
+            assert!(db.kg("kill:7").is_null());
+            assert_eq!(db.jg(j.id).unwrap().st,"submit");
+            assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
+            db.run("drop trigger fault",pa![]);
+        }
+        let mut checkpoint = begin_submit_publication(&db,&j,"Title",&publication,None).unwrap();
+        let original = checkpoint.clone();
+        for fault in [
+            "create trigger fault before update on kv when new.k='submit_publication:7' begin select raise(ignore); end",
+            "create trigger fault after update on kv when new.k='submit_publication:7' begin update kv set v=old.v where k=new.k; end",
+            "create trigger fault after update on kv when new.k='submit_publication:7' begin delete from kv where k=new.k; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(save_submit_number(&db,&j,&mut checkpoint,12).is_err(),"{fault}");
+            assert_eq!(checkpoint,original);
+            assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(original.clone()));
+            db.run("drop trigger fault",pa![]);
+        }
+        for fault in [
+            "create trigger fault before delete on kv when old.k='submit_publication:7' begin select raise(ignore); end",
+            "create trigger fault after delete on kv when old.k='submit_publication:7' begin insert into kv(k,v) values(old.k,old.v); end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(release_unstarted_publication(&db,&j,&checkpoint).is_err(),"{fault}");
+            assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(original.clone()));
+            db.run("drop trigger fault",pa![]);
+        }
+        release_unstarted_publication(&db,&j,&checkpoint).unwrap();
+        assert!(db.kg(&key).is_null());
+        checkpoint = begin_submit_publication(&db,&j,"Title",&publication,None).unwrap();
+        save_submit_number(&db,&j,&mut checkpoint,12).unwrap();
+        assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint.clone()));
+        assert!(release_unstarted_publication(&db,&j,&checkpoint).is_err());
+        assert_eq!(persist_submit_receipt(&db,&j,&checkpoint,&remote).unwrap().1,12);
+        assert!(begin_submit_publication(&db,&j,"Title",&publication,None).is_err());
+    }
+
+    #[test]
     fn publication_receipt_survives_failed_registration_without_second_creation() {
         let (db,j,publication,remote) = submission_fixture();
         let mut checkpoint = begin_submit_publication(&db,&j,"Title",&publication,None).unwrap();

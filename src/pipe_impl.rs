@@ -4187,7 +4187,20 @@ fn begin_submit_publication(db: &crate::db::Db, j: &Job, title: &str, publicatio
     let cancellation: String = tx.query_row("select coalesce((select v from kv where k=?),'false')",[format!("kill:{}",j.id)],|r|r.get(0))?;
     if serde_json::from_str::<bool>(&cancellation).map_err(|_|rusqlite::Error::InvalidQuery)? { return Err(rusqlite::Error::InvalidQuery); }
     let checkpoint = json!({"repo":j.repo,"title":title,"publication":publication,"auto_merge":auto_merge_requested(None,existing.is_none(),j,repo_enabled),"number":existing});
-    tx.execute("insert into kv(k,v) values(?,?)",rusqlite::params![submit_publication_key(j),checkpoint.to_string()])?;
+    let key = submit_publication_key(j);
+    let encoded = checkpoint.to_string();
+    if tx.execute("insert into kv(k,v) values(?,?)",rusqlite::params![key,encoded])? != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from kv where k=?1 and v=?2)
+         and exists(select 1 from jobs where id=?3 and repo=?4 and st='submit')
+         and exists(select 1 from rp where full=?4 and on_=1 and (coalesce(merge,1)=1)=?5)
+         and coalesce((select v from kv where k=?6),'false')='false'",
+        rusqlite::params![key,encoded,j.id,j.repo,repo_enabled,format!("kill:{}",j.id)],
+        |row| row.get(0),
+    )?;
+    if !retained { return Err(rusqlite::Error::InvalidQuery); }
     tx.commit()?;
     Ok(checkpoint)
 }
@@ -4197,10 +4210,19 @@ fn save_submit_number(db: &crate::db::Db, j: &Job, checkpoint: &mut Value, numbe
     let previous = checkpoint.to_string();
     let mut next = checkpoint.clone();
     next["number"] = json!(number);
-    let c = db.0.lock().unwrap();
-    if c.execute("update kv set v=? where k=? and v=?",rusqlite::params![next.to_string(),submit_publication_key(j),previous])? != 1 {
+    let key = submit_publication_key(j);
+    let encoded = next.to_string();
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.execute("update kv set v=? where k=? and v=?",rusqlite::params![encoded,key,previous])? != 1 {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from kv where k=? and v=?)",
+        rusqlite::params![key,encoded], |row| row.get(0),
+    )?;
+    if !retained { return Err(rusqlite::Error::InvalidQuery); }
+    tx.commit()?;
     *checkpoint = next;
     Ok(())
 }
@@ -4209,10 +4231,18 @@ fn save_submit_number(db: &crate::db::Db, j: &Job, checkpoint: &mut Value, numbe
 // no process started (or did not invoke it). Never clear ambiguous outcomes.
 fn release_unstarted_publication(db: &crate::db::Db, j: &Job, checkpoint: &Value) -> rusqlite::Result<()> {
     if !checkpoint["number"].is_null() { return Err(rusqlite::Error::InvalidQuery); }
-    let c = db.0.lock().unwrap();
-    if c.execute("delete from kv where k=? and v=?",rusqlite::params![submit_publication_key(j),checkpoint.to_string()])? != 1 {
+    let key = submit_publication_key(j);
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.execute("delete from kv where k=? and v=?",rusqlite::params![key,checkpoint.to_string()])? != 1 {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let removed: bool = tx.query_row(
+        "select not exists(select 1 from kv where k=?)",
+        [&key], |row| row.get(0),
+    )?;
+    if !removed { return Err(rusqlite::Error::InvalidQuery); }
+    tx.commit()?;
     Ok(())
 }
 
