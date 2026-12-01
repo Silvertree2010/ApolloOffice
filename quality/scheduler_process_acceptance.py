@@ -21,7 +21,7 @@ def snapshot(root):
     with closing(db_connection(root)) as db:
         jobs = db.execute("select id,st,d,why,t1 from jobs order by id").fetchall()
         schedule = db.execute("select * from job_schedule order by job").fetchall()
-        intents = db.execute("select k,v from kv where k like 'submit_publication:%'").fetchall()
+        intents = db.execute("select k,v from kv where k like 'submit_publication:%' order by k").fetchall()
         audit = db.execute("select job from cancellation_audit order by rowid").fetchall()
     return jobs, schedule, intents, audit
 
@@ -75,8 +75,28 @@ def scenario(source_binary):
                 ("kill:4", "false"), ("kill:5", '"invalid"'),
                 ("submit_publication:3", '{"uncertain":true}'),
             ])
+            # Realistic update receipts from the F04 publication protocol.
+            # Both existing-PR kinds must survive cancellation and restart.
+            # Approved jobs without an intent are the cancellation controls.
+            for job, kind, protected in ((7, "review", True), (8, "rebase", True),
+                                         (9, "review", False), (10, "rebase", False)):
+                data = {"ap": not protected, "head": "fixture/r", "br": f"fix-{job}",
+                        "old": "a" * 40, "mn": "main", "ci_tree": "b" * 40,
+                        "ci_verified_at": 1, "publish_tree": "b" * 40}
+                db.execute("insert into jobs(id,repo,num,kind,st,d,pr,t0,t1) values(?,'fixture/r',?,?,'submit',?,?,1,1)",
+                           (job, job, kind, json.dumps(data), job))
+                db.execute("insert into kv(k,v) values(?, 'true')", (f"kill:{job}",))
+                if protected:
+                    publication = {"operation": "update", "job": job, "kind": kind,
+                                   "head": data["head"], "branch": data["br"], "source": data["old"],
+                                   "base_branch": "main", "base_sha": "c" * 40,
+                                   "head_sha": "d" * 40, "tree": data["publish_tree"]}
+                    checkpoint = {"repo": "fixture/r", "title": "Fixture", "publication": publication,
+                                  "auto_merge": False, "number": job}
+                    db.execute("insert into kv(k,v) values(?,?)",
+                               (f"submit_publication:{job}", json.dumps(checkpoint)))
             db.executemany("insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) values(?,1,?,'offline',42)",
-                           [(i, future) for i in range(1, 7)])
+                           [(i, future) for i in range(1, 11)])
             db.execute("create table cancellation_audit(job integer not null)")
             db.execute("create trigger audit_cancel after update on jobs when new.st='drop' and old.st<>'drop' begin insert into cancellation_audit values(new.id); end")
             db.execute("create trigger fail_cancel before update on jobs when new.id=2 and new.st='drop' begin select raise(ignore); end")
@@ -88,28 +108,42 @@ def scenario(source_binary):
         assert snapshot(root) == before, "partial cancellation or lost evidence after fault"
         with closing(db_connection(root)) as db, db:
             db.execute("drop trigger fail_cancel")
+            # A later write silently corrupts an earlier settled row. The
+            # whole-batch readback, not just affected-row counts, must detect it.
+            db.execute("create trigger fail_cancel after update on jobs when new.id=2 and new.st='drop' "
+                       "begin update jobs set why='fixture corruption' where id=1; end")
+        (root / "process.log").unlink()
+        with running(binary, root, env) as process:
+            wait_for(root, process,
+                     lambda: "queued cancellation settlement unavailable" in (root / "process.log").read_text(errors="replace"),
+                     "cross-row settlement rollback")
+        assert snapshot(root) == before, "silent mutation escaped the batch readback"
+        with closing(db_connection(root)) as db, db:
+            db.execute("drop trigger fail_cancel")
 
         with running(binary, root, env) as process:
-            wait_for(root, process, lambda: snapshot(root)[3] == [(1,), (2,)], "restart settlement")
+            wait_for(root, process, lambda: snapshot(root)[3] == [(1,), (2,), (9,), (10,)], "restart settlement")
         after = snapshot(root)
-        assert after[1:] == (before[1], before[2], [(1,), (2,)])
-        assert [row[1] for row in after[0]] == ["drop", "drop", "submit", "ready", "ready", "ready"]
+        assert after[1:] == (before[1], before[2], [(1,), (2,), (9,), (10,)])
+        assert [row[1] for row in after[0]] == ["drop", "drop", "submit", "ready", "ready", "ready",
+                                               "submit", "submit", "drop", "drop"]
         assert [row[2] for row in after[0]] == [row[2] for row in before[0]]
-        assert all(row[3] == "dropped by the owner" for row in after[0][:2])
-        assert after[0][2:] == before[0][2:]
+        assert all(after[0][i][3] == "dropped by the owner" for i in (0, 1, 8, 9))
+        assert after[0][2:8] == before[0][2:8]
 
         # A new cancellation proves the next daemon actually executed a pass;
         # earlier cancellations must not be replayed or rewrite their evidence.
         with closing(db_connection(root)) as db, db:
             db.execute("insert into kv(k,v) values('kill:6','true')")
         with running(binary, root, env) as process:
-            wait_for(root, process, lambda: snapshot(root)[3] == [(1,), (2,), (6,)], "replay with new cancellation")
+            wait_for(root, process, lambda: snapshot(root)[3] == [(1,), (2,), (9,), (10,), (6,)], "replay with new cancellation")
         replay = snapshot(root)
         assert replay[0][:5] == after[0][:5]
         assert replay[0][5][1:4] == ("drop", "{}", "dropped by the owner")
         assert replay[1:3] == before[1:3]
-        assert replay[3] == [(1,), (2,), (6,)]
-        print("F05 scheduler daemon: rollback, SIGKILL restart, preserved deadlines and uncertain intent, no replay", flush=True)
+        assert replay[0][6:] == after[0][6:]
+        assert replay[3] == [(1,), (2,), (9,), (10,), (6,)]
+        print("F05 scheduler daemon: rollback, cross-row readback, SIGKILL restart, preserved review/rebase intents and deadlines, no replay", flush=True)
 
 def profile_scenario(source_binary):
     # The namespace has only loopback; no real GitHub or provider access.
