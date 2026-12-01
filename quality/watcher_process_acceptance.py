@@ -53,6 +53,14 @@ def fake_gh():
                 rows[500] = dict(rows[0])
             if scout_phase == "missing-body":
                 del rows[500]["body"]
+            if scout_phase == "stale-success" and previous == 1:
+                # A newer observation arrives after this scan started but
+                # before its second complete, otherwise valid response.
+                with closing(db_connection(root)) as db, db:
+                    db.execute(
+                        "update kv set v=json_set(v,'$.error',?,'$.error_at',?) where k='iscan:o/r'",
+                        ("newer concurrent failure", time.time_ns() // 1_000_000),
+                    )
             for offset in range(0, len(rows), 100):
                 if scout_phase in ("page-failure", "rate-limit") and previous % 2 == 1 and offset == 500:
                     message = ("gh: API rate limit exceeded (HTTP 403)" if scout_phase == "rate-limit"
@@ -495,11 +503,12 @@ def scout_pagination_scenario(source_binary):
             with closing(db_connection(root)) as db:
                 return json.loads(db.execute("select v from kv where k='iscan:o/r'").fetchone()[0])
 
-        for phase in ("page-failure", "drift", "duplicate", "rate-limit", "missing-body", "stable"):
-            # Clear only diagnostics so each negative phase must produce a
-            # fresh failure receipt; retain the prior successful observation.
-            with closing(db_connection(root)) as db, db:
-                db.execute("update kv set v=json_set(v,'$.error',null,'$.error_at',null) where k='iscan:o/r'")
+        for phase in ("page-failure", "drift", "duplicate", "rate-limit", "missing-body", "stale-success", "stable"):
+            # Isolate negative phases, but let the final stable scan clear the
+            # concurrent failure itself. Otherwise recovery would not be proved.
+            if phase != "stable":
+                with closing(db_connection(root)) as db, db:
+                    db.execute("update kv set v=json_set(v,'$.error',null,'$.error_at',null) where k='iscan:o/r'")
             with running(binary, root, {**env, "SCOUT_PAGINATION_PHASE": phase}) as process:
                 deadline = time.monotonic() + 45
                 while True:
@@ -507,6 +516,17 @@ def scout_pagination_scenario(source_binary):
                     scan = receipt()
                     if phase == "stable":
                         if scan["count"] == 501 and scan["at"] > 1:
+                            break
+                    elif phase == "stale-success":
+                        # Do not stop merely because the fixture wrote a
+                        # receipt. Wait for the real Scout to reject the scan.
+                        assert scan["count"] == 1 and scan["at"] == 1, scan
+                        with closing(db_connection(root)) as db:
+                            rejected = db.execute(
+                                "select exists(select 1 from ev where w='scout' and m like '%falha ao guardar snapshot de issues%')"
+                            ).fetchone()[0]
+                        if rejected:
+                            assert scan["error"] == "newer concurrent failure", scan
                             break
                     elif scan.get("error"):
                         break

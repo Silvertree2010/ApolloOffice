@@ -308,6 +308,9 @@ async fn scout1(a: &Ax) -> R<()> {
         let capacity = b > 0 && qn(a, &r, "'vet','ready'") < 4 * b;
         a.held("scout").await;
         a.st("scout", "work", None, "");
+        // Order observations by when I/O starts, not when a late result
+        // happens to finish. Both success and failure use this same timestamp.
+        let scan_started = now();
         let is = match crate::gh::open_issues(&r).await {
             Ok(items) => items,
             Err(error) => {
@@ -315,7 +318,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 if !scout_repo_enabled(a, &r) {
                     continue;
                 }
-                if let Err(db_error) = a.db.record_issue_scan_failure(&r, &error, now()) {
+                if let Err(db_error) = a.db.record_issue_scan_failure(&r, &error, scan_started) {
                     a.say(
                         "scout",
                         &format!("{r}: falha ao guardar erro de sincronização: {db_error}"),
@@ -330,7 +333,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 continue;
             }
         };
-        if let Err(error) = a.db.replace_issue_snapshot(&r, &is, now()) {
+        if let Err(error) = a.db.replace_issue_snapshot(&r, &is, scan_started) {
             a.say(
                 "scout",
                 &format!("{r}: falha ao guardar snapshot de issues: {error}"),

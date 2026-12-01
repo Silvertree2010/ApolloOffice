@@ -80,8 +80,10 @@ test("fix jobs outrank hunts and capacity is reserved for pending fixes", () => 
 });
 
 test("GitHub issue intake uses full paginated listing and atomic snapshot", () => {
-  assert.match(workers, /crate::gh::open_issues\(&r\)\.await/);
-  assert.match(workers, /replace_issue_snapshot\(&r, &is, now\(\)\)/);
+  const scout = workers.slice(workers.indexOf("async fn scout1("), workers.indexOf("pub async fn scout("));
+  assert.match(scout, /let scan_started = now\(\);\s*let is = match crate::gh::open_issues\(&r\)\.await/);
+  assert.match(scout, /replace_issue_snapshot\(\s*&r,\s*&is,\s*scan_started\s*,?\s*\)/);
+  assert.match(scout, /record_issue_scan_failure\(\s*&r,\s*&error,\s*scan_started\s*,?\s*\)/);
   assert.doesNotMatch(workers, /const ISSUE_SCAN_LIMIT/);
   assert.match(shell, /"--paginate"/);
   assert.match(shell, /fn api_pages\(/);

@@ -965,6 +965,20 @@ impl Db {
         Ok(())
     }
 
+    // The attempt start orders both success and failure receipts. Missing
+    // error_at is accepted for legacy successful scans, but malformed values
+    // and equal timestamps cannot authorize a replacement.
+    fn issue_scan_is_newer(prior: &Value, at: i64) -> bool {
+        prior.is_object()
+            && ["at", "error_at"]
+                .iter()
+                .all(|field| match prior.get(*field) {
+                    None => *field == "error_at",
+                    Some(Value::Null) => true,
+                    Some(value) => value.as_i64().is_some_and(|t| t >= 0 && t < at),
+                })
+    }
+
     /// Record a failed scan without replacing the last successful inventory.
     pub fn record_issue_scan_failure(
         &self,
@@ -991,10 +1005,7 @@ impl Db {
             Some(raw) => serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
             None => json!({"at":null,"count":null,"limit":null,"truncated":null}),
         };
-        if !prior.is_object()
-            || prior["at"].as_i64().is_some_and(|t| t > at)
-            || prior["error_at"].as_i64().is_some_and(|t| t > at)
-        {
+        if !Self::issue_scan_is_newer(&prior, at) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let receipt = json!({
@@ -1048,10 +1059,8 @@ impl Db {
         if let Some(raw) = previous {
             let prior: Value =
                 serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-            match prior.get("at") {
-                Some(Value::Null) => {}
-                Some(value) if value.as_i64().is_some_and(|t| t >= 0 && t < at) => {}
-                _ => return Err(rusqlite::Error::InvalidQuery),
+            if !Self::issue_scan_is_newer(&prior, at) {
+                return Err(rusqlite::Error::InvalidQuery);
             }
         }
         let mut expected = std::collections::BTreeMap::new();
@@ -3502,6 +3511,41 @@ mod issue_snapshot_tests {
         db.run("update rp set on_=0 where full='o/r'", vec![]);
         assert!(db.record_issue_scan_failure("o/r", "disabled", 50).is_err());
         assert_eq!(db.kg("iscan:o/r"), receipt);
+    }
+
+    #[test]
+    fn issue_scan_rejects_stale_or_ambiguous_success_and_failure() {
+        let db = Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.replace_issue_snapshot("o/r", &[issue(1)], 10).unwrap();
+        db.record_issue_scan_failure("o/r", "newer failure", 30)
+            .unwrap();
+        let receipt = db.kg("iscan:o/r");
+        let rows = db.all("select * from github_issues", vec![]);
+        for at in [20, 30] {
+            assert!(db.replace_issue_snapshot("o/r", &[], at).is_err());
+            assert!(db.record_issue_scan_failure("o/r", "stale", at).is_err());
+            assert_eq!(db.kg("iscan:o/r"), receipt);
+            assert_eq!(db.all("select * from github_issues", vec![]), rows);
+        }
+        let mut malformed = receipt.clone();
+        malformed["error_at"] = json!("30");
+        db.ks("iscan:o/r", &malformed);
+        assert!(db.replace_issue_snapshot("o/r", &[], 40).is_err());
+        assert!(db.record_issue_scan_failure("o/r", "later", 40).is_err());
+        assert_eq!(db.kg("iscan:o/r"), malformed);
+        assert_eq!(db.all("select * from github_issues", vec![]), rows);
+        db.ks("iscan:o/r", &receipt);
+        db.replace_issue_snapshot("o/r", &[issue(2)], 40).unwrap();
+        assert_eq!(db.kg("iscan:o/r")["at"], 40);
+        assert!(db.kg("iscan:o/r")["error_at"].is_null());
+        assert!(db
+            .record_issue_scan_failure("o/r", "late failure", 40)
+            .is_err());
+        assert_eq!(
+            db.n("select num from github_issues where is_open=1", vec![]),
+            2
+        );
     }
 
     #[test]
