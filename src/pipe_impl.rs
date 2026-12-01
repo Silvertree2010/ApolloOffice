@@ -4313,12 +4313,47 @@ fn needs_owner_approval(a:&Ax,j:&Job)->bool {
 fn publish_approval(a: &Ax, j: &Job, reason: &str) -> R<()> {
     let _transition = a.update_transition.lock().unwrap();
     kill(a, j)?;
-    if a.db.ch(
-        "update jobs set st='approve',why=?,d=?,t1=? where id=? and st not in ('done','drop')",
-        pa![reason.to_string(), j.d.to_string(), now(), j.id],
-    ) != 1 {
-        return Err(X::Defer("could not persist approval preview".into()));
+    persist_approval_preview(&a.db, j, reason)
+        .map_err(|error| X::Defer(format!("could not persist approval preview: {error}")))
+}
+
+fn persist_approval_preview(db: &crate::db::Db, j: &Job, reason: &str) -> rusqlite::Result<()> {
+    if !j.d.is_object() || j.d["ap"] == true {
+        return Err(rusqlite::Error::InvalidQuery);
     }
+    let key = format!("kill:{}", j.id);
+    let data = j.d.to_string();
+    let at = now();
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cancelled: String = tx.query_row(
+        "select coalesce((select v from kv where k=?),'false')",
+        [&key], |row| row.get(0),
+    )?;
+    if serde_json::from_str::<bool>(&cancelled).map_err(|_|rusqlite::Error::InvalidQuery)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if tx.execute(
+        "update jobs set st='approve',why=?1,d=?2,t1=?3
+         where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9
+         and st in ('ready','repro','fix','ci','review','gate','submit')
+         and json_extract(d,'$.ap') is not 1
+         and not exists(select 1 from kv where k='submit_publication:'||?4)",
+        rusqlite::params![reason,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0],
+    )? != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4
+         and pr is ?5 and t0=?6 and st='approve' and why=?7 and d=?8 and t1=?9)
+         and coalesce((select v from kv where k=?10),'false')='false'
+         and not exists(select 1 from kv where k='submit_publication:'||?1)",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,reason,data,at,key],
+        |row| row.get(0),
+    )?;
+    if !retained { return Err(rusqlite::Error::InvalidQuery); }
+    tx.commit()?;
+    crate::app::chg();
     Ok(())
 }
 
