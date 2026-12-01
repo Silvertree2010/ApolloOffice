@@ -792,6 +792,7 @@ fn state(a: &Ax) -> Value {
     let at = now();
     codex_usage["background_policy"] =
         crate::codex_usage::background_status(&codex_usage, at, &settings);
+    codex_usage["background_policy"]["slot_occupied"] = json!(a.codex_background_occupied());
     json!({
         "t": at, "v": crate::app::V,
         "codex_usage": codex_usage,

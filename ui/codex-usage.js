@@ -153,6 +153,8 @@
       if (!live || p.fresh !== true || windowChanged
         || !["five_hour", "weekly"].some(name => currentWindow(usage?.[name]))) {
         message = "Política preventiva: quota atual desconhecida; aguarda nova leitura.";
+      } else if (p.slot_occupied === true) {
+        message = "Última avaliação: vaga Codex de baixa prioridade ocupada; novas chamadas aguardam. Não é uma reserva de tokens.";
       } else if (p.reason === "measured_reserve") {
         message = "Última decisão: reserva de quota medida atingida; novas tarefas Codex de baixa prioridade adiadas.";
       } else if (p.reason === "forecast_risk") {

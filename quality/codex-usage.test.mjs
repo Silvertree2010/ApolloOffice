@@ -192,3 +192,22 @@ test("stale, invalid-reset and future quota never appear as current measurements
   h.send(future);
   assert.equal(bar.attributes["aria-valuenow"], undefined);
 });
+
+test("occupied background slot is reported separately from quota exhaustion", () => {
+  const initial = snapshot("on_track");
+  initial.codex_usage.background_policy = {
+    scope: "codex_background", observed_at: initial.t, fresh: true,
+    reason: null, forecast_enabled: false, slot_occupied: true
+  };
+  const h = createHarness(initial);
+  assert.match(h.policy.textContent, /vaga Codex de baixa prioridade ocupada/);
+  assert.match(h.policy.textContent, /Não é uma reserva de tokens/);
+  const released = structuredClone(initial);
+  released.codex_usage.background_policy.slot_occupied = false;
+  h.send(released);
+  assert.match(h.policy.textContent, /Previsão preventiva desativada/);
+  const stale = structuredClone(initial);
+  stale.codex_usage.updated_at -= 360001;
+  h.send(stale);
+  assert.match(h.policy.textContent, /quota atual desconhecida/);
+});

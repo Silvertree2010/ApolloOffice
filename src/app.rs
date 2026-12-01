@@ -597,6 +597,11 @@ impl App {
         }
     }
 
+    /// Observe the single background permit without acquiring or reserving it.
+    pub fn codex_background_occupied(&self) -> bool {
+        self.codex_background.available_permits() == 0
+    }
+
     pub fn codex_low_priority_blocked(&self, model: &str) -> bool {
         self.codex_background_reason(model).is_some()
     }
@@ -820,6 +825,62 @@ mod quota_reservation_tests {
         a.codex_usage.lock().unwrap()["weekly_forecast"]["status"] = json!("at_risk");
         a.codex_usage.lock().unwrap()["status"] = json!("stale");
         assert!(!a.codex_low_priority_blocked("codex:"));
+    }
+
+    #[test]
+    fn concurrent_codex_background_reservation_preserves_priority_and_recovers() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        let t = now();
+        *a.codex_usage.lock().unwrap() = json!({
+            "status":"ok","updated_at":t,
+            "five_hour":{"remaining":60,"resets_at":t/1000+3600},
+            "weekly":{"remaining":70,"resets_at":t/1000+86400}
+        });
+        let start = std::sync::Barrier::new(3);
+        let acquired = std::sync::Barrier::new(3);
+        let release = std::sync::Barrier::new(3);
+        let winners = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    let permit = a.reserve_codex_background("codex:", true);
+                    if matches!(&permit, Ok(Some(_))) {
+                        winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    acquired.wait();
+                    release.wait();
+                    std::mem::drop(permit);
+                });
+            }
+            start.wait();
+            acquired.wait();
+            // Always release the workers before asserting to avoid a deadlock
+            // in the test itself if the observed invariant is broken.
+            let occupied = a.codex_background_occupied();
+            let priority = matches!(a.reserve_codex_background("codex:", false), Ok(None));
+            let other = matches!(a.reserve_codex_background("cc:sonnet", true), Ok(None));
+            let third = a.reserve_codex_background("codex:", true).is_err();
+            release.wait();
+            assert!(occupied && priority && other && third);
+        });
+        assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!a.codex_background_occupied());
+
+        a.db.ks("set", &json!({"codex_hunt_reserve_percent":65}));
+        assert!(a.reserve_codex_background("codex:", true).is_err());
+        assert!(!a.codex_background_occupied());
+        a.db.ks("set", &json!({"codex_hunt_reserve_percent":10}));
+        assert!(a
+            .reserve_codex_background("codex:", true)
+            .unwrap()
+            .is_some());
+        a.codex_usage.lock().unwrap()["status"] = json!("stale");
+        assert!(a
+            .reserve_codex_background("codex:", true)
+            .unwrap()
+            .is_some());
+        assert!(!a.codex_background_occupied());
     }
 
     #[test]
