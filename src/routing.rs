@@ -489,32 +489,44 @@ pub fn approved_context(a: &Ax, repo: &str) -> String {
         return String::new();
     }
     let at = crate::db::now();
-    let rows = a.db.try_all(
-        "select v from kv where k like 'lesson:%' and json_extract(v,'$.status')='approved'
-        and json_extract(v,'$.repo')=? and json_type(v,'$.expires_at')='integer'
-        and json_extract(v,'$.expires_at')>?
-        order by json_extract(v,'$.reviewed_at') desc limit 5",
-        crate::pa![repo.to_string(), at],
-    );
-    rows.unwrap_or_default()
-        .iter()
-        .filter_map(|r| {
-            let v: Value = serde_json::from_str(r["v"].as_str()?).ok()?;
+    let read = || -> rusqlite::Result<Vec<String>> {
+        let connection = a.db.0.lock().unwrap();
+        let mut stmt = connection.prepare(
+            "select v from kv where k like 'lesson:%' and case when json_valid(v) then
+             json_extract(v,'$.status')='approved' and json_extract(v,'$.repo')=?
+             and json_type(v,'$.expires_at')='integer' and json_extract(v,'$.expires_at')>?
+             and json_extract(v,'$.reviewed_by')='owner' else 0 end
+             order by case when json_valid(v) then json_extract(v,'$.reviewed_at') end desc,k",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![repo, at])?;
+        let mut notes = Vec::new();
+        // Limit accepted rules, not unvalidated database rows.
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
             if v["reviewed_by"] != "owner"
                 || v["expires_at"].as_i64().is_none_or(|expiry| expiry <= at)
                 || !valid_hash(&v["source_sha"], 40)
                 || !valid_hash(&v["diff_sha256"], 64)
             {
-                return None;
+                continue;
             }
-            let note = v["owner_rule"].as_str()?;
+            let Some(note) = v["owner_rule"].as_str() else {
+                continue;
+            };
             if note.trim().is_empty() || note.chars().count() > 2000 {
-                return None;
+                continue;
             }
-            Some(note.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            notes.push(note.to_string());
+            if notes.len() == 5 {
+                break;
+            }
+        }
+        Ok(notes)
+    };
+    read().unwrap_or_default().join("\n")
 }
 
 /// Normalize provenance before a chat model summarizes it. A route's feedback
@@ -702,6 +714,31 @@ mod tests {
             );
         }
         assert_eq!(approved_context(&a, "o/r"), "rule 0");
+        assert!(approved_context(&a, "other/r").is_empty());
+    }
+
+    #[test]
+    fn approved_context_limits_valid_rules_and_isolates_corrupt_json() {
+        let a = app();
+        a.db.ks("set", &json!({"supervised_lessons":true}));
+        let at = crate::db::now();
+        for index in 0..12 {
+            a.db.ks(
+                &format!("lesson:1:{index:064x}"),
+                &json!({"status":"approved","repo":"o/r","reviewed_by":"owner",
+                    "source_sha":if index < 6 {"a".repeat(40)} else {"invalid".into()},
+                    "diff_sha256":"b".repeat(64),"reviewed_at":at + index,
+                    "expires_at":at + 86_400_000,"owner_rule":format!("rule {index}")}),
+            );
+        }
+        a.db.run(
+            "insert into kv(k,v) values(?,?)",
+            crate::pa!["lesson:broken".to_string(), "{bad".to_string()],
+        );
+        assert_eq!(
+            approved_context(&a, "o/r"),
+            "rule 5\nrule 4\nrule 3\nrule 2\nrule 1"
+        );
         assert!(approved_context(&a, "other/r").is_empty());
     }
 
