@@ -449,8 +449,11 @@ def pagination_scenario(source_binary):
                 row = db.execute("select v from kv where k=?", (f"ws:o/r#{number}",)).fetchone()
                 return json.loads(row[0]) if row else 0
 
-        for phase in ("stable", "page-failure", "drift", "duplicate", "rate-limit"):
-            seed = int(time.time() * 1000) - 1000
+        for phase in ("stable", "page-failure", "drift", "duplicate", "rate-limit", "due"):
+            # Due PRs must go directly to individual observations, without
+            # spending two full paginated reads on a hint they cannot use.
+            age = 7 * 3_600_000 if phase == "due" else 1000
+            seed = int(time.time() * 1000) - age
             with closing(db_connection(root)) as db, db:
                 for number in (1001, 1002):
                     db.execute("insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
@@ -462,7 +465,11 @@ def pagination_scenario(source_binary):
                     if time.monotonic() > deadline:
                         raise AssertionError(f"pagination scenario timed out: {phase}")
                     time.sleep(0.1)
-            assert len(list(root.glob(f"pagination-{phase}-scan-*"))) >= 2, phase
+            scans = list(root.glob(f"pagination-{phase}-scan-*"))
+            if phase == "due":
+                assert not scans, phase
+            else:
+                assert len(scans) >= 2, phase
             assert list(root.glob(f"pagination-{phase}-view-1002-*")), phase
             if phase == "stable":
                 assert receipt(1001) == seed, phase

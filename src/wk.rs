@@ -2118,10 +2118,21 @@ async fn watch_pr(
     } else {
         0
     };
-    // An unacknowledged observation must not inherit the old polling
-    // cooldown after a crash between metadata persistence and notification.
-    if gap > 0 && !has_pending && p["d"]["seen"] == true && p["d"]["comment_seen_at"] == p["upd"] {
-        let sk = format!("ws:{r}#{n}");
+    // A due or unacknowledged PR must be read individually anyway.
+    // Avoid two full paginated inventory reads when no cooldown can skip it.
+    let sk = format!("ws:{r}#{n}");
+    let poll_recent = || {
+        let at = now();
+        a.db.kg(&sk)
+            .as_i64()
+            .is_some_and(|t| t > 0 && t <= at && at - t < gap)
+    };
+    if gap > 0
+        && !has_pending
+        && p["d"]["seen"] == true
+        && p["d"]["comment_seen_at"] == p["upd"]
+        && poll_recent()
+    {
         if !lu.contains_key(&r) {
             let m = match crate::gh::open_pr_updates(&r).await {
                 Ok(updates) => updates,
@@ -2146,13 +2157,8 @@ async fn watch_pr(
             .and_then(|m| m.get(&n))
             .map(|u| Some(u.as_str()) != p["upd"].as_str())
             .unwrap_or(true);
-        if !ch
-            && a.db
-                .kg(&sk)
-                .as_i64()
-                .map(|t| now() - t < gap)
-                .unwrap_or(false)
-        {
+        // The deadline may have expired while fetching the inventory.
+        if !ch && poll_recent() {
             return Ok(());
         }
     }
