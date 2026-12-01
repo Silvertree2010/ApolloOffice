@@ -397,23 +397,33 @@ fn valid_hash(value: &Value, length: usize) -> bool {
 }
 
 pub fn lessons(a: &Ax) -> Result<Vec<Value>, String> {
-    let rows=a.db.try_all("select k,v from kv where k like 'lesson:%' order by json_extract(v,'$.t') desc limit 100",vec![]).map_err(|e|e.to_string())?;
-    rows.into_iter()
+    let rows =
+        a.db.try_all(
+            "select k,v from kv where k like 'lesson:%'
+         order by case when json_valid(v) then json_extract(v,'$.t') end desc,k limit 100",
+            vec![],
+        )
+        .map_err(|e| e.to_string())?;
+    let at = crate::db::now();
+    Ok(rows
+        .into_iter()
         .map(|row| {
-            let raw = row["v"].as_str().ok_or("invalid lesson record")?;
-            let mut lesson: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-            if !lesson.is_object() {
-                return Err("invalid lesson object".into());
-            }
+            let parsed = row["v"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let mut lesson = match parsed {
+                Some(v) if v.is_object() => v,
+                _ => json!({"status":"invalid","evidence":"Registo de aprendizagem inválido; não pode ser utilizado ou aprovado."}),
+            };
             lesson["key"] = row["k"].clone();
             if lesson["status"] == "approved"
-                && lesson["expires_at"].as_i64().unwrap_or(0) <= crate::db::now()
+                && lesson["expires_at"].as_i64().unwrap_or(0) <= at
             {
                 lesson["status"] = json!("expired");
             }
-            Ok(lesson)
+            lesson
         })
-        .collect()
+        .collect())
 }
 
 /// The owner must write the approved rule, not blindly promote model output.
@@ -740,6 +750,71 @@ mod tests {
             "rule 5\nrule 4\nrule 3\nrule 2\nrule 1"
         );
         assert!(approved_context(&a, "other/r").is_empty());
+    }
+
+    #[test]
+    fn lesson_inventory_preserves_valid_rows_and_marks_corruption() {
+        let a = app();
+        let key = format!("lesson:1:{}", "a".repeat(64));
+        a.db.ks(
+            &key,
+            &json!({"status":"pending_review","t":crate::db::now()}),
+        );
+        a.db.ks("lesson:array", &json!([]));
+        a.db.run(
+            "insert into kv(k,v) values(?,?)",
+            crate::pa!["lesson:broken".to_string(), "{bad".to_string()],
+        );
+        let rows = lessons(&a).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["key"], key);
+        assert_eq!(rows[0]["status"], "pending_review");
+        assert_eq!(rows[1]["status"], "invalid");
+        assert_eq!(rows[2]["status"], "invalid");
+    }
+
+    #[test]
+    fn supervised_lesson_lifecycle_requires_owner_action_and_repo_scope() {
+        let a = app();
+        a.db.ks("set", &json!({"supervised_lessons":true}));
+        let job = a.db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "done",
+            "",
+            json!({"proof":{"fix_commit":"a".repeat(40)}}),
+            None,
+            0.0,
+        );
+        lesson(
+            &a,
+            job,
+            "codex:",
+            &json!({"ok":false}),
+            "test failure",
+            "diff",
+        );
+        let rows = lessons(&a).unwrap();
+        assert_eq!(rows.len(), 1);
+        let key = rows[0]["key"].as_str().unwrap();
+        assert_eq!(rows[0]["status"], "pending_review");
+        assert!(approved_context(&a, "o/r").is_empty());
+        assert!(review_lesson(&a, key, "approve", "", 7).is_err());
+        assert!(review_lesson(&a, key, "approve", "owner rule", 6).is_err());
+        review_lesson(&a, key, "approve", "owner rule", 7).unwrap();
+        assert_eq!(approved_context(&a, "o/r"), "owner rule");
+        assert!(approved_context(&a, "other/r").is_empty());
+        assert_eq!(a.db.kg(key)["objective_verified"], false);
+        assert!(review_lesson(&a, key, "approve", "overwrite", 7).is_err());
+        a.db.ks("set", &json!({"supervised_lessons":false}));
+        assert!(approved_context(&a, "o/r").is_empty());
+        a.db.ks("set", &json!({"supervised_lessons":true}));
+        review_lesson(&a, key, "revoke", "", 7).unwrap();
+        assert!(approved_context(&a, "o/r").is_empty());
+        assert!(review_lesson(&a, key, "approve", "owner rule", 7).is_err());
     }
 
     #[test]
