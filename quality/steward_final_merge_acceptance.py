@@ -1,4 +1,4 @@
-"""Protected-mode Steward merge: late gates, lost responses and receipt recovery."""
+"""Steward protected/local merge: late gates, lost responses and receipt recovery."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
@@ -86,6 +86,26 @@ def github():
         previous = len(list(root.glob(f"{stage}-commit-*")))
         record("commit")
         commit = {"sha": HEAD, "tree": {"sha": "1" * 40}}
+        if stage in ("local-late-tree-proof", "local-late-review-proof", "local-late-epoch"):
+            # First read restores the valid fixture proof; second read occurs
+            # after the initial local proof check. Change only local evidence,
+            # not the remote commit/tree, so the final local gate must reject.
+            with closing(db_connection(root)) as db, db:
+                proof = json.loads((root / "local-proof.json").read_text())
+                if previous % 2 == 1:
+                    if stage == "local-late-tree-proof":
+                        proof["ci_tree"] = "2" * 40
+                    elif stage == "local-late-review-proof":
+                        proof["last_review"]["model"] = proof["author"]
+                    else:
+                        proof["merge_activation"] = "f" * 32
+                changed = db.execute(
+                    "update jobs set d=? where repo='o/r' and pr=1 and kind='mergecheck' and st='done'",
+                    (json.dumps(proof),)
+                ).rowcount
+                assert changed == 1
+            if previous % 2 == 1:
+                record("local-proof-invalidated")
         if previous % 2 == 1:
             if stage == "late-tree-drift":
                 commit["tree"]["sha"] = "2" * 40
@@ -97,7 +117,7 @@ def github():
     if args == ["api", "repos/o/r/branches/main"]:
         previous = len(list(root.glob(f"{stage}-branch-*")))
         record("branch")
-        branch = {"name": "main", "protected": True, "commit": {"sha": BASE}}
+        branch = {"name": "main", "protected": not fixture.get("local_mode", False), "commit": {"sha": BASE}}
         if previous % 2 == 1:
             if stage == "late-protection-removed":
                 branch["protected"] = False
@@ -126,6 +146,8 @@ def github():
             previous = list(root.glob(f"{stage}-checks-*"))
             record("checks")
             failed = stage == "late-ci" and bool(previous)
+            if fixture.get("local_mode"):
+                return out({"total_count": 0, "check_runs": []})
             return out({"total_count": 1, "check_runs": [{"id": 101, "name": "test-suite",
                         "status": "completed", "conclusion": "failure" if failed else "success",
                         "head_sha": HEAD, "app": {"slug": "github-actions"}}]})
@@ -134,6 +156,8 @@ def github():
         if endpoint == "repos/o/r/pulls/1/reviews?per_page=100":
             previous = list(root.glob(f"{stage}-reviews-*"))
             record("reviews")
+            if fixture.get("local_mode"):
+                return out([])
             review = {"id": 201, "state": "APPROVED", "commit_id": HEAD,
                       "user": {"login": "maintainer", "type": "User"}}
             if stage == "late-review" and previous:
@@ -177,7 +201,12 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                   "createdAt": timestamp, "updatedAt": timestamp, "mergeStateStatus": "CLEAN",
                   "reviewDecision": "APPROVED", "statusCheckRollup": [{"name": "test-suite", "conclusion": "SUCCESS"}],
                   "files": [{"path": "src/fixture.rs"}]}
-        (root / "fixture.json").write_text(json.dumps({"rest": rest, "detail": detail}))
+        local_mode = negative_group == "local"
+        if local_mode:
+            detail["statusCheckRollup"] = []
+            detail["reviewDecision"] = "REVIEW_REQUIRED"
+        (root / "fixture.json").write_text(json.dumps(
+            {"rest": rest, "detail": detail, "local_mode": local_mode}))
         (root / "stage").write_text("init")
         subprocess.run([str(binary), "--data", str(root / "data"), "status"],
                        env=env, cwd=root, check=True, capture_output=True, timeout=20)
@@ -187,6 +216,46 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
+            if local_mode:
+                # Explicit fixture opt-in only, not a production policy change.
+                db.execute("update rp set local_merge=1,ci='fixture-ci' where full='o/r'")
+                activation = db.execute("select merge_activation from rp where full='o/r'").fetchone()[0]
+                proof = {"base": BASE, "published_sha": HEAD, "ci_tree": "1" * 40,
+                         "publish_tree": "1" * 40, "author": "fixture:author",
+                         "merge_activation": activation,
+                         "ci_evidence": {"exit": 0, "command": "fixture-ci", "candidate": HEAD},
+                         "ci_verified_at": 200,
+                         "last_review": {"model": "fixture:independent", "t": 201, "verdict": {"ok": True}}}
+                (root / "local-proof.json").write_text(json.dumps(proof))
+                db.execute("insert into jobs(repo,num,pr,kind,st,title,url,why,d,t0,t1) "
+                           "values('o/r',1,1,'mergecheck','done','Fixture','url','fixture',?,1,1)",
+                           (json.dumps(proof),))
+
+        if local_mode:
+            for stage in ("local-late-tree-proof", "local-late-review-proof", "local-late-epoch"):
+                (root / "stage").write_text(stage)
+                with running(binary, root, env) as process:
+                    wait_for(root, process,
+                             lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
+                             and len(list(root.glob(f"{stage}-commit-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-checks-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-reviews-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-threads-*"))) >= 2
+                             and bool(list(root.glob(f"{stage}-local-proof-invalidated-*"))),
+                             stage)
+                assert not list(root.glob(f"{stage}-mutation-*"))
+                assert not (root / "merged").exists()
+                assert read_value(root, "steward:merge_attempt:o/r#1") is None
+                assert read_value(root, "steward:merged:o/r#1") is None
+                assert not list(root.glob(f"{stage}-protection-*"))
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("select kind,st from jobs").fetchall() == [("mergecheck", "done")]
+                    assert db.execute("select st,merged from prs where repo='o/r' and num=1").fetchone() == ("open", None)
+                    assert db.execute("select auto_merge,local_merge,merge_activation from rp where full='o/r'").fetchone() == (1, 1, activation)
+                    # Restore fixture evidence only after the daemon exits.
+                    db.execute("update jobs set d=? where repo='o/r' and pr=1 and kind='mergecheck'",
+                               ((root / "local-proof.json").read_text(),))
+                print(f"F03 final local merge: {stage} rejected before reservation and PUT", flush=True)
 
         early = negative_group == "early"
         late = negative_group == "late"
@@ -385,14 +454,21 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             def confirmed():
                 with closing(db_connection(root)) as db:
                     return db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("merged",)
-            wait_for(root, process, confirmed, "confirmed protected merge")
+            wait_for(root, process, confirmed, "confirmed local merge" if local_mode else "confirmed protected merge")
         assert len(list(root.glob(f"{stage}-mutation-*"))) == 1
         assert not list(root.glob("*-unexpected-mutation-*"))
         assert len(list(root.glob(f"{stage}-commit-*"))) >= 2
         assert len(list(root.glob(f"{stage}-checks-*"))) >= 2
         assert len(list(root.glob(f"{stage}-reviews-*"))) >= 2
         assert len(list(root.glob(f"{stage}-branch-*"))) >= 2
-        assert len(list(root.glob(f"{stage}-protection-*"))) >= 2
+        if local_mode:
+            assert not list(root.glob(f"{stage}-protection-*"))
+            assert list(root.glob(f"{stage}-base-compare-*"))
+            with closing(db_connection(root)) as db:
+                assert db.execute("select kind,st from jobs").fetchall() == [("mergecheck", "done")]
+                assert db.execute("select auto_merge,local_merge,merge_activation from rp where full='o/r'").fetchone() == (1, 1, activation)
+        else:
+            assert len(list(root.glob(f"{stage}-protection-*"))) >= 2
         assert (root / "merged").exists()
         with closing(db_connection(root)) as db:
             assert db.execute("select merged from prs where repo='o/r' and num=1").fetchone() == (
@@ -411,7 +487,8 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
         elif lost:
             print("F03 final merge: lost response recovered after restart without replay", flush=True)
         else:
-            print(f"F03 final merge: one SHA-bound protected PUT and confirmed receipt ({negative_group})", flush=True)
+            mode = "local" if local_mode else "protected"
+            print(f"F03 final merge: one SHA-bound {mode} PUT and confirmed receipt ({negative_group})", flush=True)
 
 
 if __name__ == "__main__":
@@ -431,6 +508,7 @@ if __name__ == "__main__":
             pool.submit(scenario, binary, negative_group="late"),
             pool.submit(scenario, binary, negative_group="identity"),
             pool.submit(scenario, binary, negative_group="tree"),
+            pool.submit(scenario, binary, negative_group="local"),
             pool.submit(scenario, binary, lost=True),
             pool.submit(scenario, binary, lost=True, revoke=True),
             pool.submit(scenario, binary, failure="receipt-failure"),
