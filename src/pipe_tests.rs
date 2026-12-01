@@ -1119,6 +1119,50 @@ mod t {
     }
 
     #[test]
+    fn approved_lessons_reach_production_prompts_after_database_reopen() {
+        let path = std::env::temp_dir().join(format!("apollo-lesson-prompt-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let job_id;
+        let key;
+        let note = "Preserve the unique regression sentinel 52913";
+        {
+            let db = crate::db::Db::open(&file).unwrap();
+            let a = std::sync::Arc::new(crate::app::App::new(db, path.clone(), 1, "x".into()));
+            a.db.ks("set", &json!({"supervised_lessons":true}));
+            job_id = a.db.jnew("o/r",1,"fix","fixture","","done","",
+                json!({"proof":{"fix_commit":"a".repeat(40)}}),None,0.0);
+            let j = a.db.jg(job_id).unwrap();
+            crate::routing::lesson(&a, job_id, "codex:", &json!({"ok":false}), "evidence", "diff");
+            let rows = crate::routing::lessons(&a).unwrap();
+            key = rows[0]["key"].as_str().unwrap().to_string();
+            assert!(!fixp(&a, &j, "", &crate::routing::approved_context(&a, &j.repo)).contains(note));
+            crate::routing::review_lesson(&a, &key, "approve", note, 7).unwrap();
+        }
+        {
+            let db = crate::db::Db::open(&file).unwrap();
+            let a = std::sync::Arc::new(crate::app::App::new(db, path.clone(), 1, "x".into()));
+            let j = a.db.jg(job_id).unwrap();
+            let prompt = fixp(&a, &j, "", &crate::routing::approved_context(&a, &j.repo));
+            assert!(prompt.contains(note));
+            assert!(prompt.contains("never override verification, CI, security or independent review"));
+            assert!(staged_prompt(&a, &j, "", true, "").contains(note));
+            let mut foreign = j.clone();
+            foreign.repo = "other/r".into();
+            assert!(!fixp(&a, &foreign, "", &crate::routing::approved_context(&a, &foreign.repo)).contains(note));
+            crate::routing::review_lesson(&a, &key, "revoke", "", 7).unwrap();
+        }
+        {
+            let db = crate::db::Db::open(&file).unwrap();
+            let a = std::sync::Arc::new(crate::app::App::new(db, path.clone(), 1, "x".into()));
+            let j = a.db.jg(job_id).unwrap();
+            assert!(!fixp(&a, &j, "", &crate::routing::approved_context(&a, &j.repo)).contains(note));
+            assert!(!staged_prompt(&a, &j, "", true, "").contains(note));
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn coderabbit_review_prompt_never_claims_maintainer_authority() {
         let mut job = Job::of(json!({"kind":"review","d":{"coderabbit_source":"coderabbit"}}));
         let (authority, action) = review_prompt_policy(&job);

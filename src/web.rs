@@ -901,7 +901,8 @@ fn rst(a: &Ax, r: &str) -> Value {
 }
 
 fn costs(a: &Ax) -> Value {
-    let t30 = now() - 30 * 86_400_000;
+    let at = now();
+    let t30 = at - 30 * 86_400_000;
     let rows = a.db.all("select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc", pa![now() - 90 * 86_400_000]);
     let mut st = vec![];
     for r in &rows {
@@ -934,9 +935,12 @@ fn costs(a: &Ax) -> Value {
         from fix_attempts f join jobs j on j.id=f.job
         left join kv k on k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started)
         and json_valid(k.v)
-        where j.kind='fix' and f.attempt=1 and f.finished is not null
-        and f.outcome in ('accepted','failed','rejected') and f.started>=?
-        group by j.repo,f.model,exposure order by j.repo,f.model,exposure",pa![now()-90*86_400_000]).ok(),
+        where j.kind='fix' and f.attempt=1 and f.started>0
+        and f.finished>=f.started and f.finished<=?2
+        and f.outcome in ('accepted','failed','rejected') and f.started>=?1
+        and not exists(select 1 from fix_attempts other
+          where other.job=f.job and other.attempt=1 and other.id<>f.id)
+        group by j.repo,f.model,exposure order by j.repo,f.model,exposure",pa![at-90*86_400_000,at]).ok(),
         "hints": hints(&rows),
         "budday": a.set()["budday"],
         "px": a.set()["px"],
@@ -3867,7 +3871,7 @@ mod t {
     #[test]
     fn lesson_metrics_distinguish_missing_exposure_and_completed_first_attempts() {
         let db = crate::db::Db::mem();
-        let at = now();
+        let at = now() - 1000;
         for (id, outcome, gate) in [
             (1, "accepted", ""),
             (2, "rejected", "review"),
@@ -3903,6 +3907,31 @@ mod t {
             47304,
             "apollo-office".into(),
         ));
+        for (id, started, finished) in [(5, at, at - 1), (6, at, at + 86_400_000), (7, at, at + 1)]
+        {
+            let job = a.db.jnew(
+                "o/r",
+                id,
+                "fix",
+                "invalid sample",
+                "",
+                "done",
+                "",
+                json!({}),
+                None,
+                0.0,
+            );
+            a.db.run(
+                "insert into fix_attempts(id,job,attempt,model,started,finished,outcome) values(?,?,1,'cc:sonnet',?,?,'accepted')",
+                pa![id,job,started,finished],
+            );
+            if id == 7 {
+                a.db.run(
+                    "insert into fix_attempts(job,attempt,model,started,finished,outcome) values(?,1,'cc:sonnet',?,?,'rejected')",
+                    pa![job,started,finished],
+                );
+            }
+        }
         let report = costs(&a);
         let rows = report["lesson_exposure_metrics"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
