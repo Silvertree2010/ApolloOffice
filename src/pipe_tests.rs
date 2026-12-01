@@ -3236,6 +3236,69 @@ mod t {
     }
 
     #[test]
+    fn submission_completion_preserves_receipt_and_rolls_back_silent_writes() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full) values('o/r')",pa![]);
+        let sha = "a".repeat(40);
+        let id = db.jnew("o/r",12,"fix","Fixture","","submit","",json!({"published_sha":sha}),None,0.0);
+        let j = db.jg(id).unwrap();
+        let publication = json!({"job":id,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":sha,"base_branch":"main"});
+        let remote = json!({"number":12,"state":"open","html_url":"https://github.com/o/r/pull/12","base":{"repo":{"full_name":"o/r"},"ref":"main"},"head":{"repo":{"full_name":"o/r"},"ref":"fix","sha":sha}});
+        let url = "https://github.com/o/r/pull/12";
+        let mut checkpoint = begin_submit_publication(&db,&j,"Fixture",&publication,None).unwrap();
+        save_submit_number(&db,&j,&mut checkpoint,12).unwrap();
+        assert!(finish_submit_job(&db,&j,url,12).is_err(),"receipt not registered");
+        persist_submit_receipt(&db,&j,&checkpoint,&remote).unwrap();
+        let before = db.try_all("select * from jobs where id=?",pa![id]).unwrap();
+        let prs = db.try_all("select * from prs",pa![]).unwrap();
+        for fault in [
+            "create trigger fault before update on jobs when new.st='done' begin select raise(ignore); end",
+            "create trigger fault after update on jobs when new.st='done' begin update jobs set st='submit' where id=new.id; end",
+            "create trigger fault after update on jobs when new.st='done' begin update jobs set d='{}' where id=new.id; end",
+            "create trigger fault after update on jobs when new.st='done' begin delete from kv where k='submit_publication:'||new.id; end",
+            "create trigger fault after update on jobs when new.st='done' begin delete from ci_pr_budget where job=new.id; end",
+            "create trigger fault after update on jobs when new.st='done' begin delete from prs where repo=new.repo and num=new.pr; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(finish_submit_job(&db,&j,url,12).is_err(),"{fault}");
+            assert_eq!(db.try_all("select * from jobs where id=?",pa![id]).unwrap(),before);
+            assert_eq!(db.try_all("select * from prs",pa![]).unwrap(),prs);
+            assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint.clone()));
+            assert_eq!(db.n("select count(*) from ci_pr_budget",pa![]),1);
+            db.run("drop trigger fault",pa![]);
+        }
+        assert!(finish_submit_job(&db,&j,url,13).is_err());
+        assert!(finish_submit_job(&db,&j,"",0).is_err());
+        finish_submit_job(&db,&j,url,12).unwrap();
+        assert_eq!(db.jg(id).unwrap().st,"done");
+        assert_eq!(db.jg(id).unwrap().pr,Some(12));
+        assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint));
+        assert!(finish_submit_job(&db,&j,url,12).is_err());
+    }
+
+    #[test]
+    fn submission_completion_distinguishes_existing_pr_and_dry_run() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full) values('o/r')",pa![]);
+        let sha = "a".repeat(40);
+        for kind in ["review","rebase"] {
+            let id = db.jnew("o/r",12,kind,"Fixture","","submit","",json!({"published_sha":sha}),Some(12),0.0);
+            let mut j = db.jg(id).unwrap();
+            j.d["published_sha"] = json!("b".repeat(40));
+            assert!(finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).is_err());
+            j = db.jg(id).unwrap();
+            finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).unwrap();
+            assert_eq!(db.jg(id).unwrap().pr,Some(12));
+        }
+        let id = db.jnew("o/r",13,"fix","Fixture","","submit","",json!({"dry":true}),None,0.0);
+        let j = db.jg(id).unwrap();
+        assert!(finish_submit_job(&db,&j,"https://github.com/o/r/pull/13",13).is_err());
+        finish_submit_job(&db,&j,"",0).unwrap();
+        assert_eq!(db.jg(id).unwrap().why,"DRY");
+        assert_eq!(db.jg(id).unwrap().pr,None);
+    }
+
+    #[test]
     fn publication_receipt_survives_failed_registration_without_second_creation() {
         let (db,j,publication,remote) = submission_fixture();
         let mut checkpoint = begin_submit_publication(&db,&j,"Title",&publication,None).unwrap();

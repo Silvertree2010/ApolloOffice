@@ -4303,6 +4303,77 @@ async fn recover_submit_publication(a: &Ax, j: &Job, checkpoint: &Value) -> R<(S
     persist_submit_receipt(&a.db,j,checkpoint,&remote)
 }
 
+// Record an already confirmed remote effect, not a new authorization.
+// A failed write must retain the submit state and publication checkpoint.
+fn finish_submit_job(db: &crate::db::Db, j: &Job, url: &str, number: i64) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let invalid = || rusqlite::Error::InvalidQuery;
+    let dry = number == 0 && url.is_empty();
+    if !dry && (number <= 0 || !url.eq_ignore_ascii_case(&submitted_pr_url(&j.repo,number))) {
+        return Err(invalid());
+    }
+    let key = submit_publication_key(j);
+    let at = now();
+    let why = if dry { "DRY" } else { url };
+    let target = if dry { None } else { Some(number) };
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let raw: String = tx.query_row(
+        "select d from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6 and st='submit'",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0], |row| row.get(0),
+    )?;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    if !data.is_object() { return Err(invalid()); }
+    let checkpoint: Option<String> = tx.query_row(
+        "select v from kv where k=?", [&key], |row| row.get(0),
+    ).optional()?;
+    let proof = data["published_sha"].as_str().unwrap_or("");
+    if dry {
+        if checkpoint.is_some() { return Err(invalid()); }
+    } else {
+        if !crate::db::valid_git_sha(proof) || j.d["published_sha"] != proof {
+            return Err(invalid());
+        }
+        if j.kind == "fix" {
+            let receipt: Value = serde_json::from_str(checkpoint.as_deref().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            if receipt["repo"] != j.repo || receipt["number"] != number
+                || receipt["publication"]["job"] != j.id || receipt["publication"]["head_sha"] != proof {
+                return Err(invalid());
+            }
+        } else if !matches!(j.kind.as_str(),"review" | "rebase") || j.pr != Some(number) || checkpoint.is_some() {
+            return Err(invalid());
+        }
+    }
+    // A registered new PR and its CI debt must survive the final transition.
+    // Review/rebase already bind an existing PR and have no creation intent.
+    let registered = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<bool> {
+        if dry || j.kind != "fix" { return Ok(true); }
+        let charged = ci_budget_count(&data).ok_or_else(invalid)? as i64;
+        tx.query_row(
+            "select exists(select 1 from prs where repo=?1 and num=?2
+             and json_extract(d,'$.job')=?3 and json_extract(d,'$.head_sha')=?4)
+             and exists(select 1 from ci_pr_budget where repo=lower(?1) and number=?2 and job=?3 and charged=?5)",
+            rusqlite::params![j.repo,number,j.id,proof,charged], |row| row.get(0),
+        )
+    };
+    if !registered(&tx)? { return Err(invalid()); }
+    if tx.execute(
+        "update jobs set st='done',pr=?1,why=?2,t1=?3 where id=?4 and st='submit'",
+        rusqlite::params![target,why,at,j.id],
+    )? != 1 { return Err(invalid()); }
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and t0=?5
+         and st='done' and pr is ?6 and why=?7 and d=?8 and t1=?9)
+         and ((select v from kv where k=?10) is ?11)",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.t0,target,why,raw,at,key,checkpoint], |row| row.get(0),
+    )?;
+    if !exact || !registered(&tx)? { return Err(invalid()); }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
+}
+
 fn needs_owner_approval(a:&Ax,j:&Job)->bool {
     (crate::routing::enabled(a) || (j.kind=="fix" && rp(a,&j.repo)["mode"]!="auto"))
         && j.d["ap"]!=true
@@ -4723,24 +4794,6 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let pn = j.pr.unwrap_or(0);
     if j.kind == "rebase" || j.kind == "review" {
         let u = format!("https://github.com/{}/pull/{pn}", j.repo);
-        a.say(
-            "submit",
-            &format!("PR #{pn} updated ({})", j.kind),
-            Some(j.id),
-        );
-        a.note(
-            if j.kind == "rebase" {
-                "Rebased"
-            } else {
-                "Review applied"
-            },
-            &format!(
-                "{}#{pn}: {}\n{u}",
-                j.repo,
-                f["title"].as_str().unwrap_or("")
-            ),
-            2,
-        );
         return Ok((u, pn));
     }
     let hd = if hr == j.repo { br.clone() } else { format!("{}:{br}", hr.split('/').next().unwrap_or(&me)) };
@@ -4781,10 +4834,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
             .ok_or_else(|| X::Defer("invalid creation receipt; manual reconciliation required; no resend".into()))?;
         save_submit_number(&a.db,j,&mut checkpoint,number).map_err(|e| X::Defer(format!("could not persist PR creation receipt: {e}; no resend")))?;
     }
-    let (u,n) = recover_submit_publication(a,j,&checkpoint).await?;
-    a.say("submit", &format!("PR opened: {u}"), Some(j.id));
-    a.note("PR opened", &format!("{} → {ti}\n{u}", j.tag()), 3);
-    Ok((u, n))
+    recover_submit_publication(a,j,&checkpoint).await
 }
 
 async fn clean(a: &Ax, j: &Job) {
@@ -5405,18 +5455,15 @@ async fn go(a: &Ax, id: i64, h: &str) {
             r
         })?;
         j = jj;
-        a.db.jset(
-            id,
-            &[
-                ("st", json!("done")),
-                ("pr", if n > 0 { json!(n) } else { Value::Null }),
-                (
-                    "why",
-                    json!(if u.is_empty() { "DRY".to_string() } else { u }),
-                ),
-            ],
-        );
+        finish_submit_job(&a.db,&j,&u,n)
+            .map_err(|error| X::Defer(format!("Could not confirm submission completion: {error}")))?;
         if n > 0 {
+            let label = match j.kind.as_str() {
+                "rebase" => "Rebased",
+                "review" => "Review applied",
+                _ => "PR opened",
+            };
+            a.note(label,&format!("{} → {u}",j.tag()),if j.kind=="fix" {3} else {2});
             // Wake after persisting the published PR, before repository cleanup.
             // Cleanup can be slow; the Steward still applies its normal review gates.
             a.steward_wake.notify_one();
