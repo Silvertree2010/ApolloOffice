@@ -287,8 +287,8 @@ const SCOUT_CURRENT_SQL: &str = "select count(*) from github_issues i join rp r 
      and json_type(k.v,'$.truncated')='false'
      else 0 end";
 
-// A completed inventory may become obsolete while Scout or Guard awaits I/O.
-// Reject a superseded receipt, disabled repository or issue no longer open.
+// Test the common inventory predicate independently of writes.
+#[cfg(test)]
 fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
     let (Some(num), Some(updated)) = (issue["number"].as_i64(), issue["updatedAt"].as_str()) else {
         return false;
@@ -364,6 +364,115 @@ fn scout_skip(a: &Ax, repo: &str, at: i64, issue: &Value, reason: &str, remember
             None,
         );
     }
+}
+
+struct ScoutAdmission<'a> {
+    repo: &'a str,
+    scan_at: i64,
+    issue: &'a Value,
+    capacity: i64,
+    state: &'a str,
+    reason: &'a str,
+    data: &'a Value,
+}
+
+// The host-derived capacity is observed by the caller under update_transition.
+// Queue occupancy, the latest job and inventory are checked inside SQLite.
+fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Option<i64>> {
+    let ScoutAdmission {
+        repo,
+        scan_at,
+        issue,
+        capacity,
+        state,
+        reason,
+        data,
+    } = request;
+    let (Some(num), Some(updated), Some(title), Some(url)) = (
+        issue["number"].as_i64(),
+        issue["updatedAt"].as_str(),
+        issue["title"].as_str(),
+        issue["url"].as_str(),
+    ) else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    if num <= 0 || !matches!(state, "drop" | "vet") || data["source_updated_at"] != updated {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut c = a.db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current = || -> rusqlite::Result<bool> {
+        let count: i64 = tx.query_row(
+            SCOUT_CURRENT_SQL,
+            rusqlite::params![repo, num, updated, scan_at],
+            |row| row.get(0),
+        )?;
+        Ok(count == 1)
+    };
+    let queued = || -> rusqlite::Result<i64> {
+        tx.query_row(
+            "select count(*) from jobs where repo=? and kind='fix' and st in ('vet','ready')",
+            [repo],
+            |row| row.get(0),
+        )
+    };
+    if !current()? || capacity <= 0 || queued()? >= capacity {
+        return Ok(None);
+    }
+    let seen: bool = tx.query_row(
+        "select exists(select 1 from seen where repo=? and num=? and upd=?)",
+        rusqlite::params![repo, num, updated],
+        |row| row.get(0),
+    )?;
+    if seen {
+        return Ok(None);
+    }
+    let previous = {
+        let mut stmt = tx.prepare(
+            "select id,st,t0,d from jobs where repo=? and num=? and kind='fix' order by id desc limit 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![repo, num])?;
+        match rows.next()? {
+            Some(row) => Some((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            )),
+            None => None,
+        }
+    };
+    if let Some((_, old_state, created, raw)) = &previous {
+        let old_data: Value =
+            serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if old_state != "drop" || !changed_since_drop(updated, *created, &old_data) {
+            return Ok(None);
+        }
+    }
+    let encoded = data.to_string();
+    let at = now();
+    if tx.execute(
+        "insert into jobs(repo,num,kind,title,url,st,why,d,pr,prio,t0,t1) values(?,?,'fix',?,?,?,?,?,null,0,?,?)",
+        rusqlite::params![repo, num, title, url, state, reason, encoded, at, at],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let id = tx.last_insert_rowid();
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind='fix'
+         and title=?4 and url=?5 and st=?6 and why=?7 and d=?8 and pr is null and prio=0 and t0=?9 and t1=?9)
+         and (select count(*) from jobs where repo=?2 and num=?3 and kind='fix' and id<>?1 and st<>'drop')=0
+         and not exists(select 1 from seen where repo=?2 and num=?3 and upd=?10)",
+        rusqlite::params![id, repo, num, title, url, state, reason, encoded, at, updated],
+        |row| row.get(0),
+    )?;
+    if !retained || !current()? || queued()? > capacity {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(Some(id))
 }
 
 async fn scout1(a: &Ax) -> R<()> {
@@ -617,69 +726,52 @@ async fn scout1(a: &Ax) -> R<()> {
             .await?;
             for i in pk {
                 let _transition = a.update_transition.lock().unwrap();
-                if !scout_issue_current(a, &r, scan_started, &i) {
-                    continue;
-                }
                 let capacity = 4 * bl(a, &r);
-                if capacity <= 0 || qn(a, &r, "'vet','ready'") >= capacity {
+                if capacity <= 0 {
                     break;
                 }
-                let n = i["number"].as_i64().unwrap_or(0);
-                let id = format!("{r}#{n}");
-                let ti = i["title"].as_str().unwrap_or("").to_string();
-                let u = i["url"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or(format!("https://github.com/{r}/issues/{n}"));
+                let id = format!("{r}#{}", i["number"]);
                 let mut data = json!({
                     "source_updated_at": i["updatedAt"],
                     "issue_priority": issue_priority(&i)
                 });
-                if g[&id]["inj"].as_bool().unwrap_or(false) {
-                    a.db.jnew(
-                        &r,
-                        n,
-                        "fix",
-                        &ti,
-                        &u,
-                        "drop",
-                        &format!("Guard: {}", g[&id]["why"].as_str().unwrap_or("")),
-                        data,
-                        None,
-                        0.0,
-                    );
-                    a.say(
-                        "guard",
-                        &format!("{id} blocked: {}", g[&id]["why"].as_str().unwrap_or("")),
-                        None,
-                    );
-                    continue;
-                }
+                let blocked = g[&id]["inj"].as_bool().unwrap_or(false);
                 let v = &js[&id];
-                data["cx"] = json!(if v["cx"] == "complex" {
-                    "complex"
+                let reason = if blocked {
+                    format!("Guard: {}", g[&id]["why"].as_str().unwrap_or(""))
                 } else {
-                    "simple"
-                });
-                data["feat"] = json!(fe && v["kind"] == "feat");
-                a.db.jnew(
-                    &r,
-                    n,
-                    "fix",
-                    &ti,
-                    &u,
-                    "vet",
-                    v["why"].as_str().unwrap_or(""),
-                    data,
-                    None,
-                    0.0,
-                );
-                a.flow("scout", "vet", &id);
-                a.say(
-                    "scout",
-                    &format!("{id} → Vet: {}", v["why"].as_str().unwrap_or("")),
-                    None,
-                );
+                    data["cx"] = json!(if v["cx"] == "complex" {
+                        "complex"
+                    } else {
+                        "simple"
+                    });
+                    data["feat"] = json!(fe && v["kind"] == "feat");
+                    v["why"].as_str().unwrap_or("").to_string()
+                };
+                match admit_scout_issue(
+                    a,
+                    ScoutAdmission {
+                        repo: &r,
+                        scan_at: scan_started,
+                        issue: &i,
+                        capacity,
+                        state: if blocked { "drop" } else { "vet" },
+                        reason: &reason,
+                        data: &data,
+                    },
+                ) {
+                    Ok(Some(_)) if blocked => {
+                        a.say("guard", &format!("{id} blocked: {reason}"), None);
+                    }
+                    Ok(Some(_)) => {
+                        a.flow("scout", "vet", &id);
+                        a.say("scout", &format!("{id} → Vet: {reason}"), None);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        a.say("scout", &format!("{id}: falha de admissão: {error}"), None);
+                    }
+                }
             }
         }
     }
@@ -2709,6 +2801,65 @@ mod t {
             ),
             1
         );
+    }
+
+    #[test]
+    fn scout_admission_rechecks_duplicates_capacity_and_write_receipt() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let issue = json!({
+            "number": 1, "updatedAt": "2026-01-01T00:00:00Z",
+            "title": "Fixture", "url": "fixture",
+            "labels": [], "assignees": []
+        });
+        let issues = std::slice::from_ref(&issue);
+        let data = json!({"source_updated_at": issue["updatedAt"]});
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
+        let admit = |scan_at, capacity| {
+            admit_scout_issue(
+                &a,
+                ScoutAdmission {
+                    repo: "o/r",
+                    scan_at,
+                    issue: &issue,
+                    capacity,
+                    state: "vet",
+                    reason: "fixture",
+                    data: &data,
+                },
+            )
+        };
+        assert_eq!(admit(10, 0).unwrap(), None);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger corrupt_admission after insert on jobs begin
+                 update jobs set d='{}' where id=new.id;
+                 end;",
+            )
+            .unwrap();
+        assert!(admit(10, 1).is_err());
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger corrupt_admission")
+            .unwrap();
+        assert!(admit(10, 1).unwrap().is_some());
+        assert_eq!(admit(10, 2).unwrap(), None);
+        a.db.run("update jobs set st='drop'", pa![]);
+        assert_eq!(admit(10, 2).unwrap(), None);
+        a.db.record_issue_scan_failure("o/r", "newer failure", 20)
+            .unwrap();
+        assert_eq!(admit(10, 2).unwrap(), None);
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
     }
 
     #[test]
