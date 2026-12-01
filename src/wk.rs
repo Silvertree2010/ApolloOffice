@@ -277,6 +277,16 @@ fn scout_repo_enabled(a: &Ax, repo: &str) -> bool {
     )
 }
 
+const SCOUT_CURRENT_SQL: &str = "select count(*) from github_issues i join rp r on r.full=i.repo
+ join kv k on k.k='iscan:'||i.repo
+ where i.repo=?1 and i.num=?2 and i.updated=?3 and i.seen_at=?4 and i.is_open=1
+ and r.on_=1 and r.iss=1 and r.ci<>''
+ and case when json_valid(k.v) then
+     json_type(k.v,'$.at')='integer' and json_extract(k.v,'$.at')=?4
+     and json_type(k.v,'$.error')='null' and json_type(k.v,'$.error_at')='null'
+     and json_type(k.v,'$.truncated')='false'
+     else 0 end";
+
 // A completed inventory may become obsolete while Scout or Guard awaits I/O.
 // Reject a superseded receipt, disabled repository or issue no longer open.
 fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
@@ -285,19 +295,75 @@ fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
     };
     matches!(
         a.db.try_n(
-            "select count(*) from github_issues i join rp r on r.full=i.repo
-             join kv k on k.k='iscan:'||i.repo
-             where i.repo=?1 and i.num=?2 and i.updated=?3 and i.seen_at=?4 and i.is_open=1
-             and r.on_=1 and r.iss=1 and r.ci<>''
-             and case when json_valid(k.v) then
-                 json_type(k.v,'$.at')='integer' and json_extract(k.v,'$.at')=?4
-                 and json_type(k.v,'$.error')='null' and json_type(k.v,'$.error_at')='null'
-                 and json_type(k.v,'$.truncated')='false'
-                 else 0 end",
+            SCOUT_CURRENT_SQL,
             pa![repo.to_string(), num, updated.to_string(), at],
         ),
         Ok(1)
     )
+}
+
+// A skip decision and its seen receipt belong to one observed inventory.
+fn record_scout_skip(
+    a: &Ax,
+    repo: &str,
+    at: i64,
+    issue: &Value,
+    reason: &str,
+    remember: bool,
+) -> rusqlite::Result<()> {
+    let (Some(num), Some(updated)) = (issue["number"].as_i64(), issue["updatedAt"].as_str()) else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    let mut c = a.db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current = || -> rusqlite::Result<bool> {
+        let count: i64 = tx.query_row(
+            SCOUT_CURRENT_SQL,
+            rusqlite::params![repo, num, updated, at],
+            |row| row.get(0),
+        )?;
+        Ok(count == 1)
+    };
+    if !current()? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if tx.execute(
+        "update github_issues set skip_reason=?1 where repo=?2 and num=?3",
+        rusqlite::params![reason, repo, num],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if remember
+        && tx.execute(
+            "insert into seen(repo,num,upd,why) values(?,?,?,?) on conflict do update set upd=excluded.upd,why=excluded.why",
+            rusqlite::params![repo, num, updated, reason],
+        )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from github_issues where repo=?1 and num=?2 and skip_reason=?3)
+         and (?4=0 or exists(select 1 from seen where repo=?1 and num=?2 and why=?3 and upd=?5))",
+        rusqlite::params![repo, num, reason, remember, updated],
+        |row| row.get(0),
+    )?;
+    if !retained || !current()? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
+}
+
+fn scout_skip(a: &Ax, repo: &str, at: i64, issue: &Value, reason: &str, remember: bool) {
+    if let Err(error) = record_scout_skip(a, repo, at, issue, reason, remember) {
+        a.say(
+            "scout",
+            &format!("{repo}: falha ao guardar decisão de exclusão: {error}"),
+            None,
+        );
+    }
 }
 
 async fn scout1(a: &Ax) -> R<()> {
@@ -385,9 +451,13 @@ async fn scout1(a: &Ax) -> R<()> {
                     .map(|login| format!("@{login}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                a.db.run(
-                    "update github_issues set skip_reason=? where repo=? and num=?",
-                    pa![format!("Atribuída a {assignees}"), r.clone(), n],
+                scout_skip(
+                    a,
+                    &r,
+                    scan_started,
+                    &i,
+                    &format!("Atribuída a {assignees}"),
+                    false,
                 );
                 continue;
             }
@@ -431,14 +501,7 @@ async fn scout1(a: &Ax) -> R<()> {
                     .unwrap_or_else(|| {
                         "Ignorado pelo formato do título de pedido de funcionalidade".into()
                     });
-                a.db.run(
-                    "update github_issues set skip_reason=? where repo=? and num=?",
-                    pa![reason.clone(), r.clone(), n],
-                );
-                a.db.run(
-                    "insert into seen(repo,num,upd,why) values(?,?,?,?) on conflict do update set upd=excluded.upd,why=excluded.why",
-                    pa![r.clone(), n, up, reason],
-                );
+                scout_skip(a, &r, scan_started, &i, &reason, true);
                 continue;
             }
             nw.push(i);
@@ -462,14 +525,7 @@ async fn scout1(a: &Ax) -> R<()> {
             };
             if related {
                 let reason = "Já existe um pull request relacionado com este issue";
-                a.db.run(
-                    "insert into seen(repo,num,upd,why) values(?,?,?,?) on conflict do update set upd=excluded.upd,why=excluded.why",
-                    pa![r.clone(), n, i["updatedAt"].as_str().unwrap_or("").to_string(), reason],
-                );
-                a.db.run(
-                    "update github_issues set skip_reason=? where repo=? and num=?",
-                    pa![reason, r.clone(), n],
-                );
+                scout_skip(a, &r, scan_started, &i, reason, true);
             } else {
                 nk.push(i);
             }
@@ -533,14 +589,7 @@ async fn scout1(a: &Ax) -> R<()> {
                         .unwrap_or_else(|| {
                             "Scout decidiu não encaminhar este issue para correção.".into()
                         });
-                    a.db.run(
-                        "insert into seen(repo,num,upd,why) values(?,?,?,?) on conflict do update set upd=excluded.upd,why=excluded.why",
-                        pa![r.clone(), i["number"].as_i64().unwrap_or(0), i["updatedAt"].as_str().unwrap_or("").to_string(), reason.clone()],
-                    );
-                    a.db.run(
-                        "update github_issues set skip_reason=? where repo=? and num=?",
-                        pa![reason, r.clone(), i["number"].as_i64().unwrap_or(0)],
-                    );
+                    scout_skip(a, &r, scan_started, i, &reason, true);
                 }
             }
             if pk.is_empty() {
@@ -2601,6 +2650,65 @@ mod t {
         a.db.replace_issue_snapshot("o/r", issues, 40).unwrap();
         a.db.run("update rp set iss=0 where full='o/r'", pa![]);
         assert!(!scout_issue_current(&a, "o/r", 40, &issue));
+    }
+
+    #[test]
+    fn scout_skip_preserves_receipt_on_fault_or_stale_scan() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let issue = json!({
+            "number": 1, "updatedAt": "2026-01-01T00:00:00Z",
+            "title": "Fixture", "url": "fixture",
+            "labels": [], "assignees": []
+        });
+        let issues = std::slice::from_ref(&issue);
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
+        record_scout_skip(&a, "o/r", 10, &issue, "assigned", false).unwrap();
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger corrupt_skip after insert on seen begin
+                 update github_issues set skip_reason='corrupt' where repo=new.repo and num=new.num;
+                 end;",
+            )
+            .unwrap();
+        assert!(record_scout_skip(&a, "o/r", 10, &issue, "filtered", true).is_err());
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from github_issues where skip_reason='assigned'",
+                pa![]
+            ),
+            1
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger corrupt_skip")
+            .unwrap();
+        record_scout_skip(&a, "o/r", 10, &issue, "filtered", true).unwrap();
+        a.db.record_issue_scan_failure("o/r", "newer failure", 20)
+            .unwrap();
+        assert!(record_scout_skip(&a, "o/r", 10, &issue, "stale", true).is_err());
+        assert_eq!(
+            a.db.n("select count(*) from seen where why='filtered'", pa![]),
+            1
+        );
+        assert_eq!(
+            a.db.n(
+                "select count(*) from github_issues where skip_reason='filtered'",
+                pa![]
+            ),
+            1
+        );
     }
 
     #[test]
