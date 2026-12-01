@@ -467,6 +467,100 @@ print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.
         print("F07: actual daemon quota RPC, owner opt-in, restart/reset and measured reserve; no inference or jobs", flush=True)
 
 
+def report_admission_scenario(source_binary):
+    """F04: exercise authenticated report admission via HTTP, not SQL alone."""
+    from concurrent.futures import ThreadPoolExecutor
+    import hashlib
+    import threading
+
+    with tempfile.TemporaryDirectory(prefix="apollo-report-admission-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
+               "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": "/bin/false",
+               "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+               "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        token = "ao_fixture_report_admission_not_a_real_secret"
+        roles = ("scout", "guard", "vet", "watcher", "hunter", "repro",
+                 "fixer", "ci", "reviewer", "submit")
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into kv(k,v) values('hold',?)",
+                       (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("insert into kv(k,v) values('api',?)",
+                       (json.dumps({"h": hashlib.sha256(token.encode()).hexdigest(), "t0": 1}),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,auto_merge) values('fixture/r',1,0,0)")
+            db.execute("create trigger report_fault before insert on jobs begin select raise(ignore); end")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def request(path, payload=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET" if payload is None else "POST", path,
+                             None if payload is None else json.dumps(payload),
+                             {"Authorization": "Bearer " + token,
+                              "Content-Type": "application/json"})
+                response = conn.getresponse()
+                body = response.read()
+                return response.status, json.loads(body) if response.status == 200 else body
+            finally:
+                conn.close()
+
+        def ready():
+            try:
+                return request("/v1/repos")[0] == 200
+            except OSError:
+                return False
+
+        def submit(issue):
+            return request("/v1/report", {"repo": "fixture/r", "issue": issue})
+
+        def rows():
+            with closing(db_connection(root)) as db:
+                return db.execute("select id,num,st,d from jobs order by id").fetchall()
+
+        with running(binary, root, env, port) as process:
+            wait_for(root, process, ready, "report API startup")
+            assert submit(1)[0] == 409
+            assert rows() == []
+            with closing(db_connection(root)) as db, db:
+                db.execute("drop trigger report_fault")
+            for issue in range(1, 20):
+                status, result = submit(issue)
+                assert status == 200 and result["new"] is True, (status, result)
+            barrier = threading.Barrier(2)
+
+            def compete(issue):
+                barrier.wait(timeout=5)
+                return submit(issue)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(compete, (20, 21)))
+            assert sorted(status for status, _ in results) == [200, 429], results
+            saved = rows()
+            assert len(saved) == 20
+            winner = next(result for status, result in results if status == 200)
+            winning_issue = next(row[1] for row in saved if row[0] == winner["id"])
+            assert submit(winning_issue) == (200, {"id": winner["id"], "new": False})
+            assert rows() == saved
+        with running(binary, root, env, port) as process:
+            wait_for(root, process, ready, "report API restart")
+            assert rows() == saved
+            assert submit(winning_issue) == (200, {"id": winner["id"], "new": False})
+            assert submit(22)[0] == 429
+            with closing(db_connection(root)) as db, db:
+                db.execute("update rp set on_=0 where full='fixture/r'")
+            assert submit(winning_issue)[0] == 400
+            assert rows() == saved
+        print("F04 report HTTP: ignored insert rejected; concurrent cap, duplicate, SIGKILL/restart and revocation confirmed", flush=True)
+
+
 if __name__ == "__main__":
     isolated_network()
     if len(sys.argv) != 2:
@@ -476,3 +570,4 @@ if __name__ == "__main__":
     startup_recovery_scenario(binary)
     profile_scenario(binary)
     quota_policy_scenario(binary)
+    report_admission_scenario(binary)
