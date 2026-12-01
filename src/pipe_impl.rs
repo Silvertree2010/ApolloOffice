@@ -2859,6 +2859,62 @@ async fn commit_scope(a: &Ax, j: &Job, paths: &[String], msg: &str) -> R<Option<
 /// assertion, not a compile/import error), the test command itself did not move
 /// history or touch production, then the controller creates the test-only commit
 /// from an explicit path set. Returns Some(feedback) on a controlled rejection.
+// The RED checkpoint must be durable before any Git commit. Merge only the
+// intended field into the current row, not a stale copy of all job metadata.
+fn persist_red_precommit(db: &crate::db::Db, j: &mut Job, key: &str, value: Value) -> rusqlite::Result<()> {
+    let invalid = || rusqlite::Error::InvalidQuery;
+    if !matches!(key, "staged_red" | "red_output") || j.kind != "fix" {
+        return Err(invalid());
+    }
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let allowed = || -> rusqlite::Result<bool> {
+        let cancelled: String = tx.query_row(
+            "select coalesce((select v from kv where k=?),'false')",
+            [format!("kill:{}", j.id)], |row| row.get(0),
+        )?;
+        let active: bool = tx.query_row(
+            "select exists(select 1 from rp where full=? and on_=1)",
+            [&j.repo], |row| row.get(0),
+        )?;
+        Ok(active && !serde_json::from_str::<bool>(&cancelled).map_err(|_| invalid())?)
+    };
+    if !allowed()? {
+        return Err(invalid());
+    }
+    let raw: String = tx.query_row(
+        "select d from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='fix'",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0], |row| row.get(0),
+    )?;
+    let mut data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    if !data.is_object() || !j.d.is_object()
+        || ["base","br","staged_red","staged_green","staged_discard",key].iter().any(|field| data[*field] != j.d[*field])
+        || (key == "red_output" && data["staged_red"]["stage"] != "pending")
+    {
+        return Err(invalid());
+    }
+    data[key] = value;
+    let expected = data.to_string();
+    let at = now();
+    if tx.execute(
+        "update jobs set d=?,t1=? where id=? and repo=? and st='fix' and d=?",
+        rusqlite::params![expected,at,j.id,j.repo,raw],
+    )? != 1 {
+        return Err(invalid());
+    }
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='fix' and d=? and t1=?)",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0,expected,at], |row| row.get(0),
+    )?;
+    if !exact || !allowed()? {
+        return Err(invalid());
+    }
+    tx.commit()?;
+    j.d = data;
+    crate::app::chg();
+    Ok(())
+}
+
 async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -> R<Option<String>> {
     if let Some(m) = bad_test_cmd(a, j, tc) {
         return Ok(Some(m));
@@ -2907,8 +2963,8 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
     if !ts.iter().any(|t| o.contains(&bare(t))) {
         return Ok(Some(format!("None of the named tests appears failing in the output. Output:\n{}", crate::sh::last(&o, 3000))));
     }
-    j.d["red_output"] = json!(crate::sh::last(&o, 2000));
-    a.db.jd(j);
+    persist_red_precommit(&a.db, j, "red_output", json!(crate::sh::last(&o, 2000)))
+        .map_err(|error| X::Defer(format!("RED evidence persistence failed before commit: {error}")))?;
     commit_scope(a, j, &post, &format!("test: {}", one_line(title))).await
 }
 
@@ -3205,8 +3261,8 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
             // process dies between `git commit` and finalising this checkpoint, the
             // pending checkpoint still carries tc/ts so staged_resume can bind it to
             // the real RED commit rather than discard it.
-            j.d["staged_red"] = json!({"test_cmd": tc, "tests": ts, "title": red_title, "stage": "pending"});
-            a.db.jd(j);
+            persist_red_precommit(&a.db, j, "staged_red", json!({"test_cmd": tc, "tests": ts, "title": red_title, "stage": "pending"}))
+                .map_err(|error| X::Defer(format!("RED checkpoint persistence failed before commit: {error}")))?;
             if let Some(m) = red_commit(a, j, &tc, &ts, &red_title).await? {
                 // No commit was made; HEAD is still the base, so dropping is safe.
                 drop_checkpoints(j);
