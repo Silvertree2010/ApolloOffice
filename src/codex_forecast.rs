@@ -219,11 +219,22 @@ fn update_history(
     let state = json!({
         "reset_at":reset_sec,"samples":saved,"observed_at":now_ms,"observed_used":used
     });
+    let encoded = state.to_string();
     let changed = tx.execute(
         "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
-        rusqlite::params![KEY, state.to_string()],
+        rusqlite::params![KEY, encoded],
     )?;
     if changed != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    // A successful statement does not prove that the observation survived
+    // triggers or other mutations within the same transaction.
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from kv where k=?1 and v=?2)",
+        rusqlite::params![KEY, encoded],
+        |row| row.get(0),
+    )?;
+    if !retained {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -437,6 +448,35 @@ mod tests {
         update(&db, &mut next);
         assert_eq!(next["weekly_forecast"]["status"], "unavailable");
         assert_eq!(db.kg(KEY), saved);
+    }
+
+    #[test]
+    fn silently_corrupted_history_cannot_publish_a_forecast() {
+        let db = Db::mem();
+        let reset = NOW + 24 * H;
+        for (at, used) in [(NOW - 2 * H, 20.0), (NOW - H, 30.0), (NOW, 40.0)] {
+            update(&db, &mut state(at, used, reset));
+        }
+        let saved = db.kg(KEY);
+        for fault in [
+            "create trigger corrupt_forecast after update on kv begin delete from kv where k=new.k; end;",
+            "create trigger corrupt_forecast after update on kv begin update kv set v='{}' where k=new.k; end;",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            let mut next = state(NOW + H, 50.0, reset);
+            update(&db, &mut next);
+            assert_eq!(next["weekly_forecast"]["status"], "unavailable");
+            assert!(next["weekly_forecast"]["projected_exhaust_at"].is_null());
+            assert_eq!(db.kg(KEY), saved);
+            db.0.lock()
+                .unwrap()
+                .execute_batch("drop trigger corrupt_forecast")
+                .unwrap();
+        }
+        let mut next = state(NOW + H, 50.0, reset);
+        update(&db, &mut next);
+        assert_eq!(next["weekly_forecast"]["status"], "at_risk");
+        assert_eq!(db.kg(KEY)["observed_at"], NOW + H);
     }
 
     #[test]
