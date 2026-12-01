@@ -909,6 +909,62 @@ impl Db {
         Ok(())
     }
 
+    /// Persist only the merge observation for the exact current PR snapshot.
+    /// No diagnostic may overwrite a newer observation or acknowledge work.
+    pub(crate) fn persist_watcher_merge_diagnosis(
+        &self,
+        repo: &str,
+        number: i64,
+        remote: &Value,
+        diagnosis: (&str, &str),
+    ) -> rusqlite::Result<()> {
+        let invalid = || rusqlite::Error::InvalidQuery;
+        let head = remote["headRefOid"].as_str().ok_or_else(invalid)?;
+        let base = remote["baseRefOid"].as_str().ok_or_else(invalid)?;
+        let updated = remote["updatedAt"].as_str().ok_or_else(invalid)?;
+        if number <= 0
+            || remote["number"] != number
+            || remote["state"] != "OPEN"
+            || !valid_git_sha(head)
+            || !valid_git_sha(base)
+        {
+            return Err(invalid());
+        }
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (raw, title, merged): (String, Option<String>, Option<String>) = tx.query_row(
+            "select d,title,merged from prs where repo=?1 and num=?2 and st='open'
+             and upd=?3 and json_extract(d,'$.watcher_head')=?4
+             and json_extract(d,'$.watcher_base_sha')=?5",
+            rusqlite::params![repo, number, updated, head, base],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let expected: String = tx.query_row(
+            "select json_set(?1,'$.merge_status',?2,'$.merge_reason',?3,'$.merge_state_head',?4)",
+            rusqlite::params![raw, diagnosis.0, diagnosis.1, head],
+            |r| r.get(0),
+        )?;
+        if tx.execute(
+            "update prs set d=?3 where repo=?1 and num=?2",
+            rusqlite::params![repo, number, expected],
+        )? != 1
+        {
+            return Err(invalid());
+        }
+        let exact: bool = tx.query_row(
+            "select exists(select 1 from prs where repo=?1 and num=?2 and st='open'
+             and upd=?3 and d=?4 and title is ?5 and merged is ?6)",
+            rusqlite::params![repo, number, updated, expected, title, merged],
+            |r| r.get(0),
+        )?;
+        if !exact {
+            return Err(invalid());
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
     /// Record a failed scan without replacing the last successful inventory.
     pub fn record_issue_scan_failure(
         &self,
@@ -3172,6 +3228,44 @@ mod tests {
         assert_eq!(saved["d"]["extra"], "keep");
         assert!(persist().is_err(), "stale target at identical timestamp");
         assert_eq!(snapshot(), saved);
+    }
+
+    #[test]
+    fn watcher_merge_diagnosis_requires_current_snapshot_and_exact_readback() {
+        let db = Db::mem();
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        db.run(
+            "insert into prs(repo,num,st,title,upd,d) values('o/r',1,'open','old','t',?)",
+            pa![json!({"watcher_head":head,"watcher_base_sha":base,"comment_seen_at":"t","extra":"keep"}).to_string()],
+        );
+        let remote =
+            json!({"number":1,"state":"OPEN","headRefOid":head,"baseRefOid":base,"updatedAt":"t"});
+        let snapshot = || db.try_all("select * from prs", pa![]).unwrap().remove(0);
+        let before = snapshot();
+        let persist =
+            || db.persist_watcher_merge_diagnosis("o/r", 1, &remote, ("waiting", "fixture"));
+        for sql in [
+            "create trigger fault before update on prs begin select raise(ignore); end",
+            "create trigger fault after update of d on prs begin update prs set d=old.d where repo=new.repo and num=new.num; end",
+            "create trigger fault after update of d on prs begin update prs set title='wrong' where repo=new.repo and num=new.num; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(sql).unwrap();
+            assert!(persist().is_err(), "{sql}");
+            assert_eq!(snapshot(), before);
+            db.run("drop trigger fault", pa![]);
+        }
+        persist().unwrap();
+        let saved = snapshot();
+        assert_eq!(saved["d"]["merge_status"], "waiting");
+        assert_eq!(saved["d"]["merge_state_head"], head);
+        assert_eq!(saved["d"]["comment_seen_at"], "t");
+        assert_eq!(saved["d"]["extra"], "keep");
+        db.run("update prs set upd='new'", pa![]);
+        let changed = snapshot();
+        assert!(persist().is_err());
+        assert_eq!(snapshot(), changed);
     }
 
     #[test]

@@ -1642,10 +1642,26 @@ fn observe_auto_merge(
         return Ok(());
     }
     let head = pr["headRefOid"].as_str().unwrap_or("");
-    let repo_enabled = a.db.n(
-        "select auto_merge from rp where full=? and on_=1",
-        pa![repo.to_string()],
-    ) == 1;
+    let repo_enabled =
+        a.db.try_n(
+            "select count(*) from rp where full=? and on_=1 and auto_merge=1",
+            pa![repo.to_string()],
+        )
+        .map_err(|error| X::E(format!("Watcher merge policy unavailable: {error}")))?
+            == 1;
+    let job = if repo_enabled {
+        if let Some(id) = saved["job"].as_i64() {
+            a.db.try_all("select * from jobs where id=?", pa![id])
+                .map_err(|error| X::E(format!("Watcher merge evidence unavailable: {error}")))?
+                .into_iter()
+                .next()
+                .map(Job::of)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (status, reason) = if !repo_enabled {
         (
             "blocked",
@@ -1656,7 +1672,7 @@ fn observe_auto_merge(
             "enabled",
             "GitHub auto-merge was previously enabled; monitoring existing request.",
         )
-    } else if let Some(job) = saved["job"].as_i64().and_then(|id| a.db.jg(id)) {
+    } else if let Some(job) = job {
         match auto_merge_blocker(pr, &job, saved, me) {
             Some(reason) => ("waiting", reason),
             None => (
@@ -1673,12 +1689,12 @@ fn observe_auto_merge(
     if changed {
         // Update only diagnostic fields, never overwrite the comment cursor or
         // other metadata persisted by concurrent reconciliation.
-        if a.db.run(
-            "update prs set d=json_set(d,'$.merge_status',?,'$.merge_reason',?,'$.merge_state_head',?) where repo=? and num=?",
-            pa![status.to_string(),reason.to_string(),head.to_string(),repo.to_string(),number],
-        ) < 0 {
-            return Err(X::E("Could not persist Watcher merge diagnosis".into()));
-        }
+        a.db.persist_watcher_merge_diagnosis(repo, number, pr, (status, reason))
+            .map_err(|error| {
+                X::E(format!(
+                    "Could not persist Watcher merge diagnosis: {error}"
+                ))
+            })?;
         a.say("watcher", &format!("{repo}#{number}: {reason}"), None);
         if repo_enabled {
             a.steward_wake.notify_one();
