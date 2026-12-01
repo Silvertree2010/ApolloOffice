@@ -63,21 +63,32 @@ def github():
     # gates, not the initial discovery or the earlier inventory comparison.
     if args == ["api", "repos/o/r/pulls/1"] and stage in (
             "late-head", "late-base", "late-revocation"):
-        previous = len(list(root.glob(f"{stage}-detail-*")))
         record("detail")
         detail = fixture["rest"]
-        if previous % 2 == 1:
+        # Other readers may fetch PR detail before the Steward final gate.
+        # A global odd/even call count is not evidence that the final checks ran.
+        final_reads = all(
+            len(list(root.glob(f"{stage}-{kind}-*"))) >= 2
+            for kind in ("files", "checks", "reviews", "threads", "branch",
+                         "protection", "commit")
+        )
+        if final_reads:
             if stage == "late-head":
                 detail["head"]["sha"] = "f" * 40
             elif stage == "late-base":
                 detail["base"]["sha"] = "d" * 40
             else:
                 with closing(db_connection(root)) as db, db:
-                    changed = db.execute(
-                        "update rp set auto_merge=0 where full='o/r' and auto_merge=1"
-                    ).rowcount
-                    if changed != 1:
-                        raise AssertionError("fixture failed to revoke an active merge policy")
+                    # Serialize the one-time revocation with competing readers.
+                    db.execute("begin immediate")
+                    if not list(root.glob(f"{stage}-final-identity-gate-*")):
+                        changed = db.execute(
+                            "update rp set auto_merge=0 where full='o/r' and auto_merge=1"
+                        ).rowcount
+                        if changed != 1:
+                            raise AssertionError("fixture failed to revoke an active merge policy")
+                        record("final-identity-gate")
+                return out(detail)
             record("final-identity-gate")
         return out(detail)
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():

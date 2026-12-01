@@ -397,6 +397,7 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
 ### F13 / P2 — Aprendizagem supervisionada
 - [ ] Evoluir lições pendentes existentes com aprovação explícita, proveniência, SHA, evidência, escopo e expiração. Nunca promover dados não confiáveis automaticamente.
+  - Evidência integrada: #391 (validade inteira e readback de aprovação), #392 (contexto válido perante JSON corrompido), #393 (inventário e ciclo supervisionado), HEAD `db6ca33646c3b1f237c11257a1a11ec48005abc4`, [CI 46755402824](https://github.com/croquete1/ApolloOffice/actions/runs/46755402824) verde Ubuntu/Windows (613 Rust/6 ignorados Ubuntu; 97 testes Python quality). Integrada `79b0a948d2ab500723049c8206fbe975b81a9a90`. Aprovação explícita, SHA/evidência, prazo, opt-out, revogação e isolamento comprovados nas funções de produção; sem prova de aplicação ao prompt real após reinício, nem medição de eficácia. Fecho condicionado a aceitação complementar e pós-merge. Sem revisão externa independente.
 - [ ] Medir efeito sobre regressões e rejeições sem enfraquecer gates.
 
 ### F14 / P2 — Perfis operacionais

@@ -15,6 +15,28 @@ def pinned_version(root):
     return version
 
 
+FORMAT_PATHS = ("*.rs", "Cargo.toml", "rustfmt.toml", ".rustfmt.toml",
+                "rust-toolchain", "rust-toolchain.toml", "quality/rust-version.txt")
+
+
+def require_staged_format_snapshot(root):
+    options = ["--name-only", "--no-renames", "-z", "--", *FORMAT_PATHS]
+    staged = subprocess.run(
+        ["git", "diff", "--cached", *options], cwd=root, check=True, capture_output=True,
+    ).stdout
+    if not staged:
+        return
+    unstaged = subprocess.run(
+        ["git", "diff", *options], cwd=root, check=True, capture_output=True,
+    ).stdout
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", *FORMAT_PATHS],
+        cwd=root, check=True, capture_output=True,
+    ).stdout
+    if unstaged or untracked:
+        raise ValueError("Staged formatting inputs differ from the checked worktree; review and restage explicitly")
+
+
 def preflight(root, apply=False):
     version = pinned_version(root)
     prefix = ["rustup", "run", version]
@@ -33,6 +55,7 @@ def preflight(root, apply=False):
     )
     for args in (["diff", "--check"], ["diff", "--cached", "--check"]):
         subprocess.run(["git", *args], cwd=root, check=True)
+    require_staged_format_snapshot(root)
 
 
 def main():
