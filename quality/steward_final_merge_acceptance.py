@@ -82,6 +82,18 @@ def github():
         return out(detail)
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
         return out([])
+    if args == ["api", f"repos/o/r/git/commits/{HEAD}"]:
+        previous = len(list(root.glob(f"{stage}-commit-*")))
+        record("commit")
+        commit = {"sha": HEAD, "tree": {"sha": "1" * 40}}
+        if previous % 2 == 1:
+            if stage == "late-tree-drift":
+                commit["tree"]["sha"] = "2" * 40
+            elif stage == "late-tree-wrong-head":
+                commit["sha"] = "f" * 40
+            elif stage == "late-tree-missing":
+                del commit["tree"]
+        return out(commit)
     if args == ["api", "repos/o/r/branches/main"]:
         previous = len(list(root.glob(f"{stage}-branch-*")))
         record("branch")
@@ -216,6 +228,34 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
             print(f"F03 final merge: {stage} rejected before PUT", flush=True)
+        if negative_group == "tree":
+            for stage in ("late-tree-drift", "late-tree-wrong-head", "late-tree-missing"):
+                (root / "stage").write_text(stage)
+                with running(binary, root, env) as process:
+                    # Two commit reads and a subsequent inventory prove the
+                    # final gate ran and returned, not merely that the PR
+                    # was rejected at some unrelated earlier gate.
+                    wait_for(root, process,
+                             lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
+                             and len(list(root.glob(f"{stage}-commit-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-checks-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-reviews-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-threads-*"))) >= 2
+                             and len(list(root.glob(f"{stage}-protection-*"))) >= 2
+                             and (read_value(root, "steward:merge_error:o/r") or {}).get("reason")
+                             == "PR commit tree unavailable or inconsistent before merge",
+                             stage)
+                assert not list(root.glob(f"{stage}-mutation-*"))
+                assert not (root / "merged").exists()
+                assert read_value(root, "steward:merge_attempt:o/r#1") is None
+                assert read_value(root, "steward:merged:o/r#1") is None
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                    assert db.execute(
+                        "select st,merged from prs where repo='o/r' and num=1"
+                    ).fetchone() == ("open", None)
+                print(f"F03 final merge: {stage} rejected before reservation and PUT",
+                      flush=True)
         if negative_group == "identity":
             for stage in ("late-head", "late-base", "late-revocation"):
                 (root / "stage").write_text(stage)
@@ -348,6 +388,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             wait_for(root, process, confirmed, "confirmed protected merge")
         assert len(list(root.glob(f"{stage}-mutation-*"))) == 1
         assert not list(root.glob("*-unexpected-mutation-*"))
+        assert len(list(root.glob(f"{stage}-commit-*"))) >= 2
         assert len(list(root.glob(f"{stage}-checks-*"))) >= 2
         assert len(list(root.glob(f"{stage}-reviews-*"))) >= 2
         assert len(list(root.glob(f"{stage}-branch-*"))) >= 2
@@ -389,6 +430,7 @@ if __name__ == "__main__":
             pool.submit(scenario, binary, negative_group="early"),
             pool.submit(scenario, binary, negative_group="late"),
             pool.submit(scenario, binary, negative_group="identity"),
+            pool.submit(scenario, binary, negative_group="tree"),
             pool.submit(scenario, binary, lost=True),
             pool.submit(scenario, binary, lost=True, revoke=True),
             pool.submit(scenario, binary, failure="receipt-failure"),
