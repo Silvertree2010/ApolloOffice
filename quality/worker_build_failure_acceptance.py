@@ -38,8 +38,9 @@ def fault_dockerfile(image, fragment, statuses, valid_archive=False):
     # Run the production shell block in an isolated RUN. Negative cases keep
     # the production pins. The positive control uses a fixture-only checksum
     # for a fresh ZIP made from the already installed, verified fnm binary.
-    program = """import hashlib, http.server, io, os, re, subprocess, sys, threading, zipfile
+    program = """import hashlib, http.server, io, os, re, subprocess, sys, threading, urllib.parse, zipfile
 requests = []
+paths = []
 body = b'not the pinned fnm archive'
 shell = FRAGMENT
 if __FIXTURE_VALID_ARCHIVE__:
@@ -58,6 +59,7 @@ if __FIXTURE_VALID_ARCHIVE__:
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         requests.append(self.headers.get('Cache-Control'))
+        paths.append(urllib.parse.urlsplit(self.path))
         status = STATUSES[min(len(requests)-1, len(STATUSES)-1)]
         self.send_response(status)
         self.end_headers()
@@ -74,6 +76,12 @@ finally:
 print('APOLLO_FNM_FIXTURE_REQUESTS ' + repr(requests), flush=True)
 if requests != ([None, 'no-cache'] if len(STATUSES) == 2 else [None]):
     sys.exit(97)
+if paths[0].query or paths[0].path not in ('/fnm-linux.zip', '/fnm-arm64.zip'):
+    sys.exit(95)
+if len(STATUSES) == 2:
+    if paths[1].path != paths[0].path or not re.fullmatch(r'apollo_refresh=[0-9]+', paths[1].query):
+        sys.exit(94)
+    print('APOLLO_FNM_FIXTURE_FRESH_URL', flush=True)
 if __FIXTURE_VALID_ARCHIVE__ and result.returncode == 0:
     with open(path, 'rb') as binary:
         if binary.read() != verified_binary:
@@ -83,10 +91,16 @@ if __FIXTURE_VALID_ARCHIVE__ and result.returncode == 0:
     print('APOLLO_FNM_VALID_ARCHIVE_INSTALLED', flush=True)
 sys.exit(result.returncode)
 """
-    program = (program.replace('STATUSES', repr(statuses))
-               .replace('__FIXTURE_VALID_ARCHIVE__', repr(valid_archive))
-               .replace('FRAGMENT', repr(fragment))
-               .replace('URL', repr(FNM_URL)))
+    # Bind fixture inputs as Python literals instead of replacing arbitrary
+    # substrings in executable code (including diagnostic marker names).
+    program = '\n'.join((
+        f'STATUSES = {statuses!r}',
+        f'__FIXTURE_VALID_ARCHIVE__ = {valid_archive!r}',
+        f'FRAGMENT = {fragment!r}',
+        f'URL = {FNM_URL!r}',
+        program,
+    ))
+    compile(program, '<fnm Docker fixture>', 'exec')
     return f'FROM {image}\nRUN ' + json.dumps(['python3', '-c', program]) + '\n'
 
 
@@ -140,6 +154,8 @@ def run_acceptance():
                        for line in result.stdout.splitlines()), result.stdout
             assert any(line.rstrip().endswith('APOLLO_FNM_REFRESH_618')
                        for line in result.stdout.splitlines()) == (len(statuses) == 2)
+            assert any(line.rstrip().endswith('APOLLO_FNM_FIXTURE_FRESH_URL')
+                       for line in result.stdout.splitlines()) == (len(statuses) == 2)
             assert 'worker image build failed; existing container preserved' in result.stderr
             assert worker_state(fixture) == before
             assert worker_state(name) == original
@@ -157,6 +173,7 @@ def run_acceptance():
         output = result.stdout + '\n' + result.stderr
         assert result.returncode == 0, output
         for marker in ('APOLLO_FNM_REFRESH_618',
+                       'APOLLO_FNM_FIXTURE_FRESH_URL',
                        "APOLLO_FNM_FIXTURE_REQUESTS [None, 'no-cache']",
                        'APOLLO_FNM_VALID_ARCHIVE_INSTALLED'):
             assert any(line.rstrip().endswith(marker) for line in output.splitlines()), output

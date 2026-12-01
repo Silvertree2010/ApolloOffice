@@ -733,12 +733,12 @@ RUN set -eu; \
       *) echo "fnm unavailable on this architecture; retaining pinned system Node"; exit 0 ;; \
     esac; \
     url="https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset"; \
-    if http=$(curl --fail --location --retry 3 --silent --show-error --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then :; \
+    if http=$(curl --fail --location --retry 3 --retry-max-time 120 --connect-timeout 10 --max-time 60 --silent --show-error --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then :; \
     else rc=$?; \
       if [ "$rc" = 22 ] && [ "$http" = 618 ]; then \
         rm -f /tmp/fnm.zip; \
         echo 'APOLLO_FNM_REFRESH_618' >&2; \
-        if http=$(curl --fail --location --silent --show-error --max-time 60 --header 'Cache-Control: no-cache' --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then rc=0; else rc=$?; fi; \
+        if http=$(curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 --header 'Cache-Control: no-cache' --write-out '%{http_code}' "$url?apollo_refresh=$(date +%s%N)" -o /tmp/fnm.zip); then rc=0; else rc=$?; fi; \
       fi; \
       if [ "$rc" != 0 ]; then printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
     fi; \
