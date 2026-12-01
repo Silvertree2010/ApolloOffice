@@ -1878,9 +1878,8 @@ async fn watch_pr(
         }
         let up = valid_pr_timestamp(&v)?;
         let base = valid_pr_base(&v)?;
-        if a.db.ch("update prs set upd=?, d=json_set(d,'$.base',?,'$.default_branch',?) where repo=? and num=? and st='merged' and upd is ?", pa![up.clone(), base, default_branch.clone(), r.clone(), n,p["upd"].as_str().map(String::from)]) != 1 {
-                return Err(X::E("could not persist merged PR metadata".into()));
-            }
+        a.db.persist_watcher_pr_metadata(&p, &v, ("merged", &up, &base), &default_branch)
+            .map_err(|error| X::E(format!("could not persist merged PR metadata: {error}")))?;
         if p["d"]["comment_seen_at"].as_str() != Some(up.as_str()) {
             late(a, &r, n, me, &v).await?;
         }
@@ -1985,9 +1984,8 @@ async fn watch_pr(
     }
     // A successful metadata observation is not a successful comment inventory.
     // Invalidate the old cursor atomically when either observed SHA changes.
-    if a.db.ch("update prs set st=?,title=?,upd=?,merged=?,d=json_set(d,'$.base',?,'$.default_branch',?,'$.comment_seen_at',case when json_extract(d,'$.watcher_head') is not ? or json_extract(d,'$.watcher_base_sha') is not ? then null else json_extract(d,'$.comment_seen_at') end,'$.watcher_head',?,'$.watcher_base_sha',?) where repo=? and num=? and st='open' and upd is ?",pa![st.to_string(),v["title"].as_str().unwrap_or("").to_string(),up.clone(),v["mergedAt"].as_str().map(String::from),base,default_branch.clone(),source_head.clone(),v["baseRefOid"].as_str().map(String::from),source_head.clone(),v["baseRefOid"].as_str().map(String::from),r.clone(),n,p["upd"].as_str().map(String::from)])!=1 {
-            return Err(X::E("could not persist PR metadata".into()));
-        }
+    a.db.persist_watcher_pr_metadata(&p, &v, (st, &up, &base), &default_branch)
+        .map_err(|error| X::E(format!("could not persist PR metadata: {error}")))?;
     let tag = format!("{r}#{n}");
     if st == "merged" {
         a.note(

@@ -816,6 +816,99 @@ impl Db {
             .unwrap_or(0)
     }
 
+    /// Persist the observation and its cursor invalidation before the Watcher
+    /// emits events or admits work. The current row may have newer unrelated
+    /// metadata, but it must still describe the previously observed target.
+    pub(crate) fn persist_watcher_pr_metadata(
+        &self,
+        prior: &Value,
+        remote: &Value,
+        target: (&str, &str, &str),
+        default_branch: &str,
+    ) -> rusqlite::Result<()> {
+        let invalid = || rusqlite::Error::InvalidQuery;
+        let repo = prior["repo"].as_str().ok_or_else(invalid)?;
+        let number = prior["num"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let old_state = prior["st"].as_str().ok_or_else(invalid)?;
+        let old_updated = prior["upd"].as_str();
+        let (state, updated, base) = target;
+        if remote["number"] != number
+            || !matches!(
+                (old_state, state),
+                ("open", "open" | "closed" | "merged") | ("merged", "merged")
+            )
+            || !prior["d"].is_object()
+        {
+            return Err(invalid());
+        }
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (old_title, old_merged, raw): (Option<String>, Option<String>, String) = tx.query_row(
+            "select title,merged,d from prs where repo=? and num=? and st=? and upd is ?",
+            rusqlite::params![repo, number, old_state, old_updated],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let current: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+        if !current.is_object()
+            || ["watcher_head", "watcher_base_sha", "base", "default_branch"]
+                .iter()
+                .any(|key| current.get(*key) != prior["d"].get(*key))
+        {
+            return Err(invalid());
+        }
+        let (title, merged, expected): (Option<String>, Option<String>, String) = if old_state
+            == "merged"
+        {
+            let expected = tx.query_row(
+                "select json_set(?1,'$.base',?2,'$.default_branch',?3)",
+                rusqlite::params![raw, base, default_branch],
+                |r| r.get(0),
+            )?;
+            (old_title, old_merged, expected)
+        } else {
+            let head = remote["headRefOid"]
+                .as_str()
+                .filter(|s| valid_git_sha(s))
+                .unwrap_or("");
+            let base_sha = remote["baseRefOid"].as_str();
+            let expected = tx.query_row(
+                    "select json_set(?1,'$.base',?2,'$.default_branch',?3,
+                     '$.comment_seen_at',case when json_extract(?1,'$.watcher_head') is not ?4
+                     or json_extract(?1,'$.watcher_base_sha') is not ?5 then null
+                     else json_extract(?1,'$.comment_seen_at') end,'$.watcher_head',?4,'$.watcher_base_sha',?5)",
+                    rusqlite::params![raw, base, default_branch, head, base_sha],
+                    |r| r.get(0),
+                )?;
+            (
+                Some(remote["title"].as_str().unwrap_or("").to_string()),
+                remote["mergedAt"].as_str().map(String::from),
+                expected,
+            )
+        };
+        if tx.execute(
+            "update prs set st=?3,title=?4,upd=?5,merged=?6,d=?7 where repo=?1 and num=?2",
+            rusqlite::params![repo, number, state, title, updated, merged, expected],
+        )? != 1
+        {
+            return Err(invalid());
+        }
+        let persisted: bool = tx.query_row(
+            "select exists(select 1 from prs where repo=?1 and num=?2 and st=?3
+             and title is ?4 and upd=?5 and merged is ?6 and d=?7)",
+            rusqlite::params![repo, number, state, title, updated, merged, expected],
+            |r| r.get(0),
+        )?;
+        if !persisted {
+            return Err(invalid());
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
     /// Record a failed scan without replacing the last successful inventory.
     pub fn record_issue_scan_failure(
         &self,
@@ -3040,6 +3133,72 @@ pub fn day0() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_metadata_requires_exact_readback_and_preserves_concurrent_fields() {
+        let db = Db::mem();
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+        let next = "c".repeat(40);
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        db.run(
+            "insert into prs(repo,num,st,title,upd,d) values('o/r',1,'open','old','t',?)",
+            pa![
+                json!({"watcher_head":head,"watcher_base_sha":base,"comment_seen_at":"t"})
+                    .to_string()
+            ],
+        );
+        let snapshot = || db.try_all("select * from prs", pa![]).unwrap().remove(0);
+        let prior = snapshot();
+        let remote = json!({"number":1,"title":"new","headRefOid":next,"baseRefOid":base});
+        let persist =
+            || db.persist_watcher_pr_metadata(&prior, &remote, ("open", "t", "main"), "main");
+        db.run("update prs set d=json_set(d,'$.extra','keep')", pa![]);
+        let before = snapshot();
+        for sql in [
+            "create trigger fault before update on prs begin select raise(ignore); end",
+            "create trigger fault after update of d on prs begin update prs set d=old.d where repo=new.repo and num=new.num; end",
+            "create trigger fault after update of d on prs begin update prs set title='wrong' where repo=new.repo and num=new.num; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(sql).unwrap();
+            assert!(persist().is_err(), "{sql}");
+            assert_eq!(snapshot(), before);
+            db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        }
+        persist().unwrap();
+        let saved = snapshot();
+        assert_eq!(saved["d"]["watcher_head"], next);
+        assert!(saved["d"]["comment_seen_at"].is_null());
+        assert_eq!(saved["d"]["extra"], "keep");
+        assert!(persist().is_err(), "stale target at identical timestamp");
+        assert_eq!(snapshot(), saved);
+    }
+
+    #[test]
+    fn merged_watcher_metadata_rolls_back_silent_timestamp_restore() {
+        let db = Db::mem();
+        db.run("insert into prs(repo,num,st,title,upd,merged,d) values('o/r',1,'merged','old','t','m','{}')", pa![]);
+        let snapshot = || db.try_all("select * from prs", pa![]).unwrap().remove(0);
+        let prior = snapshot();
+        let remote = json!({"number":1});
+        let persist =
+            || db.persist_watcher_pr_metadata(&prior, &remote, ("merged", "new", "main"), "main");
+        db.0.lock().unwrap().execute_batch(
+            "create trigger fault after update of d on prs begin update prs set upd=old.upd where repo=new.repo and num=new.num; end",
+        ).unwrap();
+        assert!(persist().is_err());
+        assert_eq!(snapshot(), prior);
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger fault")
+            .unwrap();
+        persist().unwrap();
+        let saved = snapshot();
+        assert_eq!(saved["upd"], "new");
+        assert_eq!(saved["merged"], "m");
+        assert_eq!(saved["title"], "old");
+        assert_eq!(saved["d"]["base"], "main");
+    }
 
     #[test]
     fn optimization_jobs_remain_distinct_from_feature_requests() {
