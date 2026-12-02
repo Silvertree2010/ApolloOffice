@@ -1119,6 +1119,43 @@ mod t {
     }
 
     #[test]
+    fn staged_acceptance_rolls_back_both_writes_and_preserves_checkpoints() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let original = json!({"base":"a".repeat(40),"br":"fix/1","staged_red":{"test_commit":"b".repeat(40)},"staged_green":{"commit":"c".repeat(40)},"proof":{"test_commit":"b".repeat(40),"fix_commit":"c".repeat(40),"b_exit":0},"last_review":{"verdict":{"ok":true}}});
+        let id = db.jnew("o/r",1,"fix","fixture","","review","",original.clone(),None,0.0);
+        let mut job = db.jg(id).unwrap();
+        let started = now()-1;
+        let attempt = db.run("insert into fix_attempts(job,attempt,model,started) values(?,1,'codex:',?)",pa![id,started]);
+        assert!(attempt > 0);
+        let f = json!({"title":"accepted candidate"});
+        for fault in [
+            "create trigger fault before update on jobs begin select raise(ignore); end",
+            "create trigger fault before update on fix_attempts begin select raise(ignore); end",
+            "create trigger fault after update on jobs begin update fix_attempts set outcome='running' where job=new.id; end",
+            "create trigger fault after update on jobs begin update rp set on_=0 where full='o/r'; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(finish_staged_acceptance(&db,&mut job,attempt,started,&f).is_err());
+            assert_eq!(job.d,original);
+            assert_eq!(db.jg(id).unwrap().d,original);
+            assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is null and outcome='running'",pa![attempt]),1);
+            assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
+            db.run("drop trigger fault",pa![]);
+        }
+        assert!(finish_staged_acceptance(&db,&mut job,attempt,started+1,&f).is_err());
+        db.ks(&format!("kill:{id}"),&json!(true));
+        assert!(finish_staged_acceptance(&db,&mut job,attempt,started,&f).is_err());
+        db.kd(&format!("kill:{id}"));
+        finish_staged_acceptance(&db,&mut job,attempt,started,&f).unwrap();
+        assert_eq!(db.jg(id).unwrap().d,job.d);
+        assert_eq!(job.d["f"],f);
+        assert!(job.d["staged_red"].is_null() && job.d["staged_green"].is_null());
+        assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is not null and outcome='accepted'",pa![attempt]),1);
+        assert!(finish_staged_acceptance(&db,&mut job,attempt,started,&f).is_err());
+    }
+
+    #[test]
     fn red_precommit_requires_exact_persistence_and_current_authorization() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);

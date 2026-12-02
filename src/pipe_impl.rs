@@ -3406,6 +3406,59 @@ fn fix_attempt_finish_active(a: &Ax, j: &Job, outcome: &str, gate: &str) {
     }
 }
 
+// The accepted attempt and its durable candidate must agree. Neither may be
+// published on its own, and an unsuccessful transaction must preserve RED/GREEN.
+fn finish_staged_acceptance(db: &crate::db::Db, j: &mut Job, attempt_id: i64, started: i64, f: &Value) -> rusqlite::Result<()> {
+    let invalid = || rusqlite::Error::InvalidQuery;
+    let red = j.s("base");
+    let test = j.d["staged_red"]["test_commit"].as_str().unwrap_or("");
+    let head = j.d["proof"]["fix_commit"].as_str().unwrap_or("");
+    if j.kind != "fix" || attempt_id <= 0 || started <= 0 || !f.is_object()
+        || !crate::db::valid_git_sha(&red) || !crate::db::valid_git_sha(test) || !crate::db::valid_git_sha(head)
+        || j.d["proof"]["test_commit"] != test || j.d["proof"]["b_exit"] != 0
+        || j.d["last_review"]["verdict"]["ok"] != true
+        || (!j.d["staged_green"].is_null() && j.d["staged_green"]["commit"] != head)
+        || !j.d["staged_discard"].is_null() {
+        return Err(invalid());
+    }
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let allowed = || -> rusqlite::Result<bool> {
+        let cancelled: String = tx.query_row("select coalesce((select v from kv where k=?),'false')", [format!("kill:{}",j.id)], |row| row.get(0))?;
+        let active: bool = tx.query_row("select exists(select 1 from rp where full=? and on_=1)", [&j.repo], |row| row.get(0))?;
+        Ok(active && !serde_json::from_str::<bool>(&cancelled).map_err(|_| invalid())?)
+    };
+    let raw: String = tx.query_row("select d from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='review'",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0], |row| row.get(0))?;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let at = now();
+    let active_attempts: i64 = tx.query_row("select count(*) from fix_attempts where job=? and finished is null", [j.id], |row| row.get(0))?;
+    if data != j.d || at < started || active_attempts != 1 || !allowed()? {
+        return Err(invalid());
+    }
+    let mut next = j.clone();
+    drop_checkpoints(&mut next);
+    next.d["f"] = f.clone();
+    let expected = next.d.to_string();
+    if tx.execute("update fix_attempts set finished=?,elapsed_ms=?,outcome='accepted',gate='' where id=? and job=? and started=? and finished is null and outcome='running'",
+        rusqlite::params![at,at-started,attempt_id,j.id,started])? != 1
+        || tx.execute("update jobs set d=?,t1=? where id=? and repo=? and st='review' and d=?",
+            rusqlite::params![expected,at,j.id,j.repo,raw])? != 1 {
+        return Err(invalid());
+    }
+    let exact: bool = tx.query_row("select exists(select 1 from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='review' and d=? and t1=?)",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0,expected,at], |row| row.get(0))?;
+    let receipt: bool = tx.query_row("select exists(select 1 from fix_attempts where id=? and job=? and started=? and finished=? and elapsed_ms=? and outcome='accepted' and gate='')",
+        rusqlite::params![attempt_id,j.id,started,at,at-started], |row| row.get(0))?;
+    if !exact || !receipt || !allowed()? {
+        return Err(invalid());
+    }
+    tx.commit()?;
+    j.d = next.d;
+    crate::app::chg();
+    Ok(())
+}
+
 async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
     kill(a, j)?;
     if staged_conflict(a, j) {
@@ -3644,12 +3697,17 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             }
             continue;
         }
-        if st {
-            drop_checkpoints(j);
+        if st && j.kind == "fix" {
+            finish_staged_acceptance(&a.db, j, attempt_id, attempt_started, &f)
+                .map_err(|error| X::Defer(format!("staged acceptance persistence failed: {error}")))?;
+        } else {
+            if st {
+                drop_checkpoints(j);
+            }
+            fix_attempt_finish(a, attempt_id, attempt_started, "accepted", "");
+            j.d["f"] = f.clone();
+            a.db.jd(j);
         }
-        fix_attempt_finish(a, attempt_id, attempt_started, "accepted", "");
-        j.d["f"] = f.clone();
-        a.db.jd(j);
         return Ok(f);
     }
     a.st("fixer", "idle", None, "sad");
