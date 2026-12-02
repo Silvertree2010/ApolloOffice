@@ -839,13 +839,6 @@ impl Db {
         }
     }
 
-    pub fn ch(&self, s: &str, p: P) -> usize {
-        let c = self.0.lock().unwrap();
-        crate::app::chg();
-        c.execute(s, params_from_iter(p.iter().map(|x| x.as_ref())))
-            .unwrap_or(0)
-    }
-
     /// Persist the observation and its cursor invalidation before the Watcher
     /// emits events or admits work. The current row may have newer unrelated
     /// metadata, but it must still describe the previously observed target.

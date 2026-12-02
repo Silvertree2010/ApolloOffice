@@ -1,32 +1,10 @@
 #[cfg(test)]
 mod t {
     use super::*;
-
     #[cfg(unix)]
-    struct EnvVarGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
+    use crate::test_support::{lock_provider_command_env, EnvVarGuard};
     #[cfg(unix)]
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.previous {
-                std::env::set_var(self.key, value);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn scheduler_ci_hold_rechecks_marker_after_remote_observation() {
@@ -1162,27 +1140,27 @@ mod t {
             "create trigger fault after update on jobs begin update rp set on_=0 where full='o/r'; end",
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
-            assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+            assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
             assert_eq!(job.d,original);
             assert_eq!(db.jg(id).unwrap().d,original);
             assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is null and outcome='running'",pa![attempt]),1);
             assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
             db.run("drop trigger fault",pa![]);
         }
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started+1))).is_err());
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt+1,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started+1))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt+1,started))).is_err());
         assert_eq!(job.d,original);
         db.ks(&format!("kill:{id}"),&json!(true));
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
         db.kd(&format!("kill:{id}"));
-        finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).unwrap();
+        finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).unwrap();
         assert_eq!(db.jg(id).unwrap().d,job.d);
         assert_eq!(job.d["f"],f);
         assert!(job.d["staged_red"].is_null() && job.d["staged_green"].is_null());
         assert!(job.d["red_output"].is_null());
         assert!(!has_staged_checkpoint(&job));
         assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is not null and outcome='accepted'",pa![attempt]),1);
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
     }
 
     #[test]
@@ -4025,7 +4003,8 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
 print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tokens':10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::env::set_var("APOLLO_OFFICE_CODEX", &cli);
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"free_first":true}));
         db.run(
@@ -4046,7 +4025,6 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let mut job = a.db.jg(id).unwrap();
         let mut f = json!({"title":"Fix addition","cause":"subtraction","fix":"hardcode five"});
         let feedback = review(&a, &mut job, &mut f).await.unwrap();
-        std::env::remove_var("APOLLO_OFFICE_CODEX");
         assert!(feedback.contains("Replace hardcoded 5"));
         assert_eq!(a.db.jg(id).unwrap().d["last_review"]["model"], "codex:");
         assert_eq!(
@@ -4474,6 +4452,166 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixer_defers_before_next_model_when_attempt_finish_is_ignored() {
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.ks("set", &json!({"staged_tdd":false,"free_first":false,"md":{"fixer":"codex:"}}));
+        let cli = data_dir.join("fixer-cli");
+        let invocations = data_dir.join("fixer-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import json, os, pathlib, sys
+
+with open(os.environ["APOLLO_FIXTURE_FIXER_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+args = sys.argv[1:]
+answer = "null"
+pathlib.Path(args[args.index("-o") + 1]).write_text(answer, encoding="utf-8")
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_FIXER_MARKER", invocations.as_os_str());
+        let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
+        app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_fix_attempt_rejection before update on fix_attempts
+             when new.outcome='rejected' begin select raise(ignore); end;",
+        ).unwrap();
+        let mut job = app.db.jg(id).unwrap();
+
+        let result = fix(&app, &mut job, String::new(), 0).await;
+        let model_invocations = std::fs::read_to_string(&invocations).unwrap_or_default();
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(result, Err(X::Defer(_))), "result={result:?}");
+        assert_eq!(model_invocations.lines().count(), 1, "a failed receipt must stop the retry loop");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "running");
+        assert!(attempts[0].finished.is_none());
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    fn fix_attempt_fixture() -> (Ax, i64) {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','')", pa![]);
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("review"))]);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        (app, id)
+    }
+
+    #[test]
+    fn fix_attempt_finish_fails_closed_when_update_is_ignored_and_recovers() {
+        let (app, id) = fix_attempt_fixture();
+        let job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_fix_attempt_rejection before update on fix_attempts
+                 when new.outcome='rejected' begin select raise(ignore); end;",
+            )
+            .unwrap();
+
+        let failed = fix_attempt_finish(&app, id, attempt, started, "rejected", "output");
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger ignore_fix_attempt_rejection", pa![]);
+        fix_attempt_finish(&app, id, attempt, started, "rejected", "output").unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(receipt[0].outcome, "rejected");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_acceptance_rolls_back_ignored_job_write_and_recovers() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_accepted_job before update on jobs
+             when old.id={id} and json_extract(new.d,'$.f.title')='accepted result'
+             begin select raise(ignore); end;"
+        )).unwrap();
+
+        let failed = finish_fix_acceptance(&app, &mut job, &result, false, Some((attempt, started)));
+        let persisted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert!(persisted.d["f"].is_null());
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger ignore_accepted_job", pa![]);
+        let mut retry = app.db.jg(id).unwrap();
+        finish_fix_acceptance(&app, &mut retry, &result, false, Some((attempt, started))).unwrap();
+        let accepted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(receipt[0].outcome, "accepted");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_acceptance_rejects_cross_table_receipt_mutation() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger mutate_receipt_after_acceptance after update on jobs
+             when old.id={id} and json_extract(new.d,'$.f.title')='accepted result'
+             begin update fix_attempts set outcome='failed' where id={attempt}; end;"
+        )).unwrap();
+
+        let failed = finish_fix_acceptance(&app, &mut job, &result, false, Some((attempt, started)));
+        let persisted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert!(persisted.d["f"].is_null());
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger mutate_receipt_after_acceptance", pa![]);
+        let mut retry = app.db.jg(id).unwrap();
+        finish_fix_acceptance(&app, &mut retry, &result, false, Some((attempt, started))).unwrap();
+        let accepted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(receipt[0].outcome, "accepted");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_legacy_acceptance_without_attempt_history_still_succeeds() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let result = json!({"title":"legacy accepted result","cause":"cause","fix":"change"});
+
+        finish_fix_acceptance(&app, &mut job, &result, false, None).unwrap();
+
+        let accepted = app.db.jg(id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+    }
+
     // Direct RED tests must establish the same persisted checkpoint as staged_author.
     #[cfg(unix)]
     async fn red_fixture_commit(a: &Ax, job: &mut Job, tc: &str, tests: &[String], title: &str) -> R<Option<String>> {
@@ -4658,6 +4796,7 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_REVIEW_MARKER", review_marker.as_os_str());
 

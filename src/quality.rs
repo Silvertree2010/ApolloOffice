@@ -351,8 +351,11 @@ mod tests {
         for p in [&cc, &cx] {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        std::env::set_var("APOLLO_OFFICE_CLAUDE", &cc);
-        std::env::set_var("APOLLO_OFFICE_CODEX", &cx);
+        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
+        let _claude_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", cc.as_os_str());
+        let _codex_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", cx.as_os_str());
         let db = crate::db::Db::mem();
         db.ks(
             "set",
@@ -376,8 +379,6 @@ mod tests {
         let mut job = a.db.jg(id).unwrap();
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&a, &mut job)).await;
-        std::env::remove_var("APOLLO_OFFICE_CLAUDE");
-        std::env::remove_var("APOLLO_OFFICE_CODEX");
         result.expect("acceptance planner must complete").unwrap();
         assert_eq!(job.d["acceptance"]["designer"], "codex:");
         assert_eq!(job.d["acceptance"]["baseline_valid"], true);

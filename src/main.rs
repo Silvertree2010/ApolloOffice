@@ -25,6 +25,8 @@ mod steward_close;
 mod steward_merge;
 mod steward_repair;
 mod sys;
+#[cfg(all(test, unix))]
+mod test_support;
 mod upd;
 mod vault;
 mod web;
