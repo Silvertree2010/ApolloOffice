@@ -498,7 +498,7 @@ pub fn hbid(a: &App, h: &str) -> String {
         .unwrap_or_else(|| "/work".into())
 }
 
-pub const PRE: &str = "ulimit -n 10240 2>/dev/null; export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:$HOME/go/bin:/usr/local/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" CARGO_TERM_COLOR=never NO_COLOR=1 CI=1 GIT_TERMINAL_PROMPT=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_BENCH_LTO=off; to() { s=$1; shift; if command -v timeout >/dev/null 2>&1 && timeout --version 2>/dev/null | head -n 1 | grep -q 'coreutils'; then timeout -k 10 \"$s\" \"$@\"; else \"$@\"; fi; }\n";
+pub const PRE: &str = "ulimit -n 10240 2>/dev/null; export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:$HOME/go/bin:/usr/local/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" CARGO_TERM_COLOR=never NO_COLOR=1 CI=1 GIT_TERMINAL_PROMPT=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_BENCH_LTO=off; _ao_has_gnu_timeout() { local version; command -v timeout >/dev/null 2>&1 && version=$(timeout --version 2>/dev/null) && [[ ${version%%$'\\n'*} == *coreutils* ]]; }; to() { s=$1; shift; if _ao_has_gnu_timeout; then timeout -k 10 \"$s\" \"$@\"; else \"$@\"; fi; }\n";
 
 // Only the inner worker shell activates fnm; the outer npm cleanup trap is independent.
 const NODE_PRE: &str = r#"if [ "${APOLLO_OFFICE_FNM:-}" = 1 ] && command -v fnm >/dev/null 2>&1; then
@@ -642,7 +642,7 @@ async fn hxo(
     let boundary = format!("APOLLO_JOB_{}", hex::encode(rand::random::<[u8; 16]>()));
     let inner = if h.dk { "" } else { "exec " };
     let body = format!(
-        "if command -v timeout >/dev/null 2>&1 && timeout --version 2>/dev/null | head -n 1 | grep -q 'coreutils'; then {inner}timeout -k 5 {t}s bash -s; else {inner}bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n"
+        "if _ao_has_gnu_timeout; then {inner}timeout -k 5 {t}s bash -s; else {inner}bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n"
     );
     // Separate npm exec/npx installations for each command. Only content-
     // addressed downloads are shared; the wrapper removes its private cache.
@@ -1754,6 +1754,45 @@ mod t {
         .await;
         assert!(r.e.len() <= MAXO && r.e.ends_with('€'));
     }
+    #[tokio::test]
+    async fn timeout_probe_uses_builtins_and_preserves_fallback() {
+        let script = r#"
+timeout() {
+    if [ "$1" = --version ]; then printf '%s\n' "$probe_version"; return "$probe_status"; fi
+    printf 'wrapped:%s\n' "$*"
+    return 124
+}
+head() { return 99; }
+grep() { return 99; }
+probe_version='timeout (GNU coreutils) 9.0'
+probe_status=0
+_ao_has_gnu_timeout || exit 11
+to 3 printf unexpected
+[ "$?" = 124 ] || exit 12
+probe_version=$'BusyBox\ncoreutils'
+if _ao_has_gnu_timeout; then exit 13; fi
+to 3 printf 'fallback\n' || exit 14
+probe_version='timeout (GNU coreutils) 9.0'
+probe_status=1
+if _ao_has_gnu_timeout; then exit 15; fi
+to 3 printf 'failed-probe-fallback\n' || exit 16
+"#;
+        let r = run(
+            &bash(),
+            &["-c".into(), format!("{PRE}{script}")],
+            Rq {
+                t: 10,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(r.c, 0, "{}", r.all());
+        assert_eq!(
+            r.o,
+            "wrapped:-k 10 3 printf unexpected\nfallback\nfailed-probe-fallback\n"
+        );
+    }
+
     #[tokio::test]
     async fn pilot_streams_large_scripts_without_exec_argument_limits() {
         let db = crate::db::Db::mem();
