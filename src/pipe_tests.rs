@@ -4370,6 +4370,110 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         (a, id, dd, repo)
     }
 
+    #[test]
+    fn fix_attempt_start_rolls_back_interrupted_rows_when_insert_is_ignored() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let old_started = crate::db::now() - 1_000;
+        let old_attempt = db.run(
+            "insert into fix_attempts(job,attempt,model,started) values(?,1,'codex:',?)",
+            pa![id, old_started],
+        );
+        assert!(old_attempt > 0);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_fix_attempt_insert before insert on fix_attempts
+             begin select raise(ignore); end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &job, 2, "codex:").is_err());
+
+        let persisted: (Option<i64>, Option<i64>, String, String) = app.db.0.lock().unwrap().query_row(
+            "select finished,elapsed_ms,outcome,gate from fix_attempts where id=?",
+            [old_attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(persisted, (None, None, "running".into(), "".into()));
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 1);
+
+        app.db.run("drop trigger ignore_fix_attempt_insert", pa![]);
+        let (new_attempt, new_started) = fix_attempt_start(&app, &job, 2, "codex:").unwrap();
+        assert!(new_attempt > old_attempt && new_started > 0);
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].outcome, "interrupted");
+        assert_eq!(attempts[1].outcome, "running");
+    }
+
+    #[test]
+    fn fix_attempt_start_rolls_back_trigger_mutation() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_fix_attempt_receipt after insert on fix_attempts
+             begin update fix_attempts set outcome='failed' where id=new.id; end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &job, 1, "codex:").is_err());
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+    }
+
+    #[test]
+    fn fix_attempt_start_returns_database_error_when_ledger_is_unavailable() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let job = app.db.jg(id).unwrap();
+        app.db.0.lock().unwrap().execute_batch("drop table fix_attempts").unwrap();
+
+        assert!(fix_attempt_start(&app, &job, 1, "codex:").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixer_does_not_dispatch_model_when_attempt_receipt_is_ignored() {
+        let (app, id, data_dir, _) = staged_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        app.sim.lock().unwrap().push_back(json!({
+            "title": "Repair addition",
+            "cause": "addition subtracts",
+            "fix": "add the operands"
+        }));
+        app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_fix_attempt_insert before insert on fix_attempts
+             begin select raise(ignore); end;",
+        ).unwrap();
+
+        let result = fix(&app, &mut job, String::new(), 0).await;
+        let remaining_simulated_responses = app.sim.lock().unwrap().len();
+
+        assert!(
+            matches!(&result, Err(X::Defer(message)) if message.contains("attempt reservation failed")),
+            "result={result:?}"
+        );
+        assert_eq!(remaining_simulated_responses, 1, "Fixer must not be invoked before its attempt receipt is durable");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
     // Direct RED tests must establish the same persisted checkpoint as staged_author.
     #[cfg(unix)]
     async fn red_fixture_commit(a: &Ax, job: &mut Job, tc: &str, tests: &[String], title: &str) -> R<Option<String>> {
@@ -4521,7 +4625,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         a.db.jd(&job);
         a.db.jset(id, &[("st", json!("review"))]);
 
-        let (attempt, started) = fix_attempt_start(&a, &job, 1, "codex:");
+        let (attempt, started) = fix_attempt_start(&a, &job, 1, "codex:").unwrap();
         assert!(attempt > 0 && started > 0);
         a.db.0.lock().unwrap().execute_batch(
             &format!("create trigger fixture_acceptance_failure before update on jobs when old.id={id} begin select raise(ignore); end"),
