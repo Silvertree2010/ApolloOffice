@@ -4524,7 +4524,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let delay = deferred_delay(&mut deferred, false, false, false);
         assert_eq!(deferred.d["deferred_checkpoint"], "verified");
         a.db.defer_host_retry(&observed, &deferred, now().saturating_add(delay), "fixture acceptance write failure").unwrap();
-        a.db.ks("set", &json!({"staged_tdd":false}));
+        a.db.ks("set", &json!({"staged_tdd":false,"md":{"reviewer":"codex:gpt-5.6-terra"}}));
 
         let cli = dd.join("review-cli");
         let review_marker = dd.join("review-invocations");
