@@ -3394,13 +3394,24 @@ fn fix_attempt_rows(
     rows.collect()
 }
 
-fn fix_attempt_start(a: &Ax, j: &Job, ordinal: u64, md: &str) -> rusqlite::Result<(i64, i64)> {
+// Persist phase admission with its attempt receipt before any Fixer provider call.
+fn fix_attempt_start(a: &Ax, j: &mut Job, ordinal: u64, md: &str) -> rusqlite::Result<(i64, i64)> {
     let started = crate::db::now();
-    if started <= 0 {
+    if started <= 0 || j.id <= 0 || j.t0 <= 0 || !matches!(j.kind.as_str(), "fix" | "review") {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut connection = a.db.0.lock().unwrap();
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (previous_t1, raw_data): (i64, String) = tx.query_row(
+        "select t1,d from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and pr is ?8 and t0=?9
+         and ((kind='fix' and st in ('repro','fix','ci','review')) or (kind='review' and st in ('ready','fix','ci','review'))) ",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let durable_data: Value = serde_json::from_str(&raw_data).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if durable_data != j.d {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let before = fix_attempt_rows(&tx, j.id)?;
     let interrupted = before
         .iter()
@@ -3410,6 +3421,24 @@ fn fix_attempt_start(a: &Ax, j: &Job, ordinal: u64, md: &str) -> rusqlite::Resul
         .iter()
         .any(|attempt| attempt.finished.is_none() && (attempt.started <= 0 || attempt.started > started))
     {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let updated_t1 = previous_t1.max(started);
+    if tx.execute(
+        "update jobs set st='fix',t1=?1 where id=?2 and repo=?3 and num=?4 and kind=?5 and title=?6 and url=?7 and why=?8 and d=?9 and pr is ?10 and t0=?11 and t1=?12
+         and ((kind='fix' and st in ('repro','fix','ci','review')) or (kind='review' and st in ('ready','fix','ci','review'))) ",
+        rusqlite::params![updated_t1,j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,raw_data,j.pr,j.t0,previous_t1],
+    )? != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let job_persisted = |tx: &rusqlite::Transaction<'_>| {
+        tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and d=?8 and pr is ?9 and t0=?10 and st='fix' and t1=?11)",
+            rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,raw_data,j.pr,j.t0,updated_t1],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if !job_persisted(&tx)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let changed = tx.execute(
@@ -3462,10 +3491,12 @@ fn fix_attempt_start(a: &Ax, j: &Job, ordinal: u64, md: &str) -> rusqlite::Resul
         gate: String::new(),
     });
     expected.sort_by_key(|row| row.id);
-    if fix_attempt_rows(&tx, j.id)? != expected {
+    if fix_attempt_rows(&tx, j.id)? != expected || !job_persisted(&tx)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
+    j.st = "fix".into();
+    crate::app::chg();
     Ok((id, started))
 }
 
@@ -3739,21 +3770,6 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
         && primary != complex_model;
     for k in k0..rounds {
         kill(a, j)?;
-        a.db.jset(j.id, &[("st", json!("fix"))]);
-        a.st("fixer", "work", Some(j.id), "");
-        a.say(
-            "fixer",
-            &format!(
-                "{}fixing {}",
-                if k > 0 {
-                    format!("round {}: ", k + 1)
-                } else {
-                    String::new()
-                },
-                j.tag()
-            ),
-            Some(j.id),
-        );
         let c = cx(a, j);
         let md = if st {
             match staged_fallback(a, j) {
@@ -3786,6 +3802,20 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             eprintln!("Fixer attempt reservation failed for job {}: {error}", j.id);
             X::Defer("Fixer attempt reservation failed; work deferred".into())
         })?;
+        a.st("fixer", "work", Some(j.id), "");
+        a.say(
+            "fixer",
+            &format!(
+                "{}fixing {}",
+                if k > 0 {
+                    format!("round {}: ", k + 1)
+                } else {
+                    String::new()
+                },
+                j.tag()
+            ),
+            Some(j.id),
+        );
         crate::routing::event(a, Some(j.id), "fixer", k as usize, &md, &fb);
         let js = if st {
             match staged_author(a, j, &mut fb, &md).await {
