@@ -675,6 +675,37 @@ fn eligible_creation(pr: &Value, since: i64) -> Option<i64> {
     (since > 0 && created >= since).then_some(created)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestSnapshot {
+    status: String,
+    requested_at: i64,
+    activation: i64,
+    comment_id: Option<i64>,
+    error: Option<String>,
+}
+
+fn request_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    repo: &str,
+    number: i64,
+    head: &str,
+) -> rusqlite::Result<Option<RequestSnapshot>> {
+    tx.query_row(
+        "select status,requested_at,activation,comment_id,error from coderabbit_requests where repo=?1 and number=?2 and head=?3",
+        rusqlite::params![repo, number, head],
+        |row| {
+            Ok(RequestSnapshot {
+                status: row.get(0)?,
+                requested_at: row.get(1)?,
+                activation: row.get(2)?,
+                comment_id: row.get(3)?,
+                error: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+}
+
 fn reserve_request(
     db: &crate::db::Db,
     repo: &str,
@@ -712,12 +743,26 @@ fn reserve_request(
         tx.commit()?;
         return Ok(false);
     }
+    let requested_at = crate::db::now();
     let changed = tx.execute(
         "insert into coderabbit_requests(repo,number,head,status,requested_at,activation) select full,?,?,'sending',?,coderabbit_epoch from rp where full=? and on_=1 and coderabbit_review=1 and coderabbit_free_confirmed=1 on conflict(repo,number,head) do update set status='sending',requested_at=excluded.requested_at,activation=excluded.activation,comment_id=null,error='' where coderabbit_requests.status='cancelled'",
-        rusqlite::params![number, head, crate::db::now(), repo],
+        rusqlite::params![number, head, requested_at, repo],
     )?;
+    if changed != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let expected = RequestSnapshot {
+        status: "sending".into(),
+        requested_at,
+        activation: activation.0,
+        comment_id: None,
+        error: Some(String::new()),
+    };
+    if request_snapshot(&tx, repo, number, head)?.as_ref() != Some(&expected) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
-    Ok(changed == 1)
+    Ok(true)
 }
 
 pub(crate) fn request_is_current(db: &crate::db::Db, repo: &str, number: i64, head: &str) -> bool {
@@ -736,15 +781,105 @@ pub(crate) fn finish_request(
     comment_id: Option<i64>,
     error: &str,
 ) -> rusqlite::Result<bool> {
-    if !matches!(status, "sent" | "uncertain" | "cancelled") {
+    if !matches!(status, "sent" | "uncertain" | "cancelled")
+        || (status == "sent" && !comment_id.is_some_and(|id| id > 0))
+        || (status != "sent" && comment_id.is_some())
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    let c = db.0.lock().unwrap();
-    let changed = c.execute(
+    let error = crate::sh::head(error, 240);
+    let now = crate::db::now();
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(before) = request_snapshot(&tx, repo, number, head)? else {
+        return Ok(false);
+    };
+    if before.status != "sending" {
+        let already_persisted = before.status == status
+            && before.comment_id == comment_id
+            && before.error.as_deref() == Some(error.as_str());
+        return if already_persisted {
+            tx.commit()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        };
+    }
+
+    let requested_at = if status == "cancelled" {
+        now
+    } else {
+        before.requested_at
+    };
+    let expected = RequestSnapshot {
+        status: status.to_string(),
+        requested_at,
+        activation: before.activation,
+        comment_id,
+        error: Some(error.clone()),
+    };
+    let changed = tx.execute(
         "update coderabbit_requests set status=?1,comment_id=?2,error=?3,requested_at=case when ?1='cancelled' then ?7 else requested_at end where repo=?4 and number=?5 and head=?6 and status='sending'",
-        rusqlite::params![status, comment_id, crate::sh::head(error, 240), repo, number, head, crate::db::now()],
+        rusqlite::params![status, comment_id, error, repo, number, head, now],
     )?;
-    Ok(changed == 1)
+    if changed != 1 || request_snapshot(&tx, repo, number, head)?.as_ref() != Some(&expected) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+fn finish_request_logged(
+    db: &crate::db::Db,
+    repo: &str,
+    number: i64,
+    head: &str,
+    status: &str,
+    comment_id: Option<i64>,
+    error: &str,
+) -> bool {
+    match finish_request(db, repo, number, head, status, comment_id, error) {
+        Ok(true) => true,
+        Ok(false) => {
+            eprintln!("CodeRabbit request transition not applied for {repo}#{number} ({status})");
+            false
+        }
+        Err(error) => {
+            eprintln!(
+                "could not persist CodeRabbit request for {repo}#{number} ({status}): {error}"
+            );
+            false
+        }
+    }
+}
+
+fn announce_confirmed_review_request(
+    a: &crate::app::Ax,
+    repo: &str,
+    number: i64,
+    head: &str,
+    comment_id: i64,
+) -> bool {
+    if finish_request_logged(&a.db, repo, number, head, "sent", Some(comment_id), "") {
+        a.say(
+            "watcher",
+            &format!(
+                "{repo}#{number}: foi pedido ao CodeRabbit um review OSS no HEAD {}",
+                crate::sh::head(head, 10)
+            ),
+            None,
+        );
+        true
+    } else {
+        a.say(
+            "watcher",
+            &format!(
+                "{repo}#{number}: GitHub confirmou o pedido CodeRabbit, mas o registo local não ficou confirmado; verifique antes de repetir"
+            ),
+            None,
+        );
+        false
+    }
 }
 
 pub(crate) fn request_history(db: &crate::db::Db, repo: &str, number: i64) -> Value {
@@ -1202,11 +1337,18 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
 
             _ => continue,
         }
-        if !reserve_request(&a.db, repo, number, head, activation, created).unwrap_or(false) {
-            continue;
+        match reserve_request(&a.db, repo, number, head, activation, created) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                eprintln!(
+                    "could not reserve CodeRabbit review request for {repo}#{number}: {error}"
+                );
+                continue;
+            }
         }
         if !request_is_current(&a.db, repo, number, head) {
-            let _ = finish_request(
+            let _ = finish_request_logged(
                 &a.db,
                 repo,
                 number,
@@ -1220,7 +1362,7 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
         let fresh = match ghj(&["api", &path], 45).await {
             Ok(value) if own_public_pr(&value, repo, number, head, &me) => value,
             _ => {
-                let _ = finish_request(
+                let _ = finish_request_logged(
                     &a.db,
                     repo,
                     number,
@@ -1233,7 +1375,7 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
             }
         };
         if a.hold("watcher") || !request_is_current(&a.db, repo, number, head) {
-            let _ = finish_request(
+            let _ = finish_request_logged(
                 &a.db,
                 repo,
                 number,
@@ -1247,7 +1389,7 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
         let final_repository = match ghj(&["api", &format!("repos/{repo}")], 45).await {
             Ok(value) if public_repository(&value, repo) && value["id"] == repository_id => value,
             _ => {
-                let _ = finish_request(
+                let _ = finish_request_logged(
                     &a.db,
                     repo,
                     number,
@@ -1265,7 +1407,7 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
             || fresh["comments"] != detail["comments"]
             || eligible_creation(&fresh, activation.1) != Some(created)
         {
-            let _ = finish_request(
+            let _ = finish_request_logged(
                 &a.db,
                 repo,
                 number,
@@ -1277,7 +1419,7 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
             continue;
         }
         if a.hold("watcher") || !request_is_current(&a.db, repo, number, head) {
-            let _ = finish_request(
+            let _ = finish_request_logged(
                 &a.db,
                 repo,
                 number,
@@ -1304,16 +1446,24 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
                 && value["body"] == body
         });
         if let Some(value) = confirmed {
-            let id = value["id"].as_i64();
-            let _ = finish_request(&a.db, repo, number, head, "sent", id, "");
-            a.say(
-                "watcher",
-                &format!(
-                    "{repo}#{number}: foi pedido ao CodeRabbit um review OSS no HEAD {}",
-                    crate::sh::head(head, 10)
-                ),
-                None,
-            );
+            if let Some(comment_id) = value["id"].as_i64().filter(|id| *id > 0) {
+                announce_confirmed_review_request(a, repo, number, head, comment_id);
+            } else {
+                let _ = finish_request_logged(
+                    &a.db,
+                    repo,
+                    number,
+                    head,
+                    "uncertain",
+                    None,
+                    "GitHub confirmed the review command without a valid comment ID",
+                );
+                a.say(
+                    "watcher",
+                    &format!("{repo}#{number}: pedido CodeRabbit incerto; verifique o comentário no GitHub"),
+                    None,
+                );
+            }
         } else {
             // Reconcile an ambiguous API response once; never post a duplicate.
             let found = tokio::time::timeout(
@@ -1328,9 +1478,26 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
                     .find(|value| value["user"]["login"] == me && value["body"] == body)
             });
             if let Some(value) = found {
-                let _ = finish_request(&a.db, repo, number, head, "sent", value["id"].as_i64(), "");
+                if let Some(comment_id) = value["id"].as_i64().filter(|id| *id > 0) {
+                    announce_confirmed_review_request(a, repo, number, head, comment_id);
+                } else {
+                    let _ = finish_request_logged(
+                        &a.db,
+                        repo,
+                        number,
+                        head,
+                        "uncertain",
+                        None,
+                        "GitHub comment was observed without a valid comment ID",
+                    );
+                    a.say(
+                        "watcher",
+                        &format!("{repo}#{number}: pedido CodeRabbit incerto; verifique o comentário no GitHub"),
+                        None,
+                    );
+                }
             } else {
-                let _ = finish_request(
+                let _ = finish_request_logged(
                     &a.db,
                     repo,
                     number,
@@ -1811,6 +1978,202 @@ mod tests {
             )
             .unwrap();
         assert_eq!(active, ("sending".into(), 3, "prior error".into()));
+    }
+
+    #[test]
+    fn request_reservation_rejects_trigger_mutation_and_rolls_back() {
+        let db = crate::db::Db::mem();
+        let repo = "o/r";
+        db.0.lock().unwrap().execute(
+            "insert into rp(full,on_,coderabbit_review,coderabbit_free_confirmed,coderabbit_epoch,coderabbit_review_since) values(?,1,1,1,3,100)",
+            [repo],
+        ).unwrap();
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_request_reservation after insert on coderabbit_requests
+             begin update coderabbit_requests set requested_at=0 where repo=new.repo and number=new.number and head=new.head; end;",
+        ).unwrap();
+        let activation = request_activation(&db, repo).unwrap();
+
+        assert!(reserve_request(&db, repo, 67, HEAD, activation, activation.1).is_err());
+        let count: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "select count(*) from coderabbit_requests where repo=? and number=67 and head=?",
+                rusqlite::params![repo, HEAD],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn request_finalization_rejects_trigger_mutation_and_rolls_back() {
+        let db = crate::db::Db::mem();
+        let repo = "o/r";
+        db.0.lock().unwrap().execute(
+            "insert into rp(full,on_,coderabbit_review,coderabbit_free_confirmed,coderabbit_epoch,coderabbit_review_since) values(?,1,1,1,3,100)",
+            [repo],
+        ).unwrap();
+        let activation = request_activation(&db, repo).unwrap();
+        assert!(reserve_request(&db, repo, 67, HEAD, activation, activation.1).unwrap());
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_finalized_request after update of status on coderabbit_requests
+             when new.status='sent'
+             begin update coderabbit_requests set requested_at=0 where repo=new.repo and number=new.number and head=new.head; end;",
+        ).unwrap();
+
+        assert!(finish_request(&db, repo, 67, HEAD, "sent", Some(456), "").is_err());
+        let persisted: RequestSnapshot = db.0.lock().unwrap().query_row(
+            "select status,requested_at,activation,comment_id,error from coderabbit_requests where repo=? and number=67 and head=?",
+            rusqlite::params![repo, HEAD],
+            |row| Ok(RequestSnapshot {
+                status: row.get(0)?,
+                requested_at: row.get(1)?,
+                activation: row.get(2)?,
+                comment_id: row.get(3)?,
+                error: row.get(4)?,
+            }),
+        ).unwrap();
+        assert_eq!(persisted.status, "sending");
+        assert_eq!(persisted.activation, activation.0);
+        assert_eq!(persisted.comment_id, None);
+        assert_eq!(persisted.error.as_deref(), Some(""));
+        assert!(persisted.requested_at > 0);
+    }
+
+    #[test]
+    fn request_finalization_is_idempotent_for_exact_receipt() {
+        let db = crate::db::Db::mem();
+        let repo = "o/r";
+        db.0.lock().unwrap().execute(
+            "insert into rp(full,on_,coderabbit_review,coderabbit_free_confirmed,coderabbit_epoch,coderabbit_review_since) values(?,1,1,1,3,100)",
+            [repo],
+        ).unwrap();
+        let activation = request_activation(&db, repo).unwrap();
+        assert!(reserve_request(&db, repo, 67, HEAD, activation, activation.1).unwrap());
+
+        assert!(finish_request(&db, repo, 67, HEAD, "sent", Some(456), "").unwrap());
+        assert!(finish_request(&db, repo, 67, HEAD, "sent", Some(456), "").unwrap());
+        assert_eq!(request_history(&db, repo, 67)["latest"]["status"], "sent");
+    }
+
+    #[test]
+    fn confirmed_review_is_not_reported_success_when_local_write_fails() {
+        let db = crate::db::Db::mem();
+        seed_sending_request(&db, 67, HEAD, crate::db::now());
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_confirmed_request before update on coderabbit_requests
+             when old.status='sending' and new.status='sent'
+             begin select raise(ignore); end;",
+            )
+            .unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
+
+        assert!(!announce_confirmed_review_request(
+            &app, "o/r", 67, HEAD, 456
+        ));
+        let message = app.db.all(
+            "select m from ev where w='watcher' order by t desc limit 1",
+            crate::pa![],
+        );
+        assert!(message[0]["m"]
+            .as_str()
+            .unwrap()
+            .contains("registo local não ficou confirmado"));
+        assert!(!message[0]["m"]
+            .as_str()
+            .unwrap()
+            .contains("foi pedido ao CodeRabbit"));
+        assert_eq!(
+            request_history(&app.db, "o/r", 67)["latest"]["status"],
+            "sending"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_reviews_stops_before_github_when_recovery_fails() {
+        const CHILD_MODE: &str = "APOLLO_OFFICE_CODERABBIT_RECOVERY_CHILD";
+        const MARKER_ENV: &str = "APOLLO_OFFICE_GH_MARKER";
+        if std::env::var_os(CHILD_MODE).is_some() {
+            let db = crate::db::Db::mem();
+            db.0.lock().unwrap().execute(
+                "insert into rp(full,on_,coderabbit_review,coderabbit_free_confirmed) values('o/r',1,1,1)",
+                [],
+            ).unwrap();
+            seed_sending_request(&db, 67, HEAD, crate::db::now() - 120_001);
+            db.0.lock()
+                .unwrap()
+                .execute_batch(
+                    "create trigger ignore_interrupted_request before update on coderabbit_requests
+                 when old.status='sending'
+                 begin select raise(ignore); end;",
+                )
+                .unwrap();
+            let app = std::sync::Arc::new(crate::app::App::new(
+                db,
+                std::env::temp_dir(),
+                47300,
+                "apollo-office".into(),
+            ));
+            request_reviews(&app, "o/r", &[]).await;
+            let marker = std::env::var_os(MARKER_ENV).expect("marker path is set in child");
+            assert!(!std::path::Path::new(&marker).exists());
+            assert_eq!(
+                request_history(&app.db, "o/r", 67)["latest"]["status"],
+                "sending"
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        let temp = std::env::temp_dir().join(format!(
+            "apollo-coderabbit-recovery-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let github = temp.join("gh");
+        let marker = temp.join("gh-called");
+        std::fs::write(
+            &github,
+            "#!/bin/sh\nset -eu\nprintf called >> \"$APOLLO_OFFICE_GH_MARKER\"\nprintf '{}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&github, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("request_reviews_stops_before_github_when_recovery_fails")
+            .arg("--nocapture")
+            .env(CHILD_MODE, "1")
+            .env("APOLLO_OFFICE_GH", &github)
+            .env(MARKER_ENV, &marker)
+            .output()
+            .unwrap();
+        let output = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let ran_and_passed = child.status.success() && output.contains("1 passed");
+        let github_was_called = marker.exists();
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert!(
+            ran_and_passed,
+            "isolated caller test did not pass: {output}"
+        );
+        assert!(
+            !github_was_called,
+            "GitHub transport was invoked after recovery failed: {output}"
+        );
     }
 
     #[test]
