@@ -264,7 +264,9 @@ pub fn adaptive_fixer(
         .unwrap_or(candidates[0]);
     // History cannot influence these paths; avoid unnecessary SQLite reads.
     let history_scope = if !job.d.is_object()
-        || ["opt", "feat"].iter().any(|key| job.d.get(*key).is_some_and(|v| !v.is_boolean()))
+        || ["opt", "feat"]
+            .iter()
+            .any(|key| job.d.get(*key).is_some_and(|v| !v.is_boolean()))
         || (job.opt() && job.feat())
     {
         "unknown"
@@ -275,8 +277,11 @@ pub fn adaptive_fixer(
     } else {
         "repair"
     };
-    let history_evaluated = round == 0 && !complex && baseline == preferred
-        && candidates.len() > 1 && history_scope != "unknown";
+    let history_evaluated = round == 0
+        && !complex
+        && baseline == preferred
+        && candidates.len() > 1
+        && history_scope != "unknown";
     let rows = if history_evaluated {
         author_history(a, job, crate::db::now())
     } else {
@@ -967,8 +972,17 @@ mod adaptive_tests {
         for index in 0..5 {
             for model in ["codex:", "cc:sonnet"] {
                 let feature = add_job("o/r", json!({"feat":true}));
-                add_attempt(feature, model, at - 2000, at - 1000,
-                    if model == "codex:" || index == 0 { "accepted" } else { "rejected" });
+                add_attempt(
+                    feature,
+                    model,
+                    at - 2000,
+                    at - 1000,
+                    if model == "codex:" || index == 0 {
+                        "accepted"
+                    } else {
+                        "rejected"
+                    },
+                );
             }
         }
         for data in [
@@ -983,7 +997,14 @@ mod adaptive_tests {
         }
         let corrupt = add_job("o/r", json!({}));
         add_attempt(corrupt, "codex:", at - 2000, at - 1000, "accepted");
-        a.db.0.lock().unwrap().execute("update jobs set d=? where id=?", rusqlite::params!["{bad",corrupt]).unwrap();
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update jobs set d=? where id=?",
+                rusqlite::params!["{bad", corrupt],
+            )
+            .unwrap();
         let ambiguous = add_job("o/r", json!({}));
         add_attempt(ambiguous, "codex:", at - 2000, at - 1000, "accepted");
         add_attempt(ambiguous, "cc:sonnet", at - 2000, at - 1000, "accepted");
@@ -1017,7 +1038,9 @@ mod adaptive_tests {
         assert_eq!(decision["model"], "codex:");
         assert_eq!(decision["history_scope"], "optimization");
         let feature = a.db.jg(add_job("o/r", json!({"feat":true}))).unwrap();
-        let decision = adaptive_fixer(&a, &feature, "codex:", false, 0).unwrap().unwrap();
+        let decision = adaptive_fixer(&a, &feature, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(decision["history_scope"], "feature");
         assert_eq!(decision["model"], "codex:");
         assert_eq!(decision["samples"].as_array().unwrap().len(), 2);
@@ -1025,7 +1048,9 @@ mod adaptive_tests {
             assert_eq!(row["attempts"], 5);
         }
         let invalid = a.db.jg(add_job("o/r", json!({"opt":"true"}))).unwrap();
-        let decision = adaptive_fixer(&a, &invalid, "codex:", false, 0).unwrap().unwrap();
+        let decision = adaptive_fixer(&a, &invalid, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(decision["history_scope"], "unknown");
         assert_eq!(decision["history_evaluated"], false);
         assert_eq!(decision["samples"], json!([]));
