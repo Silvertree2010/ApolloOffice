@@ -3406,6 +3406,122 @@ fn fix_attempt_finish_active(a: &Ax, j: &Job, outcome: &str, gate: &str) {
     }
 }
 
+// The accepted attempt and its durable candidate must agree. Neither may be
+// published on its own, and an unsuccessful transaction must preserve RED/GREEN.
+fn finish_staged_acceptance(
+    db: &crate::db::Db,
+    j: &mut Job,
+    f: &Value,
+    expected_attempt: Option<(i64, i64)>,
+) -> rusqlite::Result<()> {
+    let invalid_at = |stage: &str| {
+        #[cfg(test)]
+        eprintln!("staged acceptance rejected at {stage}");
+        #[cfg(not(test))]
+        let _ = stage;
+        rusqlite::Error::InvalidQuery
+    };
+    let red = j.s("base");
+    let test = j.d["staged_red"]["test_commit"].as_str().unwrap_or("");
+    let head = j.d["proof"]["fix_commit"].as_str().unwrap_or("");
+    if j.kind != "fix" || !f.is_object()
+        || !crate::db::valid_git_sha(&red) || !crate::db::valid_git_sha(test) || !crate::db::valid_git_sha(head)
+        || j.d["proof"]["test_commit"] != test || j.d["proof"]["b_exit"] != 0
+        || j.d["last_review"]["verdict"]["ok"] != true
+        || (!j.d["staged_green"].is_null() && j.d["staged_green"]["commit"] != head)
+        || !j.d["staged_discard"].is_null() {
+        return Err(invalid_at("candidate metadata"));
+    }
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let allowed = || -> rusqlite::Result<bool> {
+        let cancelled: String = tx.query_row("select coalesce((select v from kv where k=?),'false')", [format!("kill:{}",j.id)], |row| row.get(0))?;
+        let active: bool = tx.query_row("select exists(select 1 from rp where full=? and on_=1)", [&j.repo], |row| row.get(0))?;
+        Ok(active && !serde_json::from_str::<bool>(&cancelled).map_err(|_| invalid_at("cancel flag"))?)
+    };
+    let raw: String = tx.query_row("select d from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='review'",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0], |row| row.get(0))?;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| invalid_at("durable JSON"))?;
+    let at = now();
+    let active_attempts: i64 = tx.query_row("select count(*) from fix_attempts where job=? and finished is null", [j.id], |row| row.get(0))?;
+    let (attempt_id, started): (i64, i64) = tx.query_row(
+        "select id,started from fix_attempts where job=? and finished is null and outcome='running' order by attempt desc limit 1",
+        [j.id], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if data != j.d {
+        return Err(invalid_at("durable snapshot"));
+    }
+    if attempt_id <= 0 || started <= 0 || at < started {
+        return Err(invalid_at("active attempt identity or time"));
+    }
+    if active_attempts != 1 {
+        return Err(invalid_at("active attempt count"));
+    }
+    if expected_attempt.is_some_and(|expected| expected != (attempt_id, started)) {
+        return Err(invalid_at("observed attempt identity"));
+    }
+    if !allowed()? {
+        return Err(invalid_at("initial authorization"));
+    }
+    let mut next = j.clone();
+    drop_checkpoints(&mut next);
+    next.d.as_object_mut().unwrap().remove("red_output");
+    next.d["f"] = f.clone();
+    let expected = next.d.to_string();
+    if tx.execute("update fix_attempts set finished=?,elapsed_ms=?,outcome='accepted',gate='' where id=? and job=? and started=? and finished is null and outcome='running'",
+        rusqlite::params![at,at-started,attempt_id,j.id,started])? != 1 {
+        return Err(invalid_at("attempt receipt update"));
+    }
+    if tx.execute("update jobs set d=?,t1=? where id=? and repo=? and st='review' and d=?",
+        rusqlite::params![expected,at,j.id,j.repo,raw])? != 1 {
+        return Err(invalid_at("job result update"));
+    }
+    let exact: bool = tx.query_row("select exists(select 1 from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='review' and d=? and t1=?)",
+        rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0,expected,at], |row| row.get(0))?;
+    if !exact {
+        return Err(invalid_at("job result readback"));
+    }
+    let receipt: bool = tx.query_row("select exists(select 1 from fix_attempts where id=? and job=? and started=? and finished=? and elapsed_ms=? and outcome='accepted' and gate='')",
+        rusqlite::params![attempt_id,j.id,started,at,at-started], |row| row.get(0))?;
+    if !receipt {
+        return Err(invalid_at("attempt receipt readback"));
+    }
+    if !allowed()? {
+        return Err(invalid_at("final authorization"));
+    }
+    tx.commit()?;
+    j.d = next.d;
+    crate::app::chg();
+    Ok(())
+}
+
+fn has_staged_checkpoint(j: &Job) -> bool {
+    ["staged_red", "staged_green", "staged_discard", "red_output"]
+        .iter()
+        .any(|key| !j.d[*key].is_null())
+}
+
+fn finish_fix_acceptance(
+    a: &Ax,
+    j: &mut Job,
+    f: &Value,
+    staged: bool,
+    expected_attempt: Option<(i64, i64)>,
+) -> R<()> {
+    if staged {
+        return finish_staged_acceptance(&a.db, j, f, expected_attempt)
+            .map_err(|error| X::Defer(format!("staged acceptance persistence failed: {error}")));
+    }
+    if let Some((id, started)) = expected_attempt {
+        fix_attempt_finish(a, id, started, "accepted", "");
+    } else {
+        fix_attempt_finish_active(a, j, "accepted", "");
+    }
+    j.d["f"] = f.clone();
+    a.db.jd(j);
+    Ok(())
+}
+
 async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
     kill(a, j)?;
     if staged_conflict(a, j) {
@@ -3644,12 +3760,17 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             }
             continue;
         }
-        if st {
+        if st && j.kind != "fix" {
             drop_checkpoints(j);
         }
-        fix_attempt_finish(a, attempt_id, attempt_started, "accepted", "");
-        j.d["f"] = f.clone();
-        a.db.jd(j);
+        let staged_acceptance = j.kind == "fix" && (st || has_staged_checkpoint(j));
+        finish_fix_acceptance(
+            a,
+            j,
+            &f,
+            staged_acceptance,
+            Some((attempt_id, attempt_started)),
+        )?;
         return Ok(f);
     }
     a.st("fixer", "idle", None, "sad");
@@ -5322,9 +5443,8 @@ async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
     if !fb.is_empty() {
         return fix(a, j, fb, k + 1).await;
     }
-    fix_attempt_finish_active(a, j, "accepted", "");
-    j.d["f"] = f.clone();
-    a.db.jd(j);
+    let staged_acceptance = j.kind == "fix" && (staged(a, j) || has_staged_checkpoint(j));
+    finish_fix_acceptance(a, j, &f, staged_acceptance, None)?;
     Ok(f)
 }
 

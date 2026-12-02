@@ -91,7 +91,7 @@ pub fn autostart(on: bool, me: &Path, dd: &Path, port: u16) -> Result<String, St
             return Ok("Starts at login from now on.".into());
         }
         let _ = k.delete_value(&wn);
-        return Ok("Autostart off.".into());
+        Ok("Autostart off.".into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -173,10 +173,10 @@ pub fn autostart_on(dd: &Path) -> bool {
     let _ = (&wn, &ml, &sn);
     #[cfg(windows)]
     {
-        return winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
             .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
             .and_then(|k| k.get_value::<String, _>(&wn))
-            .is_ok();
+            .is_ok()
     }
     #[cfg(target_os = "macos")]
     {
