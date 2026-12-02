@@ -4488,7 +4488,8 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let js = json!({"title":"Add instead of subtract","test_cmd":"bash t/run.sh","tests":["sum"],"cause":"subtraction","fix":"use addition"});
 
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
-        assert!(red_fixture_commit(&a, &mut job, "bash t/run.sh", &tests, "add returns a wrong sum")
+        let red_title = "add returns a wrong sum";
+        assert!(red_fixture_commit(&a, &mut job, "bash t/run.sh", &tests, red_title)
             .await.unwrap().is_none());
         let red_files: Vec<String> = String::from_utf8_lossy(
             &std::process::Command::new("git")
@@ -4497,10 +4498,24 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
                 .output().unwrap().stdout,
         ).lines().map(str::to_string).collect();
         let test_commit = head_sha(&repo);
+        persist_staged_handoff(
+            &a.db,
+            &mut job,
+            &[("staged_red", json!({
+                "test_commit": test_commit,
+                "test_cmd": "bash t/run.sh",
+                "tests": tests.clone(),
+                "red_files": red_files.clone(),
+                "title": red_title,
+                "stage": "committed"
+            }))],
+        ).unwrap();
         std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap();
         assert!(green_commit(&a, &mut job, &red_files, &test_commit, "bash t/run.sh", &tests,
                              "Add instead of subtract").await.unwrap().is_none());
         assert!(verify(&a, &mut job, &js).await.unwrap().is_empty());
+        assert_eq!(job.d["staged_red"]["test_commit"], job.d["proof"]["test_commit"]);
+        assert!(crate::db::valid_git_sha(job.d["staged_red"]["test_commit"].as_str().unwrap()));
         job.d["f0"] = js.clone();
         job.d["last_review"] = json!({"model":"codex:reviewer","t":now(),"verdict":{"ok":true,"issues":[]}});
         a.db.jd(&job);
