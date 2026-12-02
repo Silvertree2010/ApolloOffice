@@ -4352,6 +4352,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     fn fix_attempt_start_rolls_back_interrupted_rows_when_insert_is_ignored() {
         let db = crate::db::Db::mem();
         let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
         let old_started = crate::db::now() - 1_000;
         let old_attempt = db.run(
             "insert into fix_attempts(job,attempt,model,started) values(?,1,'codex:',?)",
@@ -4368,9 +4369,10 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
             1,
             "apollo-office".into(),
         ));
-        let job = app.db.jg(id).unwrap();
+        let mut job = app.db.jg(id).unwrap();
 
-        assert!(fix_attempt_start(&app, &job, 2, "codex:").is_err());
+        assert!(fix_attempt_start(&app, &mut job, 2, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
 
         let persisted: (Option<i64>, Option<i64>, String, String) = app.db.0.lock().unwrap().query_row(
             "select finished,elapsed_ms,outcome,gate from fix_attempts where id=?",
@@ -4381,18 +4383,20 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 1);
 
         app.db.run("drop trigger ignore_fix_attempt_insert", pa![]);
-        let (new_attempt, new_started) = fix_attempt_start(&app, &job, 2, "codex:").unwrap();
+        let (new_attempt, new_started) = fix_attempt_start(&app, &mut job, 2, "codex:").unwrap();
         assert!(new_attempt > old_attempt && new_started > 0);
         let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].outcome, "interrupted");
         assert_eq!(attempts[1].outcome, "running");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
     }
 
     #[test]
     fn fix_attempt_start_rolls_back_trigger_mutation() {
         let db = crate::db::Db::mem();
         let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
         db.0.lock().unwrap().execute_batch(
             "create trigger mutate_fix_attempt_receipt after insert on fix_attempts
              begin update fix_attempts set outcome='failed' where id=new.id; end;",
@@ -4403,9 +4407,93 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
             1,
             "apollo-office".into(),
         ));
-        let job = app.db.jg(id).unwrap();
+        let mut job = app.db.jg(id).unwrap();
 
-        assert!(fix_attempt_start(&app, &job, 1, "codex:").is_err());
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+    }
+
+    #[test]
+    fn fix_attempt_start_rejects_unprepared_fix_job() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("ready"))]);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "ready");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+    }
+
+    #[test]
+    fn fix_attempt_start_uses_persisted_phase_when_job_snapshot_is_stale() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "ready", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        app.db.jset(id, &[("st", json!("repro"))]);
+
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        assert!(attempt > 0 && started > 0);
+        assert_eq!(job.st, "fix");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 1);
+    }
+
+    #[test]
+    fn fix_attempt_start_rolls_back_cross_table_job_mutation() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_job_after_fix_attempt after insert on fix_attempts
+             begin update jobs set st='drop' where id=new.job; end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+    }
+
+    #[test]
+    fn fix_attempt_start_rejects_receipts_injected_by_phase_trigger() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger inject_attempt_after_phase after update on jobs
+             when old.id>0 and new.st='fix'
+             begin insert into fix_attempts(job,attempt,model,started) values(new.id,1,'trigger',1); end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
         assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
     }
 
@@ -4413,22 +4501,24 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     fn fix_attempt_start_returns_database_error_when_ledger_is_unavailable() {
         let db = crate::db::Db::mem();
         let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
         let app = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
             1,
             "apollo-office".into(),
         ));
-        let job = app.db.jg(id).unwrap();
+        let mut job = app.db.jg(id).unwrap();
         app.db.0.lock().unwrap().execute_batch("drop table fix_attempts").unwrap();
 
-        assert!(fix_attempt_start(&app, &job, 1, "codex:").is_err());
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn fixer_does_not_dispatch_model_when_attempt_receipt_is_ignored() {
         let (app, id, data_dir, _) = staged_fixture();
+        app.db.jset(id, &[("st", json!("repro"))]);
         let mut job = app.db.jg(id).unwrap();
         app.sim.lock().unwrap().push_back(json!({
             "title": "Repair addition",
@@ -4449,6 +4539,48 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         );
         assert_eq!(remaining_simulated_responses, 1, "Fixer must not be invoked before its attempt receipt is durable");
         assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixer_does_not_dispatch_model_when_phase_transition_is_ignored() {
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.jset(id, &[("st", json!("repro"))]);
+        app.db
+            .ks("set", &json!({"staged_tdd":false,"free_first":false,"md":{"fixer":"codex:"}}));
+        let cli = data_dir.join("fixer-cli");
+        let marker = data_dir.join("fixer-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import os
+
+with open(os.environ["APOLLO_FIXTURE_FIXER_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+print('{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}')
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_FIXER_MARKER", marker.as_os_str());
+        let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_fix_phase_transition before update on jobs
+             when old.id={id} and new.st='fix' begin select raise(ignore); end;"
+        )).unwrap();
+        let mut job = app.db.jg(id).unwrap();
+
+        let result = fix(&app, &mut job, String::new(), 0).await;
+        let invocations = std::fs::read_to_string(&marker).unwrap_or_default();
+        let persisted = app.db.jg(id).unwrap();
+
+        assert!(
+            matches!(&result, Err(X::Defer(message)) if message.contains("attempt reservation failed")),
+            "result={result:?}"
+        );
+        assert!(invocations.is_empty(), "provider must not run before the phase and attempt receipt are durable");
+        assert_eq!(persisted.st, "repro", "ignored phase transition must roll back");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 
@@ -4456,6 +4588,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     #[tokio::test]
     async fn fixer_defers_before_next_model_when_attempt_finish_is_ignored() {
         let (app, id, data_dir, _) = staged_fixture();
+        app.db.jset(id, &[("st", json!("repro"))]);
         app.db.ks("set", &json!({"staged_tdd":false,"free_first":false,"md":{"fixer":"codex:"}}));
         let cli = data_dir.join("fixer-cli");
         let invocations = data_dir.join("fixer-invocations");
@@ -4510,8 +4643,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
     #[test]
     fn fix_attempt_finish_fails_closed_when_update_is_ignored_and_recovers() {
         let (app, id) = fix_attempt_fixture();
-        let job = app.db.jg(id).unwrap();
-        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
         app.db
             .0
             .lock()
@@ -4540,7 +4673,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
     fn nonstaged_acceptance_rolls_back_ignored_job_write_and_recovers() {
         let (app, id) = fix_attempt_fixture();
         let mut job = app.db.jg(id).unwrap();
-        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        app.db.jset(id, &[("st", json!("review"))]);
         let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
         app.db.0.lock().unwrap().execute_batch(&format!(
             "create trigger ignore_accepted_job before update on jobs
@@ -4572,7 +4706,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
     fn nonstaged_acceptance_rejects_cross_table_receipt_mutation() {
         let (app, id) = fix_attempt_fixture();
         let mut job = app.db.jg(id).unwrap();
-        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        app.db.jset(id, &[("st", json!("review"))]);
         let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
         app.db.0.lock().unwrap().execute_batch(&format!(
             "create trigger mutate_receipt_after_acceptance after update on jobs
@@ -4763,8 +4898,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         a.db.jd(&job);
         a.db.jset(id, &[("st", json!("review"))]);
 
-        let (attempt, started) = fix_attempt_start(&a, &job, 1, "codex:").unwrap();
+        let (attempt, started) = fix_attempt_start(&a, &mut job, 1, "codex:").unwrap();
         assert!(attempt > 0 && started > 0);
+        a.db.jset(id, &[("st", json!("review"))]);
         a.db.0.lock().unwrap().execute_batch(
             &format!("create trigger fixture_acceptance_failure before update on jobs when old.id={id} begin select raise(ignore); end"),
         ).unwrap();
