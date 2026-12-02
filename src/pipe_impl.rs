@@ -3360,22 +3360,113 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
     Ok(None)
 }
 
-fn fix_attempt_start(a: &Ax, j: &Job, ordinal: u64, md: &str) -> (i64, i64) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FixAttemptRow {
+    id: i64,
+    attempt: i64,
+    model: String,
+    started: i64,
+    finished: Option<i64>,
+    elapsed_ms: Option<i64>,
+    outcome: String,
+    gate: String,
+}
+
+fn fix_attempt_rows(
+    connection: &rusqlite::Connection,
+    job: i64,
+) -> rusqlite::Result<Vec<FixAttemptRow>> {
+    let mut statement = connection.prepare(
+        "select id,attempt,model,started,finished,elapsed_ms,outcome,gate from fix_attempts where job=? order by id",
+    )?;
+    let rows = statement.query_map([job], |row| {
+        Ok(FixAttemptRow {
+            id: row.get(0)?,
+            attempt: row.get(1)?,
+            model: row.get(2)?,
+            started: row.get(3)?,
+            finished: row.get(4)?,
+            elapsed_ms: row.get(5)?,
+            outcome: row.get(6)?,
+            gate: row.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn fix_attempt_start(a: &Ax, j: &Job, ordinal: u64, md: &str) -> rusqlite::Result<(i64, i64)> {
     let started = crate::db::now();
-    a.db.ch(
-        "update fix_attempts set finished=?,elapsed_ms=?-started,outcome='interrupted',gate='model' where job=? and finished is null",
-        pa![started, started, j.id],
-    );
-    let next = a.db.n(
-        "select coalesce(max(attempt),0)+1 n from fix_attempts where job=?",
-        pa![j.id],
-    );
-    let attempt = next.max(ordinal.min(i64::MAX as u64) as i64);
-    let id = a.db.run(
+    if started <= 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut connection = a.db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let before = fix_attempt_rows(&tx, j.id)?;
+    let interrupted = before
+        .iter()
+        .filter(|attempt| attempt.finished.is_none())
+        .count();
+    if before
+        .iter()
+        .any(|attempt| attempt.finished.is_none() && (attempt.started <= 0 || attempt.started > started))
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let changed = tx.execute(
+        "update fix_attempts set finished=?,elapsed_ms=max(0,?-started),outcome='interrupted',gate='model' where job=? and finished is null",
+        rusqlite::params![started, started, j.id],
+    )?;
+    if changed != interrupted {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let max_attempt: i64 = tx.query_row(
+        "select coalesce(max(attempt),0) from fix_attempts where job=?",
+        [j.id],
+        |row| row.get(0),
+    )?;
+    let next_attempt = max_attempt
+        .checked_add(1)
+        .ok_or(rusqlite::Error::InvalidQuery)?
+        .max(1);
+    let requested_attempt = i64::try_from(ordinal).unwrap_or(i64::MAX).max(1);
+    let attempt = next_attempt.max(requested_attempt);
+    if tx.execute(
         "insert into fix_attempts(job,attempt,model,started) values(?,?,?,?)",
-        pa![j.id, attempt, md.to_string(), started],
-    );
-    (id, started)
+        rusqlite::params![j.id, attempt, md, started],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let id = tx.last_insert_rowid();
+    if id <= 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut expected = before;
+    for row in &mut expected {
+        if row.finished.is_none() {
+            row.finished = Some(started);
+            row.elapsed_ms = Some(started.saturating_sub(row.started).max(0));
+            row.outcome = "interrupted".into();
+            row.gate = "model".into();
+        }
+    }
+    expected.push(FixAttemptRow {
+        id,
+        attempt,
+        model: md.into(),
+        started,
+        finished: None,
+        elapsed_ms: None,
+        outcome: "running".into(),
+        gate: String::new(),
+    });
+    expected.sort_by_key(|row| row.id);
+    if fix_attempt_rows(&tx, j.id)? != expected {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    Ok((id, started))
 }
 
 fn fix_attempt_finish(a: &Ax, id: i64, started: i64, outcome: &str, gate: &str) {
@@ -3588,7 +3679,10 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
                 None=>md
             }
         } else { md };
-        let (attempt_id, attempt_started) = fix_attempt_start(a, j, k + 1, &md);
+        let (attempt_id, attempt_started) = fix_attempt_start(a, j, k + 1, &md).map_err(|error| {
+            eprintln!("Fixer attempt reservation failed for job {}: {error}", j.id);
+            X::Defer("Fixer attempt reservation failed; work deferred".into())
+        })?;
         crate::routing::event(a, Some(j.id), "fixer", k as usize, &md, &fb);
         let js = if st {
             match staged_author(a, j, &mut fb, &md).await {
