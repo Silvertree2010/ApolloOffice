@@ -622,14 +622,21 @@ fn automated_review_authorized(db: &crate::db::Db, j: &Job) -> R<()> {
     Ok(())
 }
 
-fn cancellation_requested(db: &crate::db::Db, id: i64) -> rusqlite::Result<bool> {
-    let c = db.0.lock().unwrap();
-    let raw: String = c.query_row(
+fn cancellation_requested_on(
+    connection: &rusqlite::Connection,
+    id: i64,
+) -> rusqlite::Result<bool> {
+    let raw: String = connection.query_row(
         "select coalesce((select v from kv where k=?),'false')",
         [format!("kill:{id}")],
         |row| row.get(0),
     )?;
     serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn cancellation_requested(db: &crate::db::Db, id: i64) -> rusqlite::Result<bool> {
+    let connection = db.0.lock().unwrap();
+    cancellation_requested_on(&connection, id)
 }
 
 fn kill(a: &Ax, j: &Job) -> R<()> {
@@ -2433,15 +2440,122 @@ async fn review(a: &Ax, j: &mut Job, f: &mut Value) -> R<String> {
 }
 
 async fn diagnosis(a: &Ax, j: &mut Job, f: &mut Value) -> R<String> {
-    match review_mode(a,j,f,true).await {
+    review_phase_admit(a, j)?;
+    match review_mode_admitted(a, j, f, true).await {
         Ok(text)=>Ok(text),
         Err(X::Drop(reason))=>Err(X::Drop(reason)),
         Err(error)=>Ok(format!("Diagnosis unavailable: {error}; retain the concrete verification failure and continue repair.")),
     }
 }
 
+fn review_feedback_only_was_added(persisted: &Value, observed: &Value) -> bool {
+    let (Some(persisted_object), Some(observed_object)) =
+        (persisted.as_object(), observed.as_object())
+    else {
+        return false;
+    };
+    if persisted_object.contains_key("verification_feedback")
+        || !observed_object.contains_key("verification_feedback")
+        || !observed_object
+            .get("verification_feedback")
+            .is_some_and(Value::is_string)
+    {
+        return false;
+    }
+    let mut observed_without_feedback = observed.clone();
+    let Some(observed_object) = observed_without_feedback.as_object_mut() else {
+        return false;
+    };
+    observed_object.remove("verification_feedback");
+    observed_without_feedback == *persisted
+}
+
+fn review_phase_admit_tx(a: &Ax, j: &mut Job) -> rusqlite::Result<bool> {
+    let started = crate::db::now();
+    if started <= 0
+        || j.id <= 0
+        || j.t0 <= 0
+        || !matches!(j.kind.as_str(), "fix" | "review" | "mergecheck")
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let mut connection = a.db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if cancellation_requested_on(&tx, j.id)? {
+        return Ok(false);
+    }
+
+    let (persisted_state, previous_t1, raw_data): (String, i64, String) = tx.query_row(
+        "select st,t1,d from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and pr is ?8 and t0=?9",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let persisted_data: Value =
+        serde_json::from_str(&raw_data).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let payload_unchanged = persisted_data == j.d;
+    if !payload_unchanged && !review_feedback_only_was_added(&persisted_data, &j.d) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let next_raw_data = if payload_unchanged {
+        raw_data.clone()
+    } else {
+        j.d.to_string()
+    };
+    let allowed = matches!(
+        (j.kind.as_str(), persisted_state.as_str()),
+        ("fix" | "review", "fix" | "ci" | "review")
+            | ("mergecheck", "ready" | "review")
+    );
+    if !allowed {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let updated_t1 = previous_t1.max(started);
+    if tx.execute(
+        "update jobs set st='review',t1=?1,d=?2 where id=?3 and repo=?4 and num=?5 and kind=?6 and title=?7 and url=?8 and why=?9 and pr is ?10 and t0=?11 and st=?12 and t1=?13 and d=?14",
+        rusqlite::params![updated_t1,next_raw_data,j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,persisted_state,previous_t1,raw_data],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let persisted = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and pr is ?8 and t0=?9 and st='review' and t1=?10 and d=?11)",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,updated_t1,next_raw_data],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !persisted {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if cancellation_requested_on(&tx, j.id)? {
+        return Ok(false);
+    }
+
+    tx.commit()?;
+    j.st = "review".into();
+    crate::app::chg();
+    Ok(true)
+}
+
+fn review_phase_admit(a: &Ax, j: &mut Job) -> R<()> {
+    match review_phase_admit_tx(a, j) {
+        Ok(true) => Ok(()),
+        Ok(false) => drop("dropped by the owner"),
+        Err(error) => {
+            eprintln!("Reviewer phase admission failed for job {}: {error}", j.id);
+            Err(X::Defer(
+                "Reviewer phase admission failed; work deferred".into(),
+            ))
+        }
+    }
+}
+
 async fn review_mode(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bool) -> R<String> {
-    a.db.jset(j.id, &[("st", json!("review"))]);
+    review_phase_admit(a, j)?;
+    review_mode_admitted(a, j, f, diagnostic).await
+}
+
+async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bool) -> R<String> {
     a.flow("ci", "reviewer", &j.tag());
     let df = ok(
         a,

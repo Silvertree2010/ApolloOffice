@@ -4042,6 +4042,308 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     }
 
     #[test]
+    fn review_phase_admission_uses_persisted_allowlisted_state() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 7, "mergecheck", "PR review", "", "ready", "", json!({}), Some(7), 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(review_phase_admit_tx(&app, &mut job).unwrap());
+        assert_eq!(job.st, "review");
+        assert_eq!(app.db.jg(id).unwrap().st, "review");
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_disallowed_persisted_state() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "repro", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "repro");
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_changed_persisted_job_data() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "fix",
+            "",
+            json!({"version":"observed"}),
+            None,
+            0.0,
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        app.db.jset(id, &[("d", json!({"version":"changed"}))]);
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(job.st, "fix");
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({"version":"changed"}));
+    }
+
+    #[test]
+    fn review_phase_admission_persists_verification_feedback_atomically() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("Executed regression proof and repository CI passed.");
+
+        assert!(review_phase_admit_tx(&app, &mut job).unwrap());
+        assert_eq!(job.st, "review");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "review");
+        assert_eq!(
+            persisted.d["verification_feedback"],
+            "Executed regression proof and repository CI passed."
+        );
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_stale_verification_feedback() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "fix",
+            "",
+            json!({"verification_feedback":"persisted"}),
+            None,
+            0.0,
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("stale overwrite");
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d["verification_feedback"], "persisted");
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_non_string_verification_feedback() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!({"unexpected":"object"});
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({}));
+    }
+
+    #[tokio::test]
+    async fn diagnosis_propagates_review_phase_admission_failure() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_review_phase before update of st on jobs
+             when old.id={id} and new.st='review'
+             begin select raise(ignore); end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        let mut report = json!({"title":"review fixture"});
+
+        let result = diagnosis(&app, &mut job, &mut report).await;
+        assert!(
+            matches!(&result, Err(X::Defer(message)) if message.contains("phase admission")),
+            "diagnosis must propagate phase admission failure, got {result:?}"
+        );
+        assert_eq!(job.st, "fix");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+    }
+
+    #[test]
+    fn review_phase_admission_rolls_back_trigger_mutation() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger mutate_review_phase after update of st on jobs
+             when old.id={id} and new.st='review'
+             begin update jobs set st='drop' where id=new.id; end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("passed verification");
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({}));
+    }
+
+    #[test]
+    fn review_phase_admission_rolls_back_when_cancelled_during_write() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger cancel_review_phase after update of st on jobs
+             when old.id={id} and new.st='review'
+             begin insert or replace into kv(k,v) values('kill:{id}','true'); end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(!review_phase_admit_tx(&app, &mut job).unwrap());
+        assert_eq!(job.st, "fix");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+        assert_eq!(app.db.n("select count(*) from kv where k=?", pa![format!("kill:{id}")]), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_phase_write_failure_prevents_provider_call_and_recovers() {
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.ks("set", &json!({"md":{"reviewer":"codex:"}}));
+        let cli = data_dir.join("reviewer-cli");
+        let marker = data_dir.join("reviewer-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import json
+import os
+import pathlib
+import sys
+
+with open(os.environ["APOLLO_REVIEW_PHASE_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+args = sys.argv[1:]
+answer = json.dumps({"ok": True, "issues": [], "text": {}})
+pathlib.Path(args[args.index("-o") + 1]).write_text(answer)
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_REVIEW_PHASE_MARKER", marker.as_os_str());
+        let mut job = app.db.jg(id).unwrap();
+        let observed_data = job.d.clone();
+        app.db.jset(id, &[("st", json!("ci"))]);
+
+        app.db.jset(id, &[("d", json!({"tampered": true}))]);
+        let mut changed_report = json!({"title":"review fixture"});
+        let changed_data = review(&app, &mut job, &mut changed_report).await;
+        assert!(
+            matches!(&changed_data, Err(X::Defer(message)) if message.contains("phase admission")),
+            "changed persisted data must defer before provider dispatch, got {changed_data:?}"
+        );
+        assert!(std::fs::read_to_string(&marker).unwrap_or_default().is_empty());
+        assert_eq!(job.d, observed_data);
+        assert_eq!(app.db.jg(id).unwrap().d, json!({"tampered": true}));
+        app.db.jset(id, &[("d", observed_data)]);
+        job.d["verification_feedback"] =
+            json!("Executed regression proof and repository CI passed.");
+
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_review_phase before update of st on jobs
+             when old.id={id} and new.st='review'
+             begin select raise(ignore); end;"
+        )).unwrap();
+
+        let mut report = json!({"title":"review fixture","cause":"cause","fix":"change"});
+        let failed = review(&app, &mut job, &mut report).await;
+        assert!(
+            matches!(&failed, Err(X::Defer(message)) if message.contains("phase admission")),
+            "result={failed:?}"
+        );
+        assert!(std::fs::read_to_string(&marker).unwrap_or_default().is_empty());
+        assert_eq!(job.st, "fix", "failed admission must not change the in-memory job");
+        assert_eq!(app.db.jg(id).unwrap().st, "ci", "ignored write must preserve the persisted phase");
+
+        let mut diagnostic_report = report.clone();
+        let diagnostic = diagnosis(&app, &mut job, &mut diagnostic_report).await;
+        assert!(
+            matches!(&diagnostic, Err(X::Defer(message)) if message.contains("phase admission")),
+            "diagnosis must propagate phase admission failure, got {diagnostic:?}"
+        );
+        assert!(std::fs::read_to_string(&marker).unwrap_or_default().is_empty());
+
+        app.db.0.lock().unwrap().execute_batch("drop trigger ignore_review_phase").unwrap();
+        let accepted = review(&app, &mut job, &mut report).await.unwrap();
+        assert!(accepted.is_empty());
+        assert_eq!(app.db.jg(id).unwrap().st, "review");
+        assert_eq!(
+            app.db.jg(id).unwrap().d["verification_feedback"],
+            "Executed regression proof and repository CI passed."
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+
+        app.db.run(
+            "insert or replace into kv(k,v) values(?,?)",
+            pa![format!("kill:{id}"), "true".to_string()],
+        );
+        let cancelled = review(&app, &mut job, &mut report).await;
+        assert!(matches!(cancelled, Err(X::Drop(_))));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
     fn java_compile_or_loading_failure_is_not_a_regression_proof() {
         let names = vec!["channel_identity".to_string()];
         assert!(judge(
