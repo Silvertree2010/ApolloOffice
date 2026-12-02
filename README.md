@@ -14,6 +14,24 @@
 
 <p align="center"><a href="https://office.apollonet.dev">Website</a></p>
 
+## Fork development status
+
+This is an active development fork of [Silvertree2010/ApolloOffice](https://github.com/Silvertree2010/ApolloOffice), focused on evidence-based software engineering automation and operational reliability. Upstream authorship and AGPL-3.0 licensing are preserved. The beta description and screenshots do not certify production acceptance or a new fork release.
+
+| Area | Development focus |
+| :--- | :--- |
+| Workflow | Verified issue-to-PR automation and regression evidence |
+| Reliability | Durable recovery, identity validation and safe handling of external effects |
+| Quality | Test-first development, CI/CD and reviewable changes |
+| Distribution | Fork-specific security, signed update requirements and controlled release acceptance |
+
+- [Operational roadmap](docs/operational-roadmap.md) · [Development continuity](ApolloOffice_Roadmap_Codex.md)
+- [Architecture and interface overview](docs/pixel-office.md) · [Engineering rules](AGENTS.md) · [Engineering learning register](docs/engineering-learning-register.md)
+- [Installation](#install) · [Fork security](docs/fork-security.md) · [Fork updates](docs/fork-updates.md)
+- [Pull requests](https://github.com/croquete1/ApolloOffice/pulls) · [CI evidence](https://github.com/croquete1/ApolloOffice/actions) · [License](LICENSE)
+
+The operational roadmap is the authoritative source for acceptance status. Do not install upstream release binaries over a customised fork installation; consult the fork security and update documentation first.
+
 ![The pixel-art office, with worker stations, queue, pull requests and activity log](docs/images/office.png)
 
 ApolloOffice keeps the pixel-art office alongside live agent and task metrics,
