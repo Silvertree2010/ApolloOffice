@@ -3160,8 +3160,9 @@ fn clear_staged_checkpoint(a: &Ax, j: &mut Job) -> R<()> {
 /// intentionally-rejected HEAD, and otherwise blocks for a human.
 async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
     let head = ok(a, j, "git rev-parse HEAD", 60).await?;
-    let head_count = ok(a, j, &format!("git rev-list --count {}..HEAD", q(base)), 60).await.unwrap_or_default();
+    let head_count = ok(a, j, &format!("git rev-list --count {}..HEAD", q(base)), 60).await?;
     let cp = j.d["staged_red"].clone();
+    let sg = j.d["staged_green"].clone();
 
     // --- No RED checkpoint persisted ---
     if !cp.is_object() {
@@ -3203,11 +3204,16 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
             if red_parent != base {
                 return drop(format!("staged resume: two commits but HEAD~1 is not based on the base (HEAD={}); refusing to reset, manual inspection required", crate::sh::head(&head, 12)));
             }
-            let sg = j.d["staged_green"].clone();
-            let js = if sg["commit"].as_str() == Some(head.as_str()) && sg["js"].is_object() {
+            if cp["test_commit"].as_str() != Some(red.as_str()) {
+                return drop("staged resume: RED commit differs from the frozen checkpoint; manual inspection required");
+            }
+            let js = if sg.is_null() {
+                json!({"title": if title.is_empty() { "fix".into() } else { title }, "test_cmd": tc, "tests": ts, "cause": "", "fix": ""})
+            } else if sg["commit"].as_str() == Some(head.as_str()) && sg["js"].is_object()
+                && sg["js"]["test_cmd"] == json!(tc) && sg["js"]["tests"] == json!(ts) {
                 sg["js"].clone()
             } else {
-                json!({"title": if title.is_empty() { "fix".into() } else { title }, "test_cmd": tc, "tests": ts, "cause": "", "fix": ""})
+                return drop("staged resume: GREEN commit or frozen test identity differs from checkpoint; manual inspection required");
             };
             a.say("fixer", "resuming: RED+GREEN already committed; carrying it to verification without reset", Some(j.id));
             Ok(Resume::Finished(js))
@@ -3216,6 +3222,10 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
         // checkpoint to the real RED commit and continue GREEN.
         "1" => {
             let red = head.clone();
+            if !sg.is_null() || (!cp["test_commit"].is_null() && cp["test_commit"].as_str() != Some(red.as_str()))
+                || (cp["test_commit"].is_null() && cp["stage"] != "pending") {
+                return drop("staged resume: RED commit or stage differs from the frozen checkpoint; manual inspection required");
+            }
             let red_parent = ok(a, j, &format!("git rev-parse -q --verify {}^ 2>/dev/null || true", q(&red)), 60).await.unwrap_or_default();
             if red_parent != base {
                 return drop(format!("staged resume: single commit not based on the base (HEAD={}); refusing to reset, manual inspection required", crate::sh::head(&head, 12)));
@@ -3242,7 +3252,7 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
         }
         // Checkpoint exists but no commit was ever made (pending, crash before/at
         // commit). HEAD is the base, so dropping and rebuilding loses nothing.
-        "0" => {
+        "0" if head == base => {
             clear_staged_checkpoint(a, j)?;
             Ok(Resume::Fresh)
         }

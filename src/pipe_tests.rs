@@ -5134,6 +5134,49 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         std::fs::remove_dir_all(dd).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_resume_rejects_changed_frozen_identity_without_rewriting_history() {
+        let (a, id, dd, repo) = staged_fixture();
+        let mut job = a.db.jg(id).unwrap();
+        let base = job.s("base");
+        let br = job.s("br");
+        let (red, red_files) = red_ok(&a, &mut job, &repo).await;
+        let checkpoint = json!({"test_commit":red,"test_cmd":"bash t/run.sh","tests":["sum"],"red_files":red_files,"stage":"committed","title":"t"});
+        job.d["staged_red"] = checkpoint.clone();
+        a.db.jd(&job);
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&["commit","--amend","-qm","test: different identity"]);
+        let changed = head_sha(&repo);
+        assert_ne!(changed,red);
+        assert!(matches!(staged_resume(&a,&mut job,&base,&br).await,Err(X::Drop(_))));
+        assert_eq!(head_sha(&repo),changed);
+        assert_eq!(a.db.jg(id).unwrap().d["staged_red"],checkpoint);
+        git(&["reset","--hard",&red]);
+        std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap();
+        assert!(green_commit(&a,&mut job,&red_files,&red,"bash t/run.sh",&["sum".to_string()],"fix").await.unwrap().is_none());
+        let green = head_sha(&repo);
+        let correct = json!({"commit":green,"js":{"title":"fix","test_cmd":"bash t/run.sh","tests":["sum"]}});
+        for bad in [
+            json!({"commit":"f".repeat(40),"js":correct["js"]}),
+            json!({"commit":green,"js":{"title":"fix","test_cmd":"true","tests":["sum"]}}),
+            json!({"commit":green,"js":{"title":"fix","test_cmd":"bash t/run.sh","tests":["other"]}}),
+        ] {
+            job.d["staged_green"] = bad;
+            a.db.jd(&job);
+            assert!(matches!(staged_resume(&a,&mut job,&base,&br).await,Err(X::Drop(_))));
+            assert_eq!(head_sha(&repo),green);
+        }
+        job.d["staged_green"] = correct;
+        a.db.jd(&job);
+        assert!(matches!(staged_resume(&a,&mut job,&base,&br).await.unwrap(),Resume::Finished(_)));
+        assert_eq!(head_sha(&repo),green);
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
     // V4 point 7: absent checkpoint with the branch at the base is Fresh; an
     // incoherent checkpoint (corrupt) with commits present blocks without reset.
     #[cfg(unix)]
