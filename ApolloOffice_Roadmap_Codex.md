@@ -2,12 +2,12 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
-**Última verificação:** 02/12/2026, após o CI pós-merge de #403.
+**Última verificação:** 02/12/2026, após o CI de #404 no HEAD anterior a esta atualização.
 
 - Main observada antes desta atualização: `fa706242188b7f5254403ac168058a849356fb46`. #402 integrada; CI pós-merge [46839748389](https://github.com/croquete1/ApolloOffice/actions/runs/46839748389) verde.
 - #403 integrada no SHA `fa706242188b7f5254403ac168058a849356fb46`; HEAD final `257a2c99feb3c0b4825f3636e5ece2721e31da8c`, CI [46859221087](https://github.com/croquete1/ApolloOffice/actions/runs/46859221087) verde em Ubuntu/Windows e CI push pós-merge [46861146842](https://github.com/croquete1/ApolloOffice/actions/runs/46861146842) verde no SHA exato da main.
 - Checklist oficial: [19/44 critérios comprovados, 25 pendentes, 4/17 fases encerradas](docs/operational-roadmap.md). F04.1/F04.2 continuam abertos; #403 cobre aceitação staged e retoma, não o inventário integral de operações críticas.
-- PR #404 continua em draft na branch `codex/roadmap-continuity-handoff`, agora sincronizada por merge normal com a main acima. A atualização documental desta revisão aguarda CI integral no novo HEAD.
+- PR #404 continua em draft na branch `codex/roadmap-continuity-handoff`, sincronizada por merge normal com a main acima. O CI [46864488233](https://github.com/croquete1/ApolloOffice/actions/runs/46864488233), tentativa 2, passou em Ubuntu e Windows no HEAD `d9a279c10161c2b52fb5c5185971ad3cf2bb5ea3`; a tentativa 1 falhou na limpeza de uma pasta temporária durante a aceitação do Watcher. A stack e `src/sh.rs` apontam para subprocessos em grupos separados; a repetição verde não prova estabilidade e a correção do harness segue numa branch isolada. Esta atualização muda o HEAD e requer CI integral novo.
 - A verificação do inventário local desta sessão não encontrou automação ativa ligada ao Apollo Office; isso não abrange automações externas ou noutros hosts.
 
 ### Protocolo obrigatório de manutenção
