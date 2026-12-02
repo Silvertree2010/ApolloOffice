@@ -1476,42 +1476,58 @@ fn admit_report(
         ));
     }
     let fp = data["ext"]["fp"].as_str().unwrap_or("");
-    let duplicate: Option<(i64, String)> = if issue > 0 {
+    type Duplicate = (i64, String, String, i64, Option<i64>);
+    let duplicate: Option<Duplicate> = if issue > 0 {
         tx.query_row(
-            "select id,d from jobs where repo=? and num=? and kind='fix' and st<>'drop' order by id limit 1",
-            rusqlite::params![repo, issue], |row| Ok((row.get(0)?, row.get(1)?)),
+            "select id,d,st,t0,pr from jobs where repo=? and num=? and kind='fix' and st<>'drop' order by id limit 1",
+            rusqlite::params![repo, issue], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).optional().map_err(storage)?
     } else if !fp.is_empty() {
         tx.query_row(
-            "select id,d from jobs where repo=? and json_extract(d,'$.api')=1
-             and json_extract(d,'$.ext.fp')=? and st not in ('done','drop') order by id limit 1",
+            "select id,d,st,t0,pr from jobs where repo=? and num=0 and kind='fix'
+             and json_extract(d,'$.api')=1 and json_extract(d,'$.ext.fp')=?
+             and st not in ('done','drop') order by id limit 1",
             rusqlite::params![repo, fp],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(storage)?
     } else {
         None
     };
-    if let Some((id, raw)) = duplicate {
+    if let Some((id, raw, state, created, pr)) = duplicate {
         let mut current: Value = serde_json::from_str(&raw).map_err(|_| conflict())?;
         // A report token cannot obtain the identity of an unrelated internal job.
         if current["api"] != 1 {
             return Err(conflict());
         }
         if issue == 0 {
-            let count = current["ext"]["n"].as_i64().unwrap_or(1);
+            let count = match current["ext"].get("n") {
+                None => 1,
+                Some(value) => value.as_i64().filter(|n| *n > 0).ok_or_else(conflict)?,
+            };
             current["ext"]["n"] = json!(count.checked_add(1).ok_or_else(conflict)?);
             let expected = current.to_string();
+            let at = now();
             let changed = tx
                 .execute(
-                    "update jobs set d=?,t1=? where id=? and d=? and st not in ('done','drop')",
-                    rusqlite::params![expected, now(), id, raw],
+                    "update jobs set d=?,t1=? where id=? and repo=? and num=0 and kind='fix'
+                     and st=? and t0=? and pr is ? and d=?",
+                    rusqlite::params![expected, at, id, repo, state, created, pr, raw],
                 )
                 .map_err(storage)?;
             let exact = tx.query_row(
-                "select exists(select 1 from jobs where id=? and repo=? and d=? and st not in ('done','drop'))",
-                rusqlite::params![id, repo, expected], |row| row.get::<_, bool>(0),
+                "select exists(select 1 from jobs where id=? and repo=? and num=0 and kind='fix'
+                 and st=? and t0=? and pr is ? and d=? and t1=?)",
+                rusqlite::params![id, repo, state, created, pr, expected, at], |row| row.get::<_, bool>(0),
             ).map_err(storage)?;
             if changed != 1 || !exact || !enabled()? {
                 return Err(conflict());
@@ -3912,6 +3928,57 @@ mod t {
         );
         assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
         assert_eq!(db.n("select count(*) from jobs", pa![]), 20);
+    }
+
+    #[test]
+    fn report_dedup_rejects_mutated_identity_and_invalid_counters() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let data = json!({"api":1,"ext":{"fp":"event"}});
+        let (id, _) = admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap();
+        for trigger in [
+            "create trigger fault after update on jobs begin update jobs set st='review' where id=new.id; end",
+            "create trigger fault after update on jobs begin update jobs set t1=-1 where id=new.id; end",
+            "create trigger fault after update on jobs begin update jobs set num=7 where id=new.id; end",
+            "create trigger fault after update on jobs begin update jobs set kind='review' where id=new.id; end",
+            "create trigger fault after update on jobs begin update jobs set t0=-1 where id=new.id; end",
+            "create trigger fault after update on jobs begin update jobs set pr=7 where id=new.id; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            let before = db.one("select * from jobs where id=?", pa![id]).unwrap();
+            assert_eq!(
+                admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(db.one("select * from jobs where id=?", pa![id]).unwrap(), before);
+            db.run("drop trigger fault", pa![]);
+        }
+        for counter in [
+            json!(0),
+            json!(-1),
+            json!("2"),
+            Value::Null,
+            json!(i64::MAX),
+        ] {
+            let malformed = json!({"api":1,"ext":{"fp":"event","n":counter}});
+            db.run(
+                "update jobs set d=? where id=?",
+                pa![malformed.to_string(), id],
+            );
+            assert_eq!(
+                admit_report(&db, "o/r", 0, "t", "reported", &data)
+                    .unwrap_err()
+                    .0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(db.jg(id).unwrap().d, malformed);
+        }
+        db.run("update jobs set d=? where id=?", pa![data.to_string(), id]);
+        assert_eq!(
+            admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(),
+            (id, false)
+        );
+        assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
     }
 
     #[test]
