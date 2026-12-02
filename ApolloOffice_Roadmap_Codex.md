@@ -2,11 +2,13 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
-**Última verificação:** 02/12/2026, durante a publicação deste documento.
+**Última verificação:** 02/12/2026, após o CI pós-merge de #403.
 
-- Main observada: `1e201aba0c96c124ef40cbb1cd195910975cfcda`; #402 integrada, [CI pós-merge 46839748389](https://github.com/croquete1/ApolloOffice/actions/runs/46839748389) ainda em execução na observação.
-- PR #403 em draft, HEAD `eedb0966b8aba14b6029196b5e397c8ec3875757`, [CI 46839809353](https://github.com/croquete1/ApolloOffice/actions/runs/46839809353) em execução na observação. Não presumir que este estado continua atual.
-- Checklist oficial: [19/44 critérios comprovados, 25 pendentes, 4/17 fases encerradas](docs/operational-roadmap.md). Próximo bloqueio: validar #403 e completar aceitação/retoma F04; manter frentes independentes F07/F09.
+- Main observada antes desta atualização: `fa706242188b7f5254403ac168058a849356fb46`. #402 integrada; CI pós-merge [46839748389](https://github.com/croquete1/ApolloOffice/actions/runs/46839748389) verde.
+- #403 integrada no SHA `fa706242188b7f5254403ac168058a849356fb46`; HEAD final `257a2c99feb3c0b4825f3636e5ece2721e31da8c`, CI [46859221087](https://github.com/croquete1/ApolloOffice/actions/runs/46859221087) verde em Ubuntu/Windows e CI push pós-merge [46861146842](https://github.com/croquete1/ApolloOffice/actions/runs/46861146842) verde no SHA exato da main.
+- Checklist oficial: [19/44 critérios comprovados, 25 pendentes, 4/17 fases encerradas](docs/operational-roadmap.md). F04.1/F04.2 continuam abertos; #403 cobre aceitação staged e retoma, não o inventário integral de operações críticas.
+- PR #404 continua em draft na branch `codex/roadmap-continuity-handoff`, agora sincronizada por merge normal com a main acima. A atualização documental desta revisão aguarda CI integral no novo HEAD.
+- A verificação do inventário local desta sessão não encontrou automação ativa ligada ao Apollo Office; isso não abrange automações externas ou noutros hosts.
 
 ### Protocolo obrigatório de manutenção
 
@@ -55,7 +57,7 @@ O resumo de critérios do roadmap atual é a referência de contagem; vários pa
 
 ### Lote 0 — concluir as PRs em curso
 
-1. Consultar a main, PRs abertas, HEADs, checks, reviews, threads, regras de proteção e automações em atividade. Existe uma automação de continuidade do Apollo Office; coordenar ou pedir ao proprietário que a suspenda se o Codex assumir a execução. Não editar a mesma branch simultaneamente.
+1. Consultar a main, PRs abertas, HEADs, checks, reviews, threads, regras de proteção e automações em atividade. O inventário local desta sessão não encontrou automação ativa ligada ao Apollo Office; revalidar noutros hosts e coordenar sessões antes de editar uma branch partilhada.
 2. Confirmar o run pós-merge #402 no SHA exato da main de referência. Caso a main tenha avançado, identificar todas as alterações e os runs correspondentes.
 3. Rever a #403, confirmar que o diff contém apenas o trabalho pretendido e que o CI do HEAD sincronizado está verde em toda a matriz. O teste `staged_acceptance_rolls_back_both_writes_and_preserves_checkpoints` passou no HEAD anterior.
 4. Auditar especialmente a integração real de `finish_staged_acceptance`: compatibilidade de `proof.test_commit`, `proof.fix_commit`, `last_review`, resultado `f`, estado `review`, cancelamento, repo ativo, única tentativa em execução, comportamento após `X::Defer`. O teste unitário com fixture semeada não prova a aceitação integral pelo daemon. Se houver lacuna material, corrigir na mesma PR antes de merge.
