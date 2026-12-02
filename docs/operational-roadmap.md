@@ -2,6 +2,8 @@
 
 Atualizado em 30/11/2026. Este é o backlog ativo do fork `croquete1/ApolloOffice` (issues desativadas na última observação). Regras de desenvolvimento e restrições permanentes: [AGENTS.md](../AGENTS.md). Histórico integral de entregas, findings, SHA, resultados de CI e decisões: [arquivo de 25/11/2026](archive/operational-roadmap-2026-11-25.md). O arquivo preserva o conteúdo original, incluindo observações que foram posteriormente superadas.
 
+**Continuidade para Codex:** [ApolloOffice_Roadmap_Codex.md](../ApolloOffice_Roadmap_Codex.md) reúne o plano de execução e a transferência de trabalho. Esta checklist é a fonte oficial dos critérios; atualizar o resumo de continuidade e o [registo de aprendizagem](engineering-learning-register.md) em cada lote aplicável, segundo AGENTS.md.
+
 ## Situação e prioridades
 
 ### Frentes de execução orientadas a critérios

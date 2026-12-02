@@ -2,6 +2,11 @@
 
 Ler este ficheiro antes de trabalhar no repositório. É a referência de processo para pessoas e agentes. O [roadmap](docs/operational-roadmap.md) contém o estado e os critérios de aceitação, não substitui estas regras.
 
+## Continuidade de desenvolvimento (Codex e outros agentes)
+
+- Antes de iniciar cada lote, ler também [ApolloOffice_Roadmap_Codex.md](ApolloOffice_Roadmap_Codex.md) e [registo de aprendizagem](docs/engineering-learning-register.md). A checklist de [docs/operational-roadmap.md](docs/operational-roadmap.md) continua a única fonte oficial dos critérios; o handoff contém um resumo mutável e uma fotografia histórica, que nunca substitui a consulta ao estado remoto.
+- Em cada lote, atualizar o roadmap operacional, o resumo mutável de continuidade e o registo de aprendizagem quando houver conhecimento reutilizável: estado efetivo, critério, SHA, CI exato, resultados/limitações, revisão, estado pós-merge e próximo bloqueio. Não duplicar contagens nem marcar critérios sem prova; incluir as atualizações nas PRs funcionais quando possível. Coordenar sessões/automação concorrentes, sem alterar branches alheias ou integrar fora da ordem definida neste ficheiro.
+
 ## 1. Âmbito e restrições do proprietário
 
 - Trabalhar em croquete1/ApolloOffice, em branches próprias; não alterar upstream nem escrever diretamente na main.
