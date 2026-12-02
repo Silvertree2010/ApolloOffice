@@ -3414,7 +3414,13 @@ fn finish_staged_acceptance(
     f: &Value,
     expected_attempt: Option<(i64, i64)>,
 ) -> rusqlite::Result<()> {
-    let invalid = || rusqlite::Error::InvalidQuery;
+    let invalid_at = |stage: &str| {
+        #[cfg(test)]
+        eprintln!("staged acceptance rejected at {stage}");
+        #[cfg(not(test))]
+        let _ = stage;
+        rusqlite::Error::InvalidQuery
+    };
     let red = j.s("base");
     let test = j.d["staged_red"]["test_commit"].as_str().unwrap_or("");
     let head = j.d["proof"]["fix_commit"].as_str().unwrap_or("");
@@ -3424,33 +3430,38 @@ fn finish_staged_acceptance(
         || j.d["last_review"]["verdict"]["ok"] != true
         || (!j.d["staged_green"].is_null() && j.d["staged_green"]["commit"] != head)
         || !j.d["staged_discard"].is_null() {
-        return Err(invalid());
+        return Err(invalid_at("candidate metadata"));
     }
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let allowed = || -> rusqlite::Result<bool> {
         let cancelled: String = tx.query_row("select coalesce((select v from kv where k=?),'false')", [format!("kill:{}",j.id)], |row| row.get(0))?;
         let active: bool = tx.query_row("select exists(select 1 from rp where full=? and on_=1)", [&j.repo], |row| row.get(0))?;
-        Ok(active && !serde_json::from_str::<bool>(&cancelled).map_err(|_| invalid())?)
+        Ok(active && !serde_json::from_str::<bool>(&cancelled).map_err(|_| invalid_at("cancel flag"))?)
     };
     let raw: String = tx.query_row("select d from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='review'",
         rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0], |row| row.get(0))?;
-    let data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| invalid_at("durable JSON"))?;
     let at = now();
     let active_attempts: i64 = tx.query_row("select count(*) from fix_attempts where job=? and finished is null", [j.id], |row| row.get(0))?;
     let (attempt_id, started): (i64, i64) = tx.query_row(
         "select id,started from fix_attempts where job=? and finished is null and outcome='running' order by attempt desc limit 1",
         [j.id], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if data != j.d
-        || attempt_id <= 0
-        || started <= 0
-        || at < started
-        || active_attempts != 1
-        || expected_attempt.is_some_and(|expected| expected != (attempt_id, started))
-        || !allowed()?
-    {
-        return Err(invalid());
+    if data != j.d {
+        return Err(invalid_at("durable snapshot"));
+    }
+    if attempt_id <= 0 || started <= 0 || at < started {
+        return Err(invalid_at("active attempt identity or time"));
+    }
+    if active_attempts != 1 {
+        return Err(invalid_at("active attempt count"));
+    }
+    if expected_attempt.is_some_and(|expected| expected != (attempt_id, started)) {
+        return Err(invalid_at("observed attempt identity"));
+    }
+    if !allowed()? {
+        return Err(invalid_at("initial authorization"));
     }
     let mut next = j.clone();
     drop_checkpoints(&mut next);
@@ -3458,17 +3469,25 @@ fn finish_staged_acceptance(
     next.d["f"] = f.clone();
     let expected = next.d.to_string();
     if tx.execute("update fix_attempts set finished=?,elapsed_ms=?,outcome='accepted',gate='' where id=? and job=? and started=? and finished is null and outcome='running'",
-        rusqlite::params![at,at-started,attempt_id,j.id,started])? != 1
-        || tx.execute("update jobs set d=?,t1=? where id=? and repo=? and st='review' and d=?",
-            rusqlite::params![expected,at,j.id,j.repo,raw])? != 1 {
-        return Err(invalid());
+        rusqlite::params![at,at-started,attempt_id,j.id,started])? != 1 {
+        return Err(invalid_at("attempt receipt update"));
+    }
+    if tx.execute("update jobs set d=?,t1=? where id=? and repo=? and st='review' and d=?",
+        rusqlite::params![expected,at,j.id,j.repo,raw])? != 1 {
+        return Err(invalid_at("job result update"));
     }
     let exact: bool = tx.query_row("select exists(select 1 from jobs where id=? and repo=? and kind='fix' and num=? and pr is ? and t0=? and st='review' and d=? and t1=?)",
         rusqlite::params![j.id,j.repo,j.num,j.pr,j.t0,expected,at], |row| row.get(0))?;
+    if !exact {
+        return Err(invalid_at("job result readback"));
+    }
     let receipt: bool = tx.query_row("select exists(select 1 from fix_attempts where id=? and job=? and started=? and finished=? and elapsed_ms=? and outcome='accepted' and gate='')",
         rusqlite::params![attempt_id,j.id,started,at,at-started], |row| row.get(0))?;
-    if !exact || !receipt || !allowed()? {
-        return Err(invalid());
+    if !receipt {
+        return Err(invalid_at("attempt receipt readback"));
+    }
+    if !allowed()? {
+        return Err(invalid_at("final authorization"));
     }
     tx.commit()?;
     j.d = next.d;

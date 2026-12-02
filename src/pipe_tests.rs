@@ -4549,6 +4549,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         let result = resume(&a, &mut resumed).await;
         if let Err(error) = &result {
             let durable = a.db.jg(id).unwrap();
+            let base = resumed.s("base");
+            let test_commit = resumed.d["staged_red"]["test_commit"].as_str().unwrap_or("");
+            let fix_commit = resumed.d["proof"]["fix_commit"].as_str().unwrap_or("");
             let unfinished = a.db.n(
                 "select count(*) from fix_attempts where job=? and finished is null",
                 pa![id],
@@ -4559,11 +4562,20 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             );
             let repo_active = a.db.n("select count(*) from rp where full='o/r' and on_=1", pa![]);
             panic!(
-                "resume failed: {error}; durable_state={}; snapshot_matches={}; unfinished={unfinished}; running={running}; repo_active={repo_active}; review_ok={}; staged_checkpoint={}",
+                "resume failed: {error}; durable_state={}; snapshot_matches={}; unfinished={unfinished}; running={running}; repo_active={repo_active}; review_ok={}; staged_checkpoint={}; f_object={}; base_valid={}; test_commit_valid={}; fix_commit_valid={}; proof_test_matches={}; proof_green={}; green_matches={}; discard_null={}",
                 durable.st,
                 durable.d == resumed.d,
                 durable.d["last_review"]["verdict"]["ok"] == true,
                 has_staged_checkpoint(&durable),
+                resumed.d["f0"].is_object(),
+                crate::db::valid_git_sha(&base),
+                crate::db::valid_git_sha(test_commit),
+                crate::db::valid_git_sha(fix_commit),
+                resumed.d["proof"]["test_commit"] == resumed.d["staged_red"]["test_commit"],
+                resumed.d["proof"]["b_exit"] == 0,
+                resumed.d["staged_green"].is_null()
+                    || resumed.d["staged_green"]["commit"] == fix_commit,
+                resumed.d["staged_discard"].is_null(),
             );
         }
         assert_eq!(result.unwrap(), js);
