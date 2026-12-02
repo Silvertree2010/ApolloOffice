@@ -4517,6 +4517,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert_eq!(failed_acceptance.d["staged_red"], job.d["staged_red"]);
         assert_eq!(failed_acceptance.d["staged_green"], job.d["staged_green"]);
         assert!(failed_acceptance.d["f"].is_null());
+        a.db.run("drop trigger fixture_acceptance_failure", pa![]);
 
         let observed = a.db.observe_retry(id).unwrap();
         let mut deferred = observed.job.clone();
@@ -4524,7 +4525,6 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert_eq!(deferred.d["deferred_checkpoint"], "verified");
         a.db.defer_host_retry(&observed, &deferred, now().saturating_add(delay), "fixture acceptance write failure").unwrap();
         a.db.ks("set", &json!({"staged_tdd":false}));
-        a.db.run("drop trigger fixture_acceptance_failure", pa![]);
 
         let cli = dd.join("review-cli");
         let review_marker = dd.join("review-invocations");
