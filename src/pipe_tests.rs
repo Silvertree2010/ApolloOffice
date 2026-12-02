@@ -2,6 +2,32 @@
 mod t {
     use super::*;
 
+    #[cfg(unix)]
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(value) = &self.previous {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn scheduler_ci_hold_rechecks_marker_after_remote_observation() {
         for mutation in ["none", "replace", "remove", "malformed", "db_error"] {
@@ -1116,6 +1142,47 @@ mod t {
         assert_eq!(a.db.jg(3).unwrap().d["ap"],true);
         recover(&a).unwrap();
         assert_eq!(a.db.jg(1).unwrap().d,job.d);
+    }
+
+    #[test]
+    fn staged_acceptance_rolls_back_both_writes_and_preserves_checkpoints() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let original = json!({"base":"a".repeat(40),"br":"fix/1","staged_red":{"test_commit":"b".repeat(40)},"staged_green":{"commit":"c".repeat(40)},"red_output":"failed assertion output","proof":{"test_commit":"b".repeat(40),"fix_commit":"c".repeat(40),"b_exit":0},"last_review":{"verdict":{"ok":true}}});
+        let id = db.jnew("o/r",1,"fix","fixture","","review","",original.clone(),None,0.0);
+        let mut job = db.jg(id).unwrap();
+        let started = now()-1;
+        let attempt = db.run("insert into fix_attempts(job,attempt,model,started) values(?,1,'codex:',?)",pa![id,started]);
+        assert!(attempt > 0);
+        let f = json!({"title":"accepted candidate"});
+        for fault in [
+            "create trigger fault before update on jobs begin select raise(ignore); end",
+            "create trigger fault before update on fix_attempts begin select raise(ignore); end",
+            "create trigger fault after update on jobs begin update fix_attempts set outcome='running' where job=new.id; end",
+            "create trigger fault after update on jobs begin update rp set on_=0 where full='o/r'; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+            assert_eq!(job.d,original);
+            assert_eq!(db.jg(id).unwrap().d,original);
+            assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is null and outcome='running'",pa![attempt]),1);
+            assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
+            db.run("drop trigger fault",pa![]);
+        }
+        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started+1))).is_err());
+        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt+1,started))).is_err());
+        assert_eq!(job.d,original);
+        db.ks(&format!("kill:{id}"),&json!(true));
+        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+        db.kd(&format!("kill:{id}"));
+        finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).unwrap();
+        assert_eq!(db.jg(id).unwrap().d,job.d);
+        assert_eq!(job.d["f"],f);
+        assert!(job.d["staged_red"].is_null() && job.d["staged_green"].is_null());
+        assert!(job.d["red_output"].is_null());
+        assert!(!has_staged_checkpoint(&job));
+        assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is not null and outcome='accepted'",pa![attempt]),1);
+        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
     }
 
     #[test]
@@ -4405,6 +4472,138 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert_eq!(v, "", "verify must confirm red on the test commit and green on the fix commit");
         assert_ne!(job.d["proof"]["a_exit"], 0);
         assert_eq!(job.d["proof"]["b_exit"], 0);
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_acceptance_defer_resumes_through_atomic_settlement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let (a, id, dd, repo) = staged_fixture();
+        let mut job = a.db.jg(id).unwrap();
+        let base = job.s("base");
+        let tests = ["sum".to_string()];
+        let js = json!({"title":"Add instead of subtract","test_cmd":"bash t/run.sh","tests":["sum"],"cause":"subtraction","fix":"use addition"});
+
+        std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
+        let red_title = "add returns a wrong sum";
+        assert!(red_fixture_commit(&a, &mut job, "bash t/run.sh", &tests, red_title)
+            .await.unwrap().is_none());
+        let red_files: Vec<String> = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["diff", "--name-only", &base, "HEAD"])
+                .current_dir(&repo)
+                .output().unwrap().stdout,
+        ).lines().map(str::to_string).collect();
+        let test_commit = head_sha(&repo);
+        persist_staged_handoff(
+            &a.db,
+            &mut job,
+            &[("staged_red", json!({
+                "test_commit": test_commit,
+                "test_cmd": "bash t/run.sh",
+                "tests": tests.clone(),
+                "red_files": red_files.clone(),
+                "title": red_title,
+                "stage": "committed"
+            }))],
+        ).unwrap();
+        std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap();
+        assert!(green_commit(&a, &mut job, &red_files, &test_commit, "bash t/run.sh", &tests,
+                             "Add instead of subtract").await.unwrap().is_none());
+        assert!(verify(&a, &mut job, &js).await.unwrap().is_empty());
+        assert_eq!(job.d["staged_red"]["test_commit"], job.d["proof"]["test_commit"]);
+        assert!(crate::db::valid_git_sha(job.d["staged_red"]["test_commit"].as_str().unwrap()));
+        job.d["f0"] = js.clone();
+        job.d["last_review"] = json!({"model":"codex:reviewer","t":now(),"verdict":{"ok":true,"issues":[]}});
+        a.db.jd(&job);
+        a.db.jset(id, &[("st", json!("review"))]);
+
+        let (attempt, started) = fix_attempt_start(&a, &job, 1, "codex:");
+        assert!(attempt > 0 && started > 0);
+        a.db.0.lock().unwrap().execute_batch(
+            &format!("create trigger fixture_acceptance_failure before update on jobs when old.id={id} begin select raise(ignore); end"),
+        ).unwrap();
+        assert!(matches!(finish_fix_acceptance(&a, &mut job, &js, true, Some((attempt, started))), Err(X::Defer(_))));
+        assert_eq!(a.db.n("select count(*) from fix_attempts where id=? and finished is null and outcome='running'",pa![attempt]), 1);
+        let failed_acceptance = a.db.jg(id).unwrap();
+        assert_eq!(failed_acceptance.d["staged_red"], job.d["staged_red"]);
+        assert_eq!(failed_acceptance.d["staged_green"], job.d["staged_green"]);
+        assert!(failed_acceptance.d["f"].is_null());
+        a.db.run("drop trigger fixture_acceptance_failure", pa![]);
+
+        let observed = a.db.observe_retry(id).unwrap();
+        let mut deferred = observed.job.clone();
+        let delay = deferred_delay(&mut deferred, false, false, false);
+        assert_eq!(deferred.d["deferred_checkpoint"], "verified");
+        a.db.defer_host_retry(&observed, &deferred, now().saturating_add(delay), "fixture acceptance write failure").unwrap();
+        a.db.ks("set", &json!({"staged_tdd":false,"md":{"reviewer":"codex:gpt-5.6-terra"}}));
+
+        let cli = dd.join("review-cli");
+        let review_marker = dd.join("review-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import json,os,pathlib,sys
+args=sys.argv[1:]
+answer=json.dumps({"ok":True,"issues":[]})
+pathlib.Path(args[args.index("-o")+1]).write_text(answer)
+with open(os.environ["APOLLO_FIXTURE_REVIEW_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_REVIEW_MARKER", review_marker.as_os_str());
+
+        let ready = a.db.jg(id).unwrap();
+        assert_eq!(ready.st, "ready");
+        a.db.resume_ci_state(&ready).unwrap();
+        let mut resumed = ready;
+        let result = resume(&a, &mut resumed).await;
+        if let Err(error) = &result {
+            let durable = a.db.jg(id).unwrap();
+            let base = resumed.s("base");
+            let test_commit = resumed.d["staged_red"]["test_commit"].as_str().unwrap_or("");
+            let fix_commit = resumed.d["proof"]["fix_commit"].as_str().unwrap_or("");
+            let unfinished = a.db.n(
+                "select count(*) from fix_attempts where job=? and finished is null",
+                pa![id],
+            );
+            let running = a.db.n(
+                "select count(*) from fix_attempts where job=? and finished is null and outcome='running'",
+                pa![id],
+            );
+            let repo_active = a.db.n("select count(*) from rp where full='o/r' and on_=1", pa![]);
+            panic!(
+                "resume failed: {error}; durable_state={}; snapshot_matches={}; unfinished={unfinished}; running={running}; repo_active={repo_active}; review_ok={}; staged_checkpoint={}; f_object={}; base_valid={}; test_commit_valid={}; fix_commit_valid={}; proof_test_matches={}; proof_green={}; green_matches={}; discard_null={}",
+                durable.st,
+                durable.d == resumed.d,
+                durable.d["last_review"]["verdict"]["ok"] == true,
+                has_staged_checkpoint(&durable),
+                resumed.d["f0"].is_object(),
+                crate::db::valid_git_sha(&base),
+                crate::db::valid_git_sha(test_commit),
+                crate::db::valid_git_sha(fix_commit),
+                resumed.d["proof"]["test_commit"] == resumed.d["staged_red"]["test_commit"],
+                resumed.d["proof"]["b_exit"] == 0,
+                resumed.d["staged_green"].is_null()
+                    || resumed.d["staged_green"]["commit"] == fix_commit,
+                resumed.d["staged_discard"].is_null(),
+            );
+        }
+        assert_eq!(result.unwrap(), js);
+        assert_eq!(std::fs::read_to_string(&review_marker).unwrap().lines().count(), 1);
+
+        let accepted = a.db.jg(id).unwrap();
+        assert_eq!(accepted.d["f"], js);
+        assert!(accepted.d["staged_red"].is_null());
+        assert!(accepted.d["staged_green"].is_null());
+        assert!(accepted.d["red_output"].is_null());
+        assert!(!has_staged_checkpoint(&accepted));
+        assert_eq!(a.db.n("select count(*) from fix_attempts where id=? and finished is not null and outcome='accepted' and gate=''",pa![attempt]), 1);
+        assert_eq!(a.db.n("select count(*) from fix_attempts where job=? and finished is null",pa![id]), 0);
         std::fs::remove_dir_all(dd).unwrap();
     }
 
