@@ -4547,6 +4547,25 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         a.db.resume_ci_state(&ready).unwrap();
         let mut resumed = ready;
         let result = resume(&a, &mut resumed).await;
+        if let Err(error) = &result {
+            let durable = a.db.jg(id).unwrap();
+            let unfinished = a.db.n(
+                "select count(*) from fix_attempts where job=? and finished is null",
+                pa![id],
+            );
+            let running = a.db.n(
+                "select count(*) from fix_attempts where job=? and finished is null and outcome='running'",
+                pa![id],
+            );
+            let repo_active = a.db.n("select count(*) from rp where full='o/r' and on_=1", pa![]);
+            panic!(
+                "resume failed: {error}; durable_state={}; snapshot_matches={}; unfinished={unfinished}; running={running}; repo_active={repo_active}; review_ok={}; staged_checkpoint={}",
+                durable.st,
+                durable.d == resumed.d,
+                durable.d["last_review"]["verdict"]["ok"] == true,
+                has_staged_checkpoint(&durable),
+            );
+        }
         assert_eq!(result.unwrap(), js);
         assert_eq!(std::fs::read_to_string(&review_marker).unwrap().lines().count(), 1);
 
