@@ -17,6 +17,8 @@ const MAX_FINDING_BODY: usize = 6_000;
 const MAX_REQUESTS_PER_HOUR: i64 = 3;
 const MAX_REQUESTS_PER_PR: i64 = 2;
 const CANCELLED_RETRY_MS: i64 = 300_000;
+const INTERRUPTED_REQUEST_ERROR: &str =
+    "request outcome interrupted; verify the GitHub comment before acting";
 const MAX_FIX_CYCLES_PER_PR: i64 = 2;
 pub(crate) static OBSERVATIONS: Semaphore = Semaphore::const_new(2);
 
@@ -753,11 +755,83 @@ pub(crate) fn request_history(db: &crate::db::Db, repo: &str, number: i64) -> Va
     json!({"attempts":rows.len(),"latest":rows.first()})
 }
 
-pub(crate) fn interrupted_requests(db: &crate::db::Db) -> usize {
-    db.ch(
-        "update coderabbit_requests set status='uncertain',error='request outcome interrupted; verify the GitHub comment before acting' where status='sending' and requested_at<?",
-        crate::pa![crate::db::now() - 120_000],
-    )
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SendingRequest {
+    repo: String,
+    number: i64,
+    head: String,
+    requested_at: i64,
+    activation: i64,
+    comment_id: Option<i64>,
+    error: Option<String>,
+}
+
+fn sending_requests(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Vec<SendingRequest>> {
+    let mut statement = tx.prepare(
+        "select repo,number,head,requested_at,activation,comment_id,error from coderabbit_requests where status='sending' order by repo,number,head",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(SendingRequest {
+            repo: row.get(0)?,
+            number: row.get(1)?,
+            head: row.get(2)?,
+            requested_at: row.get(3)?,
+            activation: row.get(4)?,
+            comment_id: row.get(5)?,
+            error: row.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub(crate) fn interrupted_requests(db: &crate::db::Db) -> rusqlite::Result<usize> {
+    let cutoff = crate::db::now() - 120_000;
+    let mut connection = db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = sending_requests(&tx)?;
+    let interrupted = before
+        .iter()
+        .filter(|request| request.requested_at < cutoff)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let changed = tx.execute(
+        "update coderabbit_requests set status='uncertain',error=?1 where status='sending' and requested_at<?2",
+        rusqlite::params![INTERRUPTED_REQUEST_ERROR, cutoff],
+    )?;
+    if changed != interrupted.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let expected_sending = before
+        .into_iter()
+        .filter(|request| request.requested_at >= cutoff)
+        .collect::<Vec<_>>();
+    if sending_requests(&tx)? != expected_sending {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    for request in &interrupted {
+        let persisted: (String, i64, i64, Option<i64>, Option<String>) = tx.query_row(
+            "select status,requested_at,activation,comment_id,error from coderabbit_requests where repo=?1 and number=?2 and head=?3",
+            rusqlite::params![request.repo, request.number, request.head],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?;
+        if persisted
+            != (
+                "uncertain".to_string(),
+                request.requested_at,
+                request.activation,
+                request.comment_id,
+                Some(INTERRUPTED_REQUEST_ERROR.to_string()),
+            )
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+
+    tx.commit()?;
+    Ok(interrupted.len())
 }
 
 fn finding_hash(finding: &Finding) -> String {
@@ -1077,7 +1151,10 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
     {
         return;
     }
-    interrupted_requests(&a.db);
+    if let Err(error) = interrupted_requests(&a.db) {
+        eprintln!("could not recover interrupted CodeRabbit review requests: {error}");
+        return;
+    }
     let repository = match ghj(&["api", &format!("repos/{repo}")], 45).await {
         Ok(value) if public_repository(&value, repo) => value,
         _ => return,
@@ -1606,6 +1683,136 @@ mod tests {
             body: body.into(),
         }
     }
+    fn seed_sending_request(db: &crate::db::Db, number: i64, head: &str, requested_at: i64) {
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "insert into coderabbit_requests(repo,number,head,status,requested_at,activation,comment_id,error) values('o/r',?,?,'sending',?,3,11,'prior error')",
+                rusqlite::params![number, head, requested_at],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn interrupted_request_recovery_transitions_only_stale_sending_rows() {
+        let db = crate::db::Db::mem();
+        let now = crate::db::now();
+        seed_sending_request(&db, 1, HEAD, now - 120_001);
+        seed_sending_request(&db, 2, OLD, now - 60_000);
+        db.0.lock().unwrap().execute(
+            "insert into coderabbit_requests(repo,number,head,status,requested_at,activation,comment_id,error) values('o/r',3,?,'uncertain',?,5,13,'already uncertain')",
+            rusqlite::params![HEAD, now - 500_000],
+        ).unwrap();
+
+        assert_eq!(interrupted_requests(&db).unwrap(), 1);
+
+        let connection = db.0.lock().unwrap();
+        let stale: (String, i64, i64, Option<i64>, Option<String>) = connection
+            .query_row(
+                "select status,requested_at,activation,comment_id,error from coderabbit_requests where repo='o/r' and number=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            stale,
+            (
+                "uncertain".into(),
+                now - 120_001,
+                3,
+                Some(11),
+                Some(INTERRUPTED_REQUEST_ERROR.into())
+            )
+        );
+        let active: (String, i64, i64, Option<i64>, Option<String>) = connection
+            .query_row(
+                "select status,requested_at,activation,comment_id,error from coderabbit_requests where repo='o/r' and number=2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            active,
+            (
+                "sending".into(),
+                now - 60_000,
+                3,
+                Some(11),
+                Some("prior error".into())
+            )
+        );
+        let uncertain: (String, Option<String>) = connection
+            .query_row(
+                "select status,error from coderabbit_requests where repo='o/r' and number=3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            uncertain,
+            ("uncertain".into(), Some("already uncertain".into()))
+        );
+    }
+
+    #[test]
+    fn interrupted_request_recovery_rejects_ignored_update_and_preserves_row() {
+        let db = crate::db::Db::mem();
+        seed_sending_request(&db, 1, HEAD, crate::db::now() - 120_001);
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_interrupted_request before update on coderabbit_requests
+             when old.status='sending'
+             begin select raise(ignore); end;",
+            )
+            .unwrap();
+
+        assert!(interrupted_requests(&db).is_err());
+
+        let connection = db.0.lock().unwrap();
+        let persisted: (String, String) = connection
+            .query_row(
+                "select status,error from coderabbit_requests where repo='o/r' and number=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(persisted, ("sending".into(), "prior error".into()));
+    }
+
+    #[test]
+    fn interrupted_request_recovery_rolls_back_cross_row_trigger_mutation() {
+        let db = crate::db::Db::mem();
+        let now = crate::db::now();
+        seed_sending_request(&db, 1, HEAD, now - 120_001);
+        seed_sending_request(&db, 2, OLD, now - 60_000);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_other_interrupted_request after update of status on coderabbit_requests
+             when old.number=1 and new.status='uncertain'
+             begin update coderabbit_requests set activation=99 where number=2; end;",
+        ).unwrap();
+
+        assert!(interrupted_requests(&db).is_err());
+
+        let connection = db.0.lock().unwrap();
+        let stale: (String, i64, String) = connection
+            .query_row(
+                "select status,activation,error from coderabbit_requests where repo='o/r' and number=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stale, ("sending".into(), 3, "prior error".into()));
+        let active: (String, i64, String) = connection
+            .query_row(
+                "select status,activation,error from coderabbit_requests where repo='o/r' and number=2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(active, ("sending".into(), 3, "prior error".into()));
+    }
+
     #[test]
     fn untrusted_comment_delimiters_are_escaped() {
         assert_eq!(
