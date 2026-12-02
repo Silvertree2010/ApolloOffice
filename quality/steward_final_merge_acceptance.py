@@ -8,11 +8,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import uuid
 
 from steward_process_acceptance import BASE, HEAD, fake_gh, read_value, wait_for
-from watcher_process_acceptance import db_connection, isolated_network, running
+from watcher_process_acceptance import (
+    acceptance_directory,
+    db_connection,
+    isolated_network,
+    running,
+)
 
 
 def github():
@@ -189,7 +193,7 @@ def github():
 
 
 def scenario(source_binary, lost=False, revoke=False, failure=None, negative_group=None):
-    with tempfile.TemporaryDirectory(prefix="apollo-final-merge-") as directory:
+    with acceptance_directory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)

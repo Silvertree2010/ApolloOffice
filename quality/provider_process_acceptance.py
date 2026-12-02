@@ -9,12 +9,16 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
 from watcher_inbox_acceptance import github, query, pending, run_stage, event
-from watcher_process_acceptance import HEAD, db_connection, isolated_network
+from watcher_process_acceptance import (
+    HEAD,
+    acceptance_directory,
+    db_connection,
+    isolated_network,
+)
 
 
 def provider(name):
@@ -75,7 +79,7 @@ def provider(name):
 
 
 def scenario(source_binary, primary, alternate, free_first=False):
-    with tempfile.TemporaryDirectory(prefix="apollo-provider-") as directory:
+    with acceptance_directory(prefix="apollo-provider-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)

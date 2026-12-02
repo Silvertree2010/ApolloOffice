@@ -13,11 +13,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
-from watcher_process_acceptance import db_connection, isolated_network, running
+from watcher_process_acceptance import (
+    acceptance_directory,
+    db_connection,
+    isolated_network,
+    running,
+)
 
 OLD = "a" * 40
 BASE = "b" * 40
@@ -136,7 +140,7 @@ def wait_for(root, process, predicate, label):
 
 
 def scenario(source_binary, submit=False):
-    with tempfile.TemporaryDirectory(prefix="apollo-steward-") as directory:
+    with acceptance_directory(prefix="apollo-steward-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)

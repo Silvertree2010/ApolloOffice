@@ -193,7 +193,15 @@ def wait_for(root, process, predicate, label):
 @contextmanager
 def running(binary, root, env, port=0):
     with (root / "process.log").open("ab") as log:
-        process = subprocess.Popen([str(binary), "--data", str(root / "data"), "--port", str(port), "--quiet"], env=env, cwd=root, stdout=log, stderr=log, start_new_session=True)
+        process_env = {**env, "APOLLO_ACCEPTANCE_ROOT": str(root.resolve())}
+        process = subprocess.Popen(
+            [str(binary), "--data", str(root / "data"), "--port", str(port), "--quiet"],
+            env=process_env,
+            cwd=root,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
         try:
             yield process
         finally:
@@ -205,8 +213,66 @@ def running(binary, root, env, port=0):
             process.wait(timeout=10)
 
 
+def active_acceptance_process_groups(root: Path) -> set[int]:
+    """Return live subprocess groups carrying this fixture's private marker."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        raise RuntimeError("acceptance process cleanup requires Linux /proc")
+    marker = b"APOLLO_ACCEPTANCE_ROOT=" + os.fsencode(root.resolve())
+    own_group = os.getpgrp()
+    groups = set()
+    for entry in proc_root.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            stat = (entry / "stat").read_text(errors="replace")
+            close = stat.rfind(")")
+            if close < 0:
+                continue
+            fields = stat[close + 2 :].split()
+            if len(fields) < 3 or fields[0] in {"Z", "X"}:
+                continue
+            group = int(fields[2])
+            if group == own_group:
+                continue
+            environment = (entry / "environ").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+            continue
+        if marker in environment:
+            groups.add(group)
+    return groups
+
+
+def terminate_acceptance_process_groups(root: Path) -> set[int]:
+    """Kill detached CLI process groups before the fixture tree is removed."""
+    deadline = time.monotonic() + 10
+    terminated = set()
+    while True:
+        groups = active_acceptance_process_groups(root)
+        if not groups:
+            return terminated
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            terminated.add(group)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"acceptance child process groups did not exit: {sorted(groups)}")
+        time.sleep(0.01)
+
+
+@contextmanager
+def acceptance_directory(prefix):
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+        try:
+            yield directory
+        finally:
+            terminate_acceptance_process_groups(Path(directory))
+
+
 def scenario(source_binary, accepted, cursor_restart=False):
-    with tempfile.TemporaryDirectory(prefix="apollo-watcher-") as directory:
+    with acceptance_directory(prefix="apollo-watcher-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)
@@ -430,7 +496,7 @@ def pagination_scenario(source_binary):
     # Exercise real aged-PR polling, not just the JSON normalizer. A PR
     # beyond the old 1000 cap must be found; an absent PR still gets a
     # direct observation, and a failed/inconsistent scan cannot skip either.
-    with tempfile.TemporaryDirectory(prefix="apollo-watcher-pagination-") as directory:
+    with acceptance_directory(prefix="apollo-watcher-pagination-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)
@@ -506,7 +572,7 @@ def pagination_scenario(source_binary):
 
 def scout_pagination_scenario(source_binary):
     """Actual Scout scan, atomic SQLite snapshot, no available worker lanes."""
-    with tempfile.TemporaryDirectory(prefix="apollo-scout-pagination-") as directory:
+    with acceptance_directory(prefix="apollo-scout-pagination-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)

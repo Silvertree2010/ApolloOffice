@@ -12,10 +12,14 @@ import shlex
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 
-from watcher_process_acceptance import db_connection, isolated_network, running
+from watcher_process_acceptance import (
+    acceptance_directory,
+    db_connection,
+    isolated_network,
+    running,
+)
 
 
 def snapshot(root):
@@ -40,7 +44,7 @@ def wait_for(root, process, predicate, label):
 
 
 def scenario(source_binary):
-    with tempfile.TemporaryDirectory(prefix="apollo-scheduler-") as directory:
+    with acceptance_directory(prefix="apollo-scheduler-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)
@@ -148,7 +152,7 @@ def scenario(source_binary):
 
 def startup_recovery_scenario(source_binary):
     """Test the startup transaction before the daemon can dispatch any work."""
-    with tempfile.TemporaryDirectory(prefix="apollo-startup-recovery-") as directory:
+    with acceptance_directory(prefix="apollo-startup-recovery-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)
@@ -245,7 +249,7 @@ def startup_recovery_scenario(source_binary):
 
 def profile_scenario(source_binary):
     # The namespace has only loopback; no real GitHub or provider access.
-    with tempfile.TemporaryDirectory(prefix="apollo-profiles-") as directory:
+    with acceptance_directory(prefix="apollo-profiles-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)
@@ -355,7 +359,7 @@ def profile_scenario(source_binary):
 
 def quota_policy_scenario(source_binary):
     """Real read-only Codex RPC, forecast history, owner API and restart."""
-    with tempfile.TemporaryDirectory(prefix="apollo-quota-policy-") as directory:
+    with acceptance_directory(prefix="apollo-quota-policy-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)
@@ -473,7 +477,7 @@ def report_admission_scenario(source_binary):
     import hashlib
     import threading
 
-    with tempfile.TemporaryDirectory(prefix="apollo-report-admission-") as directory:
+    with acceptance_directory(prefix="apollo-report-admission-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)

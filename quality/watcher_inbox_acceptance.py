@@ -8,10 +8,16 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
-from watcher_process_acceptance import HEAD, db_connection, fake_gh, isolated_network, running
+from watcher_process_acceptance import (
+    HEAD,
+    acceptance_directory,
+    db_connection,
+    fake_gh,
+    isolated_network,
+    running,
+)
 
 
 def github():
@@ -197,7 +203,7 @@ def event(root, text):
 
 
 def scenario(source_binary):
-    with tempfile.TemporaryDirectory(prefix='apollo-inbox-') as directory:
+    with acceptance_directory(prefix='apollo-inbox-') as directory:
         root = Path(directory)
         binary = root / 'apollo-office'
         shutil.copy2(source_binary, binary)
