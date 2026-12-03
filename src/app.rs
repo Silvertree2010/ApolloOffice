@@ -382,6 +382,7 @@ impl App {
         chg();
     }
 
+    #[cfg(test)]
     pub fn tok(&self, w: &str, i: i64, o: i64) {
         self.db.run("insert into tok(day,w,tin,tout) values(?,?,?,?) on conflict(day,w) do update set tin=tin+excluded.tin, tout=tout+excluded.tout", pa![crate::db::day(), w.to_string(), i, o]);
     }

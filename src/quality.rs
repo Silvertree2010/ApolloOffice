@@ -199,6 +199,9 @@ pub async fn prepare(a: &Ax, j: &mut Job) -> R<()> {
             o.ef = Some("medium");
             let (_, mut plan) = match ask(a, o).await {
                 Ok(result) => result,
+                Err(error @ X::Back(_)) | Err(error @ X::Drop(_)) | Err(error @ X::Defer(_)) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     feedback = format!("planner {planner} failed: {error}");
                     a.say("quality", &crate::sh::head(&feedback, 500), Some(j.id));
@@ -306,14 +309,7 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_acceptance_planner_falls_back_without_weakening_baseline_proof() {
-        use std::os::unix::fs::PermissionsExt;
-        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
-        let dd = std::env::temp_dir().join(format!(
-            "apollo-planner-{}",
-            hex::encode(rand::random::<[u8; 8]>())
-        ));
+    fn planner_fixture(dd: &std::path::Path) -> (std::sync::Arc<crate::app::App>, Job) {
         let repo = dd.join("work/o__r");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
@@ -342,20 +338,6 @@ mod tests {
             "original",
         ]);
         let base = git(&["rev-parse", "HEAD"]);
-        let script="import os,pathlib,subprocess,sys\np=pathlib.Path(os.environ['APOLLO_SOURCE_ROOT'])/'value.py'\nr=subprocess.run([sys.executable,str(p)],capture_output=True,text=True)\nok=r.returncode==0 and r.stdout.strip()=='13'\nprint('APOLLO_CHECK:sum_behavior:'+('PASS' if ok else 'FAIL'))\nsys.exit(0 if ok else 1)\n";
-        let answer = json!({"checks":["sum_behavior"],"script":script}).to_string();
-        let cc = dd.join("claude");
-        let cx = dd.join("codex");
-        std::fs::write(&cc,"#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nprint('controlled planner failure',file=sys.stderr)\nsys.exit(2)\n").unwrap();
-        std::fs::write(&cx,format!("#!/usr/bin/python3\nimport sys,json,pathlib\na=sys.argv[1:];prompt=sys.stdin.read()\ncall_file=pathlib.Path(__file__+'.calls');n=int(call_file.read_text())+1 if call_file.exists() else 1;call_file.write_text(str(n))\nassert ('controlled planner failure' if n==1 else 'ModuleNotFoundError') in prompt\nassert not any('mcp_servers.office' in v for v in a)\nanswer={}\nif n==1:\n bad=json.loads(answer);bad['script']='# APOLLO_SOURCE_ROOT\\nimport no_such_dependency_for_acceptance\\n';answer=json.dumps(bad)\npathlib.Path(a[a.index('-o')+1]).write_text(answer)\nprint(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':answer}}}}))\nprint(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':1,'output_tokens':1}}}}))\n",json!(answer))).unwrap();
-        for p in [&cc, &cx] {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
-        let _claude_env =
-            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", cc.as_os_str());
-        let _codex_env =
-            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", cx.as_os_str());
         let db = crate::db::Db::mem();
         db.ks(
             "set",
@@ -375,8 +357,50 @@ mod tests {
             None,
             0.0,
         );
-        let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "x".into()));
-        let mut job = a.db.jg(id).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(db, dd.to_path_buf(), 1, "x".into()));
+        let job = app.db.jg(id).unwrap();
+        (app, job)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_acceptance_planner_falls_back_without_weakening_baseline_proof() {
+        use std::os::unix::fs::PermissionsExt;
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let dd = std::env::temp_dir().join(format!(
+            "apollo-planner-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dd).unwrap();
+        let repo = dd.join("work/o__r");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let script="import os,pathlib,subprocess,sys\np=pathlib.Path(os.environ['APOLLO_SOURCE_ROOT'])/'value.py'\nr=subprocess.run([sys.executable,str(p)],capture_output=True,text=True)\nok=r.returncode==0 and r.stdout.strip()=='13'\nprint('APOLLO_CHECK:sum_behavior:'+('PASS' if ok else 'FAIL'))\nsys.exit(0 if ok else 1)\n";
+        let answer = json!({"checks":["sum_behavior"],"script":script}).to_string();
+        let cc = dd.join("claude");
+        let cx = dd.join("codex");
+        std::fs::write(&cc,"#!/usr/bin/python3\nimport json,sys\nsys.stdin.read()\nprint(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True,'result':'controlled planner failure','usage':{'input_tokens':1,'cache_creation_input_tokens':0,'cache_read_input_tokens':0,'output_tokens':1},'total_cost_usd':0.0}))\nsys.exit(2)\n").unwrap();
+        std::fs::write(&cx,format!("#!/usr/bin/python3\nimport sys,json,pathlib\na=sys.argv[1:];prompt=sys.stdin.read()\ncall_file=pathlib.Path(__file__+'.calls');n=int(call_file.read_text())+1 if call_file.exists() else 1;call_file.write_text(str(n))\nassert ('controlled planner failure' if n==1 else 'ModuleNotFoundError') in prompt\nassert not any('mcp_servers.office' in v for v in a)\nanswer={}\nif n==1:\n bad=json.loads(answer);bad['script']='# APOLLO_SOURCE_ROOT\\nimport no_such_dependency_for_acceptance\\n';answer=json.dumps(bad)\npathlib.Path(a[a.index('-o')+1]).write_text(answer)\nprint(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':answer}}}}))\nprint(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':1,'output_tokens':1}}}}))\n",json!(answer))).unwrap();
+        for p in [&cc, &cx] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
+        let _claude_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", cc.as_os_str());
+        let _codex_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", cx.as_os_str());
+        let (a, mut job) = planner_fixture(&dd);
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&a, &mut job)).await;
         result.expect("acceptance planner must complete").unwrap();
@@ -389,6 +413,59 @@ mod tests {
         assert_eq!(job.d["acceptance"]["baseline_run"]["exit"], 1);
         assert_eq!(git(&["status", "--porcelain"]), "");
         assert_eq!(planner_candidates("cc:sonnet"), vec!["cc:sonnet", "codex:"]);
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_provider_usage_stops_acceptance_planner_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let dd = std::env::temp_dir().join(format!(
+            "apollo-planner-uncertain-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dd).unwrap();
+        let cc = dd.join("claude");
+        let cx = dd.join("codex");
+        std::fs::write(
+            &cc,
+            "#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nprint('controlled planner failure',file=sys.stderr)\nsys.exit(2)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &cx,
+            "#!/usr/bin/python3\nfrom pathlib import Path\nPath(__file__+'.called').touch()\nraise SystemExit(0)\n",
+        )
+        .unwrap();
+        for path in [&cc, &cx] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
+        let _claude_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", cc.as_os_str());
+        let _codex_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", cx.as_os_str());
+        let (app, mut job) = planner_fixture(&dd);
+
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&app, &mut job))
+                .await
+                .expect("uncertain provider usage must terminate planner fallback");
+        assert!(
+            matches!(result, Err(X::Defer(ref reason)) if reason.contains("provider usage is incomplete")),
+            "unexpected planner result: {result:?}"
+        );
+        assert!(!cx.with_extension("called").exists());
+        assert_eq!(
+            app.db
+                .try_n(
+                    "select count(*) from cost where state='uncertain' and usage_complete=0 and md='cc:sonnet'",
+                    crate::pa![],
+                )
+                .unwrap(),
+            1
+        );
         std::fs::remove_dir_all(dd).unwrap();
     }
 

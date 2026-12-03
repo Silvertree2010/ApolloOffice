@@ -214,33 +214,172 @@ fn repo_budget(a: &Ax, r: &str) -> Option<String> {
     ))
 }
 
-pub fn cost(a: &Ax, o: &Ask, u: [i64; 4], usd: Option<f64>) {
-    a.tok(o.w, u[0] + u[1] + u[2], u[3]);
-    if u.iter().all(|x| *x == 0) && usd.is_none() {
-        return;
+#[derive(Clone, Copy, Debug, Default)]
+struct UsageSnapshot {
+    tokens: [i64; 4],
+    complete: bool,
+    seen: bool,
+}
+
+fn non_negative_count(value: &Value, key: &str) -> Option<i64> {
+    value.get(key)?.as_i64().filter(|count| *count >= 0)
+}
+
+fn optional_non_negative_count(value: &Value, key: &str) -> Option<i64> {
+    match value.get(key) {
+        None | Some(Value::Null) => Some(0),
+        Some(value) => value.as_i64().filter(|count| *count >= 0),
     }
-    let sub = matches!(crate::prov::parse(&o.md).0, "cc" | "codex");
-    let c = usd.or_else(|| {
-        crate::prov::px(a, &o.md).map(|x| (0..4).map(|i| u[i] as f64 * x[i]).sum::<f64>() / 1e6)
-    });
-    let rp = o
-        .repo
-        .clone()
-        .or_else(|| o.job.and_then(|j| a.db.jg(j)).map(|j| j.repo))
-        .unwrap_or_default();
-    a.db.run("insert into cost(t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd) values(?,?,?,?,?,?,?,?,?,?,?,?)", crate::pa![crate::db::now(), crate::db::day(), o.job, rp.clone(), o.w.to_string(), o.md.clone(), sub as i64, u[0], u[1], u[2], u[3], c]);
-    if sub {
-        return;
+}
+
+fn claude_usage(value: &Value) -> Option<[i64; 4]> {
+    Some([
+        non_negative_count(value, "input_tokens")?,
+        optional_non_negative_count(value, "cache_creation_input_tokens")?,
+        optional_non_negative_count(value, "cache_read_input_tokens")?,
+        non_negative_count(value, "output_tokens")?,
+    ])
+}
+
+fn codex_usage(value: &Value) -> Option<[i64; 4]> {
+    let input = non_negative_count(value, "input_tokens")?;
+    let cached = optional_non_negative_count(value, "cached_input_tokens")?;
+    if cached > input {
+        return None;
     }
-    let d = crate::db::day();
-    let bd = a.set()["budday"].as_f64().unwrap_or(0.0);
-    if bd > 0.0 {
+    Some([
+        input - cached,
+        0,
+        cached,
+        non_negative_count(value, "output_tokens")?,
+    ])
+}
+
+fn api_usage(provider: &str, format: &str, value: &Value) -> Option<[i64; 4]> {
+    if value["usage_unavailable"] == true {
+        return None;
+    }
+    if format == "anthropic" {
+        return claude_usage(&value["usage"]);
+    }
+    if provider == "ollama" {
+        return Some([
+            non_negative_count(value, "prompt_eval_count")?,
+            0,
+            0,
+            non_negative_count(value, "eval_count")?,
+        ]);
+    }
+    let usage = &value["usage"];
+    let input = non_negative_count(usage, "prompt_tokens")?;
+    let cached = optional_non_negative_count(&usage["prompt_tokens_details"], "cached_tokens")?;
+    if cached > input {
+        return None;
+    }
+    Some([
+        input - cached,
+        0,
+        cached,
+        non_negative_count(usage, "completion_tokens")?,
+    ])
+}
+
+fn observed_usage(tokens: Option<[i64; 4]>) -> UsageSnapshot {
+    UsageSnapshot {
+        tokens: tokens.unwrap_or([0; 4]),
+        complete: tokens.is_some(),
+        seen: true,
+    }
+}
+
+fn reserve_cost(a: &Ax, request: &Ask) -> R<crate::db::ProviderUsageReceipt> {
+    let repo = match (&request.repo, request.job) {
+        (Some(repo), Some(job)) => {
+            if a.db.jg(job).as_ref().map(|value| value.repo.as_str()) != Some(repo.as_str()) {
+                return Err(X::Defer("provider repository context changed".into()));
+            }
+            repo.clone()
+        }
+        (Some(repo), None) => repo.clone(),
+        (None, Some(job)) => {
+            a.db.jg(job)
+                .map(|value| value.repo)
+                .ok_or_else(|| X::Defer("provider job context unavailable".into()))?
+        }
+        (None, None) => String::new(),
+    };
+    let subscription = matches!(crate::prov::parse(&request.md).0, "cc" | "codex");
+    a.db.reserve_provider_usage(
+        request.job,
+        repo,
+        request.w.to_string(),
+        request.md.clone(),
+        subscription,
+    )
+    .map_err(|error| {
+        eprintln!("provider usage reservation failed: {error}");
+        X::Defer("provider usage ledger unavailable; waiting for database recovery".into())
+    })
+}
+
+fn record_provider_failure_after_uncertain_usage(a: &Ax, provider: &str, error: &X) {
+    let kind = match error {
+        X::Lim(_) => Some("quota"),
+        X::Net(_) => Some("network"),
+        _ => None,
+    };
+    if let Some(kind) = kind {
+        if let Err(storage_error) = a.record_provider_failure(provider, kind, crate::db::now()) {
+            eprintln!("provider failure persistence failed after uncertain usage: {storage_error}");
+        }
+    }
+}
+
+fn persist_cost(
+    a: &Ax,
+    receipt: &crate::db::ProviderUsageReceipt,
+    usage: UsageSnapshot,
+    reported_usd: Option<f64>,
+) -> R<()> {
+    let usd = match reported_usd {
+        Some(value) => Some(value),
+        None => crate::prov::px(a, &receipt.model).and_then(|prices| {
+            if prices
+                .iter()
+                .any(|price| !price.is_finite() || *price < 0.0)
+            {
+                return None;
+            }
+            let total = (0..4)
+                .map(|index| usage.tokens[index] as f64 * prices[index])
+                .sum::<f64>()
+                / 1e6;
+            (total.is_finite() && total >= 0.0).then_some(total)
+        }),
+    };
+    a.db.finish_provider_usage(receipt, usage.tokens, usd, usage.complete)
+        .map_err(|error| {
+            eprintln!("provider usage ledger finalization failed: {error}");
+            X::Defer("provider usage ledger unavailable; waiting for database recovery".into())
+        })?;
+
+    if !usage.complete {
+        a.tick();
+        return Ok(());
+    }
+    if receipt.subscription {
+        return Ok(());
+    }
+
+    let day = &receipt.day;
+    let global_budget = a.set()["budday"].as_f64().unwrap_or(0.0);
+    if global_budget > 0.0 {
         match a.db.try_usd(None) {
-            Ok(used) if used >= bd && a.db.kg("bud.n").as_str() != Some(&d) => {
-                a.db.ks("bud.n", &json!(d));
+            Ok(used) if used >= global_budget && a.db.kg("bud.n").as_str() != Some(day) => {
+                a.db.ks("bud.n", &json!(day));
                 a.note(
                     "Budget reached",
-                    &format!("The daily budget of ${bd:.2} is used up. The office pauses until midnight."),
+                    &format!("The daily budget of ${global_budget:.2} is used up. The office pauses until midnight."),
                     4,
                 );
                 a.tick();
@@ -249,18 +388,56 @@ pub fn cost(a: &Ax, o: &Ask, u: [i64; 4], usd: Option<f64>) {
             _ => {}
         }
     }
-    if rp.is_empty() {
-        return;
+    if receipt.repo.is_empty() {
+        return Ok(());
     }
-    let k = format!("bud.n:{rp}");
-    if repo_budget(a, &rp).is_some() && a.db.kg(&k).as_str() != Some(&d) {
-        a.db.ks(&k, &json!(d));
+    let key = format!("bud.n:{}", receipt.repo);
+    if matches!(repo_budget(a, &receipt.repo), Some(reason) if reason.contains("reached its daily budget"))
+        && a.db.kg(&key).as_str() != Some(day)
+    {
+        a.db.ks(&key, &json!(day));
         a.note(
             "Budget reached",
-            &format!("{rp} used up its daily budget. Its jobs wait until midnight."),
+            &format!(
+                "{} used up its daily budget. Its jobs wait until midnight.",
+                receipt.repo
+            ),
             4,
         );
     }
+    Ok(())
+}
+
+fn record_cost(
+    a: &Ax,
+    receipt: &crate::db::ProviderUsageReceipt,
+    usage: UsageSnapshot,
+    reported_usd: Option<f64>,
+) -> R<()> {
+    persist_cost(a, receipt, usage, reported_usd)?;
+    if usage.complete {
+        Ok(())
+    } else {
+        Err(X::Defer(
+            "provider usage is incomplete; the attempt needs reconciliation".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+fn cost(a: &Ax, request: &Ask, tokens: [i64; 4], usd: Option<f64>) {
+    let receipt = reserve_cost(a, request).expect("test provider usage reservation");
+    record_cost(
+        a,
+        &receipt,
+        UsageSnapshot {
+            tokens,
+            complete: true,
+            seen: true,
+        },
+        usd,
+    )
+    .expect("test provider usage finalization");
 }
 
 // Recheck owner policy for each actual provider attempt, not just at the
@@ -485,7 +662,8 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
     let txt = Mutex::new(String::new());
     let err = Mutex::new(String::new());
     let terminal = Mutex::new(None);
-    let us = Mutex::new(([0i64; 4], None::<f64>));
+    let us = Mutex::new(UsageSnapshot::default());
+    let reported_usd = Mutex::new(None::<f64>);
     let ax = a.clone();
     let w = o.w;
     let j = o.job;
@@ -524,16 +702,13 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
             }
             "result" => {
                 *txt.lock().unwrap() = d["result"].as_str().unwrap_or("").to_string();
-                let u = &d["usage"];
-                *us.lock().unwrap() = (
-                    [
-                        u["input_tokens"].as_i64().unwrap_or(0),
-                        u["cache_creation_input_tokens"].as_i64().unwrap_or(0),
-                        u["cache_read_input_tokens"].as_i64().unwrap_or(0),
-                        u["output_tokens"].as_i64().unwrap_or(0),
-                    ],
-                    d["total_cost_usd"].as_f64(),
-                );
+                let mut usage = us.lock().unwrap();
+                if usage.seen {
+                    usage.complete = false;
+                } else {
+                    *usage = observed_usage(claude_usage(&d["usage"]));
+                    *reported_usd.lock().unwrap() = d["total_cost_usd"].as_f64();
+                }
                 let mut status = terminal.lock().unwrap();
                 record_claude_terminal(&mut status, &d);
                 if *status != Some(true) {
@@ -575,6 +750,7 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
             return Err(e);
         }
     }
+    let receipt = reserve_cost(a, &o)?;
     let r = run(
         &tool("claude"),
         &av,
@@ -599,15 +775,22 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
         let _ = std::fs::remove_file(f);
         let _ = std::fs::remove_file(tf);
     }
-    let (u, c) = *us.lock().unwrap();
-    cost(a, &o, u, c);
+    let usage = *us.lock().unwrap();
+    let reported_usd = *reported_usd.lock().unwrap();
     let txt = txt.into_inner().unwrap();
     let er = format!(
         "{} {}",
         err.into_inner().unwrap(),
         crate::sh::last(&r.e, 500)
     );
-    claude_result(txt, &er, terminal.into_inner().unwrap(), r.c)
+    let result = claude_result(txt, &er, terminal.into_inner().unwrap(), r.c);
+    if !usage.complete {
+        if let Err(error) = &result {
+            record_provider_failure_after_uncertain_usage(a, "cc", error);
+        }
+    }
+    record_cost(a, &receipt, usage, reported_usd)?;
+    result
 }
 
 // A completed agent message (or --output-last-message file) is not a
@@ -717,7 +900,7 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
     let txt = Mutex::new(String::new());
     let err = Mutex::new(String::new());
     let terminal = Mutex::new(None);
-    let us = Mutex::new([0i64; 4]);
+    let us = Mutex::new(UsageSnapshot::default());
     let ax = a.clone();
     let (w, j) = (o.w, o.job);
     let ln = |l: &str| {
@@ -749,12 +932,12 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
                 }
             }
             "turn.completed" => {
-                let u = &d["usage"];
-                let ci = u["cached_input_tokens"].as_i64().unwrap_or(0);
-                let mut g = us.lock().unwrap();
-                g[0] += (u["input_tokens"].as_i64().unwrap_or(0) - ci).max(0);
-                g[2] += ci;
-                g[3] += u["output_tokens"].as_i64().unwrap_or(0);
+                let mut usage = us.lock().unwrap();
+                if usage.seen {
+                    usage.complete = false;
+                } else {
+                    *usage = observed_usage(codex_usage(&d["usage"]));
+                }
             }
             "turn.failed" | "error" => {
                 let m = d["error"]["message"]
@@ -767,6 +950,7 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
             _ => {}
         }
     };
+    let receipt = reserve_cost(a, &o)?;
     let r = run(
         &tool("codex"),
         &av,
@@ -788,14 +972,20 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
         txt = std::fs::read_to_string(&lf).unwrap_or_default();
     }
     let _ = std::fs::remove_dir_all(&rd);
-    let u = *us.lock().unwrap();
-    cost(a, &o, u, None);
+    let usage = *us.lock().unwrap();
     let er = format!(
         "{} {}",
         err.into_inner().unwrap(),
         crate::sh::last(&r.e, 500)
     );
-    codex_result(txt, &er, terminal.into_inner().unwrap(), r.c)
+    let result = codex_result(txt, &er, terminal.into_inner().unwrap(), r.c);
+    if !usage.complete {
+        if let Err(error) = &result {
+            record_provider_failure_after_uncertain_usage(a, "codex", error);
+        }
+    }
+    record_cost(a, &receipt, usage, None)?;
+    result
 }
 
 async fn post(a: &Ax, u: &str, h: &[(&'static str, String)], b: &Value, t: Duration) -> R<Value> {
@@ -872,6 +1062,54 @@ async fn post(a: &Ax, u: &str, h: &[(&'static str, String)], b: &Value, t: Durat
     serde_json::from_str(&tx).map_err(|e| X::E(format!("unreadable answer: {e}")))
 }
 
+struct AccountedPost<'a> {
+    provider: &'a str,
+    format: &'a str,
+    url: &'a str,
+    headers: &'a [(&'static str, String)],
+    body: &'a Value,
+    timeout: Duration,
+}
+
+async fn post_accounted(a: &Ax, request: &Ask, post_request: AccountedPost<'_>) -> R<Value> {
+    let receipt = reserve_cost(a, request)?;
+    match post(
+        a,
+        post_request.url,
+        post_request.headers,
+        post_request.body,
+        post_request.timeout,
+    )
+    .await
+    {
+        Ok(response) => {
+            if response["usage_unavailable"] == true {
+                a.say(
+                    request.w,
+                    "ACP did not report token usage for a cancelled native action; token accounting for this turn is incomplete.",
+                    request.job,
+                );
+            }
+            let usage = observed_usage(api_usage(
+                post_request.provider,
+                post_request.format,
+                &response,
+            ));
+            record_cost(a, &receipt, usage, None)?;
+            Ok(response)
+        }
+        Err(error) => {
+            eprintln!("provider request failed after usage reservation: {error}");
+            let persistence = persist_cost(a, &receipt, observed_usage(None), None);
+            record_provider_failure_after_uncertain_usage(a, post_request.provider, &error);
+            persistence?;
+            Err(X::Defer(
+                "provider request outcome or usage could not be confirmed; the attempt needs reconciliation".into(),
+            ))
+        }
+    }
+}
+
 fn unthink(t: &str) -> String {
     regex::Regex::new(r"(?s)<think>.*?</think>")
         .unwrap()
@@ -923,7 +1161,6 @@ async fn api(a: &Ax, o: Ask) -> R<(String, Value)> {
             .max(Duration::from_secs(5))
     };
     a.st(o.w, "work", o.job, "");
-    let mut u = [0i64; 4];
     let say = |t: &str| {
         let s = unthink(t);
         if !s.is_empty() && !s.starts_with("```") && !s.starts_with('{') {
@@ -988,10 +1225,20 @@ async fn api(a: &Ax, o: Ask) -> R<(String, Value)> {
                 if !tools.is_empty() {
                     b["tools"] = json!(tools);
                 }
-                let r = post(a, &format!("{base}/v1/messages"), &h, &b, left()).await?;
-                for (i, k) in ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].iter().enumerate() {
-                    u[i] += r["usage"][k].as_i64().unwrap_or(0);
-                }
+                let url = format!("{base}/v1/messages");
+                let r = post_accounted(
+                    a,
+                    &o,
+                    AccountedPost {
+                        provider: id,
+                        format: fmt,
+                        url: &url,
+                        headers: &h,
+                        body: &b,
+                        timeout: left(),
+                    },
+                )
+                .await?;
                 let ct = r["content"].as_array().cloned().unwrap_or_default();
                 let txt: String = ct.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
                 say(&txt);
@@ -1047,14 +1294,24 @@ async fn api(a: &Ax, o: Ask) -> R<(String, Value)> {
                     b["stream"] = json!(false);
                     b["options"] = json!({"num_ctx": a.set()["prov"]["ollama"]["ctx"].as_i64().unwrap_or(32768)});
                 }
-                let r = post(a, &if ol { format!("{base}/api/chat") } else { format!("{base}/chat/completions") }, &h, &b, left()).await?;
-                if r["usage_unavailable"] == true {
-                    a.say(o.w, "ACP did not report token usage for a cancelled native action; token accounting for this turn is incomplete.", o.job);
-                }
-                let ci = r["usage"]["prompt_tokens_details"]["cached_tokens"].as_i64().unwrap_or(0);
-                u[0] += (r["usage"]["prompt_tokens"].as_i64().or(r["prompt_eval_count"].as_i64()).unwrap_or(0) - ci).max(0);
-                u[2] += ci;
-                u[3] += r["usage"]["completion_tokens"].as_i64().or(r["eval_count"].as_i64()).unwrap_or(0);
+                let url = if ol {
+                    format!("{base}/api/chat")
+                } else {
+                    format!("{base}/chat/completions")
+                };
+                let r = post_accounted(
+                    a,
+                    &o,
+                    AccountedPost {
+                        provider: id,
+                        format: fmt,
+                        url: &url,
+                        headers: &h,
+                        body: &b,
+                        timeout: left(),
+                    },
+                )
+                .await?;
                 let m = if ol { r["message"].clone() } else { r["choices"][0]["message"].clone() };
                 let txt = m["content"].as_str().unwrap_or("").to_string();
                 say(&txt);
@@ -1085,7 +1342,6 @@ async fn api(a: &Ax, o: Ask) -> R<(String, Value)> {
         Err(X::E(format!("too many steps (limit {mx})")))
     }
     .await;
-    cost(a, &o, u, None);
     let txt = res?;
     if txt.trim().is_empty() {
         return Err(X::E(format!(
@@ -1281,7 +1537,7 @@ mod t {
 
     #[tokio::test]
     async fn unknown_repository_cost_defers_before_provider_dispatch() {
-        let (a, seen, dd) = fake("anthropic").await;
+        let (a, seen, dd) = fake("anthropic", false).await;
         a.db.run("insert into rp(full,bud) values('o/r',1.0)", vec![]);
         a.db.run(
             "insert into cost(day,repo,sub,usd) values(?,'o/r',0,null)",
@@ -1440,6 +1696,7 @@ mod t {
 
     async fn fake(
         fmt: &'static str,
+        omit_first_usage: bool,
     ) -> (
         std::sync::Arc<crate::app::App>,
         std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
@@ -1456,6 +1713,9 @@ mod t {
                     g.len()
                 };
                 axum::Json(match (fmt, n) {
+                    ("anthropic", 1) if omit_first_usage => {
+                        json!({"content": [{"type": "tool_use", "id": "t1", "name": "sh", "input": {"cmd": "echo hi > usage-side-effect"}}], "stop_reason": "tool_use"})
+                    }
                     ("anthropic", 1) => {
                         json!({"content": [{"type": "text", "text": "looking"}, {"type": "tool_use", "id": "t1", "name": "ls", "input": {"path": "."}}], "stop_reason": "tool_use", "usage": {"input_tokens": 10, "output_tokens": 5}})
                     }
@@ -1466,7 +1726,7 @@ mod t {
                         json!({"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "sh", "arguments": {"cmd": "echo hi"}}}]}, "done_reason": "stop", "prompt_eval_count": 7, "eval_count": 3})
                     }
                     _ => {
-                        json!({"message": {"role": "assistant", "content": "<think>x</think>{\"ok\": true}"}, "done_reason": "stop"})
+                        json!({"message": {"role": "assistant", "content": "<think>x</think>{\"ok\": true}"}, "done_reason": "stop", "prompt_eval_count": 8, "eval_count": 2})
                     }
                 })
             }
@@ -1504,7 +1764,7 @@ mod t {
             ("anthropic", "anthropic:claude-sonnet-5-5"),
             ("ollama", "ollama:qwen3:14b"),
         ] {
-            let (a, seen, dd) = fake(fmt).await;
+            let (a, seen, dd) = fake(fmt, false).await;
             let mut o = Ask::new("fixer", md.into(), "sys".into(), "go".into());
             o.turns = 5;
             o.rn = Some(Rn {
@@ -1546,6 +1806,45 @@ mod t {
             }
             let _ = std::fs::remove_dir_all(dd);
         }
+    }
+
+    #[tokio::test]
+    async fn api_incomplete_usage_defers_before_tool_execution() {
+        let (a, seen, dd) = fake("anthropic", true).await;
+        let mut request = Ask::new(
+            "fixer",
+            "anthropic:claude-sonnet-5-5".into(),
+            "sys".into(),
+            "go".into(),
+        );
+        request.rn = Some(Rn {
+            h: "local".into(),
+            dir: dd.join("repo").display().to_string(),
+            w: String::new(),
+            md: String::new(),
+            staged: false,
+        });
+
+        assert!(matches!(
+            ask1(&a, request).await,
+            Err(X::Defer(reason)) if reason.contains("provider usage is incomplete")
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(!dd.join("repo/usage-side-effect").exists());
+        assert_eq!(
+            a.db.try_n(
+                "select count(*) from cost where state='uncertain' and usage_complete=0",
+                crate::pa![],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            a.db.try_n("select count(*) from tok", crate::pa![])
+                .unwrap(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(dd);
     }
 
     #[test]
