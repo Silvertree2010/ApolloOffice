@@ -739,6 +739,21 @@ mod provider_limit_tests {
         a.lv.lock().unwrap().o.man = true;
         assert!(a.hold("fixer"));
     }
+
+    #[test]
+    fn unknown_paid_cost_pauses_configured_global_budget() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        a.db.ks("set", &json!({"budday": 1.0}));
+        a.db.run(
+            "insert into cost(day,repo,sub,usd) values(?,'o/r',0,null)",
+            crate::pa![crate::db::day()],
+        );
+
+        a.tick();
+
+        assert!(a.hold("fixer"));
+        assert!(a.lv.lock().unwrap().o.pause.contains("ledger unavailable"));
+    }
 }
 
 #[cfg(test)]

@@ -770,18 +770,19 @@ impl Db {
 
     pub fn try_usd(&self, r: Option<&str>) -> rusqlite::Result<f64> {
         let c = self.0.lock().unwrap();
-        match r {
+        let total: Option<f64> = match r {
             Some(repo) => c.query_row(
-                "select coalesce(sum(usd),0.0) from cost where day=? and sub=0 and repo=?",
+                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=? and repo=?",
                 rusqlite::params![day(), repo],
-                |r| r.get(0),
-            ),
+                |row| row.get(0),
+            )?,
             None => c.query_row(
-                "select coalesce(sum(usd),0.0) from cost where day=? and sub=0",
+                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=?",
                 [day()],
-                |r| r.get(0),
-            ),
-        }
+                |row| row.get(0),
+            )?,
+        };
+        total.ok_or(rusqlite::Error::InvalidQuery)
     }
 
     pub fn all(&self, s: &str, p: P) -> Vec<Value> {
@@ -1484,20 +1485,6 @@ impl Db {
 
     pub fn kd(&self, k: &str) {
         self.run("delete from kv where k=?", crate::pa![k.to_string()]);
-    }
-
-    pub fn usd(&self, r: Option<&str>) -> f64 {
-        let v = match r {
-            Some(r) => self.one(
-                "select coalesce(sum(usd),0) s from cost where day=? and sub=0 and repo=?",
-                crate::pa![day(), r.to_string()],
-            ),
-            None => self.one(
-                "select coalesce(sum(usd),0) s from cost where day=? and sub=0",
-                crate::pa![day()],
-            ),
-        };
-        v.and_then(|x| x["s"].as_f64()).unwrap_or(0.0)
     }
 
     /// Fail closed when a prerequisite has not completed and its PR has not merged.
@@ -4492,6 +4479,69 @@ mod strict_db_tests {
         assert_eq!(db.try_usd(None).unwrap(), 0.0);
         db.run("drop table cost", vec![]);
         assert!(db.try_usd(None).is_err());
+    }
+
+    #[test]
+    fn unknown_paid_costs_fail_closed_for_daily_budgets() {
+        let db = Db::mem();
+        let today = day();
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'o/r', 0, 0.25)",
+            crate::pa![today.clone()],
+        );
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'other/repo', 0, null)",
+            crate::pa![today.clone()],
+        );
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'o/r', 1, null)",
+            crate::pa![today.clone()],
+        );
+
+        assert_eq!(db.try_usd(Some("o/r")).unwrap(), 0.25);
+        assert!(db.try_usd(None).is_err());
+
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'o/r', null, null)",
+            crate::pa![today],
+        );
+        assert!(db.try_usd(Some("o/r")).is_err());
+    }
+
+    #[test]
+    fn invalid_subscription_metadata_fails_closed_for_daily_budgets() {
+        let db = Db::mem();
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'o/r', 2, 0.25)",
+            crate::pa![day()],
+        );
+
+        assert!(db.try_usd(None).is_err());
+        assert!(db.try_usd(Some("o/r")).is_err());
+    }
+
+    #[test]
+    fn non_numeric_paid_cost_fails_closed_for_daily_budgets() {
+        let db = Db::mem();
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'o/r', 0, 'corrupt')",
+            crate::pa![day()],
+        );
+
+        assert!(db.try_usd(None).is_err());
+        assert!(db.try_usd(Some("o/r")).is_err());
+    }
+
+    #[test]
+    fn negative_paid_cost_fails_closed_for_daily_budgets() {
+        let db = Db::mem();
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'o/r', 0, -0.25)",
+            crate::pa![day()],
+        );
+
+        assert!(db.try_usd(None).is_err());
+        assert!(db.try_usd(Some("o/r")).is_err());
     }
 }
 

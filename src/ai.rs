@@ -234,14 +234,20 @@ pub fn cost(a: &Ax, o: &Ask, u: [i64; 4], usd: Option<f64>) {
     }
     let d = crate::db::day();
     let bd = a.set()["budday"].as_f64().unwrap_or(0.0);
-    if bd > 0.0 && a.db.usd(None) >= bd && a.db.kg("bud.n").as_str() != Some(&d) {
-        a.db.ks("bud.n", &json!(d));
-        a.note(
-            "Budget reached",
-            &format!("The daily budget of ${bd:.2} is used up. The office pauses until midnight."),
-            4,
-        );
-        a.tick();
+    if bd > 0.0 {
+        match a.db.try_usd(None) {
+            Ok(used) if used >= bd && a.db.kg("bud.n").as_str() != Some(&d) => {
+                a.db.ks("bud.n", &json!(d));
+                a.note(
+                    "Budget reached",
+                    &format!("The daily budget of ${bd:.2} is used up. The office pauses until midnight."),
+                    4,
+                );
+                a.tick();
+            }
+            Err(_) => a.tick(),
+            _ => {}
+        }
     }
     if rp.is_empty() {
         return;
@@ -1248,6 +1254,53 @@ mod t {
             1
         );
         assert!(owner_admission(&a, None, request.repo.as_deref()).is_ok());
+    }
+
+    #[test]
+    fn unknown_paid_cost_pauses_global_budget_after_recording_usage() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        a.db.ks("set", &json!({"budday": 1.0}));
+        let request = Ask::new(
+            "guard",
+            "anthropic:unknown-model".into(),
+            "fixture".into(),
+            "fixture".into(),
+        );
+
+        cost(&a, &request, [1, 0, 0, 1], None);
+
+        assert!(a.db.try_usd(None).is_err());
+        assert!(a.hold("guard"));
+        assert!(a.lv.lock().unwrap().o.pause.contains("ledger unavailable"));
+    }
+
+    #[tokio::test]
+    async fn unknown_repository_cost_defers_before_provider_dispatch() {
+        let (a, seen, dd) = fake("anthropic").await;
+        a.db.run("insert into rp(full,bud) values('o/r',1.0)", vec![]);
+        a.db.run(
+            "insert into cost(day,repo,sub,usd) values(?,'o/r',0,null)",
+            crate::pa![crate::db::day()],
+        );
+        let mut request = Ask::new(
+            "guard",
+            "anthropic:claude-sonnet-5-5".into(),
+            "fixture".into(),
+            "fixture".into(),
+        );
+        request.repo = Some("o/r".into());
+
+        assert!(matches!(
+            ask1(&a, request).await,
+            Err(X::Defer(reason)) if reason.contains("cost ledger unavailable")
+        ));
+        assert!(seen.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dd);
     }
 
     #[test]
