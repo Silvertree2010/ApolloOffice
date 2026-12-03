@@ -486,32 +486,12 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
     Ok(Some(id))
 }
 
-// Only use a short-lived, ticketed full snapshot to choose an idle probe.
-// Never advance the full-scan timestamp from a partial observation.
-fn scout_probe_since(a: &Ax, repo: &str, at: i64) -> Option<(String, Value)> {
-    let receipt = a.db.kg(&format!("iscan:{repo}"));
-    let full_at = receipt["at"].as_i64()?;
-    let ticket = receipt["ticket"].as_str()?;
-    if full_at <= 120_000
-        || full_at > at
-        || at - full_at >= 15 * 60_000
-        || receipt.get("error") != Some(&Value::Null)
-        || receipt.get("error_at") != Some(&Value::Null)
-        || receipt["truncated"] != false
-        || !receipt["count"].as_i64().is_some_and(|count| count >= 0)
-        || ticket.len() != 32
-        || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || a.db.kg(&format!("iscan_attempt:{repo}")) != ticket
-        || !scout_repo_enabled(a, repo)
-    {
-        return None;
-    }
-    // Overlap two minutes and use the start of the full observation, not its
-    // completion, to tolerate timestamp precision and short delivery delays.
-    let since = chrono::DateTime::from_timestamp_millis(full_at - 120_000)?
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
-    Some((since, receipt))
+// Re-read a short overlap before the last successful delta cursor. The DB
+// reserves the ticket and verifies the fingerprint before remote I/O.
+fn scout_delta_since(receipt: &Value) -> Option<String> {
+    let cursor = receipt["at"].as_i64()?;
+    let since = chrono::DateTime::from_timestamp_millis(cursor.checked_sub(120_000)?)?;
+    Some(since.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 async fn scout1(a: &Ax) -> R<()> {
@@ -544,30 +524,55 @@ async fn scout1(a: &Ax) -> R<()> {
         let capacity = b > 0 && qn(a, &r, "'vet','ready'") < 4 * b;
         a.held("scout").await;
         a.st("scout", "work", None, "");
-        // A probe never authorizes admissions or changes the historical
-        // snapshot. When intake is possible, always fetch a full inventory.
-        let probe = if !capacity || cooling_down {
-            scout_probe_since(a, &r, now())
-        } else {
-            None
-        };
-        if let Some(baseline) = probe {
-            match crate::gh::issue_changes_since(&r, &baseline.0).await {
-                Ok(false) if scout_probe_since(a, &r, now()).as_ref() == Some(&baseline) => {
-                    a.say("scout", &format!("{r}: idle issue probe unchanged"), None);
-                    continue;
+        // Idle polling applies a ticketed delta. Intake still requires a full
+        // snapshot, and every delta baseline expires after 15 minutes.
+        if !capacity || cooling_down {
+            match a.db.begin_issue_delta_scan(&r, now()) {
+                Ok(Some((ticket, baseline, scan_started))) => {
+                    if let Some(since) = scout_delta_since(&baseline) {
+                        match crate::gh::issue_deltas_since(&r, &since).await {
+                            Ok(deltas) => {
+                                match a.db.apply_issue_delta_with_ticket(
+                                    &r,
+                                    &baseline,
+                                    &deltas,
+                                    scan_started,
+                                    &ticket,
+                                ) {
+                                    Ok(()) => {
+                                        a.say(
+                                            "scout",
+                                            &format!("{r}: issue delta reconciled ({} changes)", deltas.len()),
+                                            None,
+                                        );
+                                        continue;
+                                    }
+                                    Err(error) => a.say(
+                                        "scout",
+                                        &format!(
+                                            "{r}: delta issue stale or unavailable; full scan: {error}"
+                                        ),
+                                        None,
+                                    ),
+                                }
+                            }
+                            Err(error) => a.say(
+                                "scout",
+                                &format!(
+                                    "{r}: issue delta unavailable; full scan: {}",
+                                    crate::sh::head(&error, 120)
+                                ),
+                                None,
+                            ),
+                        }
+                    }
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    a.say(
-                        "scout",
-                        &format!(
-                            "{r}: issue probe unavailable; full scan: {}",
-                            crate::sh::head(&error, 120)
-                        ),
-                        None,
-                    );
-                }
+                Ok(None) => {}
+                Err(error) => a.say(
+                    "scout",
+                    &format!("{r}: delta baseline unavailable; full scan: {error}"),
+                    None,
+                ),
             }
         }
         // Order observations by when I/O starts, not when a late result

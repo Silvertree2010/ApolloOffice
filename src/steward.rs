@@ -379,6 +379,158 @@ pub fn assess(prs: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn valid_git_sha(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn common_base(prs: &[Value], members: &[usize]) -> Option<Value> {
+    let first = prs.get(*members.first()?)?;
+    let branch = first["baseRefName"]
+        .as_str()
+        .filter(|name| !name.is_empty())?;
+    let sha = valid_git_sha(&first["baseRefOid"])?;
+    members
+        .iter()
+        .map(|index| &prs[*index])
+        .all(|pr| pr["baseRefName"] == branch && valid_git_sha(&pr["baseRefOid"]) == Some(sha))
+        .then(|| json!({"branch":branch,"sha":sha}))
+}
+
+/// Builds advisory-only work plans from exact PR snapshot evidence. It does
+/// not infer semantic causes, authorize execution, or mutate issue state.
+fn change_plan(prs: &[Value]) -> Value {
+    let empty = || json!({"suggested_groups":[],"parallel_candidates":[]});
+    let mut numbers = BTreeSet::new();
+    for pr in prs {
+        let Some(number) = pr["number"].as_i64().filter(|number| *number > 0) else {
+            return empty();
+        };
+        if !numbers.insert(number)
+            || !pr["title"].is_string()
+            || !pr["body"].is_string()
+            || !pr["files"].is_array()
+        {
+            return empty();
+        }
+    }
+
+    let issues: Vec<_> = prs.iter().map(issue_refs).collect();
+    let paths: Vec<_> = prs.iter().map(work_files).collect();
+    let mut adjacency = vec![BTreeSet::new(); prs.len()];
+    let mut relationships = Vec::new();
+
+    for i in 0..prs.len() {
+        for j in i + 1..prs.len() {
+            let shared_issues: Vec<_> = issues[i].intersection(&issues[j]).cloned().collect();
+            let shared_paths: Vec<_> = paths[i].intersection(&paths[j]).cloned().collect();
+            if shared_issues.is_empty() && shared_paths.is_empty() {
+                continue;
+            }
+            adjacency[i].insert(j);
+            adjacency[j].insert(i);
+            relationships.push((i, j, shared_issues, shared_paths));
+        }
+    }
+
+    let mut visited = vec![false; prs.len()];
+    let mut suggested_groups = Vec::new();
+    for start in 0..prs.len() {
+        if visited[start] || adjacency[start].is_empty() {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut members = Vec::new();
+        visited[start] = true;
+        while let Some(index) = stack.pop() {
+            members.push(index);
+            for adjacent in &adjacency[index] {
+                if !visited[*adjacent] {
+                    visited[*adjacent] = true;
+                    stack.push(*adjacent);
+                }
+            }
+        }
+        members.sort_by_key(|index| prs[*index]["number"].as_i64().unwrap_or_default());
+        let member_set: BTreeSet<_> = members.iter().copied().collect();
+        let evidence: Vec<_> = relationships
+            .iter()
+            .filter(|(left, right, _, _)| member_set.contains(left) && member_set.contains(right))
+            .map(|(left, right, shared_issues, shared_paths)| {
+                json!({
+                    "pull_requests":[prs[*left]["number"],prs[*right]["number"]],
+                    "shared_closing_issue_refs":shared_issues,
+                    "overlapping_work_files":shared_paths
+                })
+            })
+            .collect();
+        let pull_requests: Vec<_> = members
+            .iter()
+            .map(|index| prs[*index]["number"].clone())
+            .collect();
+        suggested_groups.push(json!({
+            "pull_requests":pull_requests,
+            "evidence":evidence,
+            "suggestion":"review_together",
+            "semantic_common_cause":"unclassified",
+            "issues_auto_closed":false,
+            "common_base_snapshot":common_base(prs,&members),
+            "base_revalidation_required_before_execution":true,
+            "execution_authorized":false
+        }));
+    }
+    suggested_groups.sort_by_key(|group| group["pull_requests"][0].as_i64().unwrap_or_default());
+
+    let mut parallel_candidates = Vec::new();
+    for i in 0..prs.len() {
+        for j in i + 1..prs.len() {
+            let (Some(left_number), Some(right_number)) =
+                (prs[i]["number"].as_i64(), prs[j]["number"].as_i64())
+            else {
+                continue;
+            };
+            if issues[i].is_empty()
+                || issues[j].is_empty()
+                || !issues[i].is_disjoint(&issues[j])
+                || paths[i].is_empty()
+                || paths[j].is_empty()
+                || !paths[i].is_disjoint(&paths[j])
+                || !adjacency[i].is_empty()
+                || !adjacency[j].is_empty()
+                || valid_git_sha(&prs[i]["headRefOid"]).is_none()
+                || valid_git_sha(&prs[j]["headRefOid"]).is_none()
+            {
+                continue;
+            }
+            let Some(base) = common_base(prs, &[i, j]) else {
+                continue;
+            };
+            parallel_candidates.push(json!({
+                "pull_requests":[
+                    {"number":left_number,"head_sha":prs[i]["headRefOid"],"closing_issue_refs":issues[i]},
+                    {"number":right_number,"head_sha":prs[j]["headRefOid"],"closing_issue_refs":issues[j]}
+                ],
+                "disjoint_work_files":[paths[i].iter().collect::<Vec<_>>(),paths[j].iter().collect::<Vec<_>>()],
+                "common_base_snapshot":base,
+                "base_revalidation_required_before_execution":true,
+                "execution_authorized":false,
+                "issues_auto_closed":false
+            }));
+        }
+    }
+    parallel_candidates.sort_by_key(|candidate| {
+        candidate["pull_requests"][0]["number"]
+            .as_i64()
+            .unwrap_or_default()
+    });
+
+    json!({
+        "suggested_groups":suggested_groups,
+        "parallel_candidates":parallel_candidates
+    })
+}
+
 // Keep the legacy authorization policy in one place. A reviewer's push
 // permission applies only to its own CHANGES_REQUESTED review identity.
 fn maintainer_comment(comment: &Value, authorized_review_ids: &[String]) -> bool {
@@ -1152,6 +1304,7 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let data = complete_open_prs(repo).await?;
     let list = data.as_slice();
     let report = assess(list);
+    let plan = change_plan(list);
     let ScanPolicy {
         merge_enabled,
         repair_enabled,
@@ -1166,6 +1319,8 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
         "draft": report.iter().filter(|p| p["state"] == "draft").count(),
         "overlap": report.iter().filter(|p| p["state"] == "sobreposicao" || p["state"] == "duplicado_possivel").count(),
         "blocked": report.iter().filter(|p| p["state"] != "revisao_final_necessaria").count(),
+        "suggested_groups": plan["suggested_groups"].as_array().map_or(0, Vec::len),
+        "parallel_candidates": plan["parallel_candidates"].as_array().map_or(0, Vec::len),
         "states": state_counts(&report)
     });
     let key = format!("steward:{repo}");
@@ -1178,6 +1333,7 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
             "repo": repo,
             "summary": summary,
             "prs": report.clone(),
+            "change_plan": plan,
             "read_only": !merge_enabled,
             "merge_enabled": merge_enabled,
             "local_merge_enabled": local_merge_enabled,
@@ -1437,13 +1593,99 @@ mod tests {
             "body":format!("Fixes #{issue}"),
             "url":format!("https://github.com/org/repo/pull/{n}"),
             "isDraft":false,
-            "headRefOid":"abc",
+            "headRefOid":format!("{n:040x}"),
             "baseRefName":"main",
+            "baseRefOid":"b".repeat(40),
             "mergeStateStatus":"CLEAN",
             "reviewDecision":"APPROVED",
             "statusCheckRollup":[{"name":"test-suite","conclusion":"SUCCESS"}],
             "files":[{"path":path}]
         })
+    }
+
+    #[test]
+    fn change_plan_shows_relationship_evidence_without_closing_issues() {
+        let prs = [
+            sample(1, "src/shared.rs", "42"),
+            sample(2, "src/shared.rs", "43"),
+            sample(3, "src/other.rs", "43"),
+        ];
+        let prior_bodies: Vec<_> = prs.iter().map(|pr| pr["body"].clone()).collect();
+        let plan = change_plan(&prs);
+        assert_eq!(plan["suggested_groups"].as_array().unwrap().len(), 1);
+        let group = &plan["suggested_groups"][0];
+        assert_eq!(group["pull_requests"], json!([1, 2, 3]));
+        assert_eq!(group["semantic_common_cause"], "unclassified");
+        assert_eq!(group["issues_auto_closed"], false);
+        assert_eq!(group["execution_authorized"], false);
+        assert_eq!(group["base_revalidation_required_before_execution"], true);
+        assert_eq!(
+            group["evidence"][0]["overlapping_work_files"],
+            json!(["src/shared.rs"])
+        );
+        assert_eq!(
+            group["evidence"][1]["shared_closing_issue_refs"],
+            json!(["43"])
+        );
+        assert!(plan["parallel_candidates"].as_array().unwrap().is_empty());
+        assert_eq!(
+            prs.iter().map(|pr| pr["body"].clone()).collect::<Vec<_>>(),
+            prior_bodies
+        );
+    }
+
+    #[test]
+    fn parallel_plan_requires_disjoint_explicit_work_and_same_observed_base() {
+        let first = sample(11, "src/first.rs", "101");
+        let second = sample(12, "src/second.rs", "102");
+        let plan = change_plan(&[first.clone(), second.clone()]);
+        assert!(plan["suggested_groups"].as_array().unwrap().is_empty());
+        assert_eq!(plan["parallel_candidates"].as_array().unwrap().len(), 1);
+        let candidate = &plan["parallel_candidates"][0];
+        assert_eq!(candidate["pull_requests"][0]["number"], 11);
+        assert_eq!(candidate["pull_requests"][1]["number"], 12);
+        assert_eq!(candidate["common_base_snapshot"]["branch"], "main");
+        assert_eq!(candidate["common_base_snapshot"]["sha"], "b".repeat(40));
+        assert_eq!(
+            candidate["base_revalidation_required_before_execution"],
+            true
+        );
+        assert_eq!(candidate["execution_authorized"], false);
+        assert_eq!(candidate["issues_auto_closed"], false);
+
+        let mut stale_base = second.clone();
+        stale_base["baseRefOid"] = json!("c".repeat(40));
+        assert!(
+            change_plan(&[first.clone(), stale_base])["parallel_candidates"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut overlapping_files = second.clone();
+        overlapping_files["files"] = json!([{"path":"src/first.rs"}]);
+        assert!(
+            change_plan(&[first.clone(), overlapping_files])["parallel_candidates"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let shared_issue = sample(12, "src/second.rs", "101");
+        assert!(change_plan(&[first, shared_issue])["parallel_candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn change_plan_fails_closed_on_ambiguous_pr_inventory() {
+        let first = sample(11, "src/first.rs", "101");
+        let duplicate = sample(11, "src/second.rs", "102");
+        assert_eq!(
+            change_plan(&[first, duplicate]),
+            json!({"suggested_groups":[],"parallel_candidates":[]})
+        );
     }
 
     #[test]
