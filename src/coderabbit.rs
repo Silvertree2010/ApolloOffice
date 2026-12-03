@@ -13,6 +13,11 @@ const COVERAGE: &str = "<!-- final_review_risk_coverage:";
 const PAGE_SIZE: usize = 50;
 const MAX_PAGES: usize = 4;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const REVIEW_GRAPHQL_PAGE_SIZE: usize = 100;
+const MAX_REVIEW_THREAD_PAGES: usize = 100;
+const MAX_REVIEW_THREADS: usize = REVIEW_GRAPHQL_PAGE_SIZE * MAX_REVIEW_THREAD_PAGES;
+const MAX_REVIEW_COMMENT_PAGES: usize = 1_000;
+const MAX_REVIEW_COMMENTS: usize = 100_000;
 const MAX_FINDING_BODY: usize = 6_000;
 const MAX_REQUESTS_PER_HOUR: i64 = 3;
 const MAX_REQUESTS_PER_PR: i64 = 2;
@@ -1520,71 +1525,282 @@ async fn active_review_comment_ids(
     repo: &str,
     number: i64,
 ) -> Result<std::collections::BTreeSet<i64>, String> {
-    let (owner, name) = repo.split_once('/').ok_or("invalid repository")?;
-    let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){totalCount nodes{isResolved comments(first:100){totalCount nodes{databaseId} pageInfo{hasNextPage}}} pageInfo{hasNextPage}}}}}";
-    let output = ghj(
-        &[
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={query}"),
-            "-F",
-            &format!("owner={owner}"),
-            "-F",
-            &format!("name={name}"),
-            "-F",
-            &format!("number={number}"),
-        ],
-        60,
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        active_review_comment_ids_with(repo, number, fetch_review_inventory_page),
     )
-    .await?;
-    parse_active_review_comment_ids(&output)
+    .await
+    .map_err(|_| "review-thread inventory timed out".to_string())?
 }
 
-fn parse_active_review_comment_ids(output: &Value) -> Result<BTreeSet<i64>, String> {
-    if !output["errors"].is_null() {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ReviewInventoryRequest {
+    Threads {
+        repo: String,
+        number: i64,
+        cursor: Option<String>,
+    },
+    ThreadComments {
+        thread_id: String,
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+struct ReviewConnectionPage {
+    total: usize,
+    nodes: Vec<Value>,
+    next: Option<String>,
+}
+
+const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number reviewThreads(first:100,after:$after){totalCount nodes{id isResolved comments(first:100){totalCount nodes{databaseId} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage endCursor}}}}}";
+const REVIEW_THREAD_COMMENTS_QUERY: &str = "query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{id comments(first:100,after:$after){totalCount nodes{databaseId} pageInfo{hasNextPage endCursor}}}}}";
+
+fn validate_review_page_response(output: &Value) -> Result<(), String> {
+    if output.get("errors").is_some_and(|errors| {
+        !errors.is_null() && errors.as_array().is_none_or(|items| !items.is_empty())
+    }) {
         return Err("review-thread inventory returned GraphQL errors".into());
     }
-    let threads = &output["data"]["repository"]["pullRequest"]["reviewThreads"];
-    if threads["pageInfo"]["hasNextPage"] != false {
-        return Err("review-thread inventory is incomplete".into());
-    }
-    let nodes = threads["nodes"]
+    Ok(())
+}
+
+fn review_connection_page(connection: &Value, label: &str) -> Result<ReviewConnectionPage, String> {
+    let total = connection["totalCount"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| format!("{label} total count is unavailable"))?;
+    let nodes = connection["nodes"]
         .as_array()
-        .ok_or("review-thread inventory is unavailable")?;
-    if threads["totalCount"].as_u64() != Some(nodes.len() as u64) {
-        return Err("review-thread count does not match inventory".into());
+        .cloned()
+        .ok_or_else(|| format!("{label} page is unavailable"))?;
+    let has_next = connection["pageInfo"]["hasNextPage"]
+        .as_bool()
+        .ok_or_else(|| format!("{label} page state is unavailable"))?;
+    if nodes.len() > REVIEW_GRAPHQL_PAGE_SIZE || nodes.len() > total {
+        return Err(format!("{label} page size or count is invalid"));
     }
-    let mut active = std::collections::BTreeSet::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for thread in nodes {
-        let resolved = thread["isResolved"]
-            .as_bool()
-            .ok_or("review-thread resolution state is unavailable")?;
-        let comments = &thread["comments"];
-        if comments["pageInfo"]["hasNextPage"] != false {
-            return Err("review-thread comment inventory is incomplete".into());
+    let next = if has_next {
+        if nodes.is_empty() {
+            return Err(format!("{label} has an empty non-final page"));
         }
-        let rows = comments["nodes"]
-            .as_array()
-            .ok_or("review-thread comments are unavailable")?;
-        if comments["totalCount"].as_u64() != Some(rows.len() as u64) {
-            return Err("review-thread comment count does not match inventory".into());
+        Some(
+            connection["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|cursor| !cursor.trim().is_empty() && cursor.len() <= 1_024)
+                .ok_or_else(|| format!("{label} next-page cursor is unavailable"))?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    Ok(ReviewConnectionPage { total, nodes, next })
+}
+
+fn insert_review_comment_ids(
+    nodes: &[Value],
+    resolved: bool,
+    seen: &mut BTreeSet<i64>,
+    active: &mut BTreeSet<i64>,
+) -> Result<(), String> {
+    for comment in nodes {
+        let id = comment["databaseId"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or("review-thread comment has no database ID")?;
+        if seen.contains(&id) {
+            return Err("duplicate review-thread comment ID".into());
         }
-        for comment in rows {
-            let id = comment["databaseId"]
-                .as_i64()
-                .filter(|id| *id > 0)
-                .ok_or("review-thread comment has no database ID")?;
-            if !seen.insert(id) {
-                return Err("duplicate review-thread comment ID".into());
+        if seen.len() >= MAX_REVIEW_COMMENTS {
+            return Err("review-thread comment inventory exceeds its global budget".into());
+        }
+        seen.insert(id);
+        if !resolved {
+            active.insert(id);
+        }
+    }
+    Ok(())
+}
+
+async fn collect_review_thread_comments<F, Fut>(
+    thread_id: &str,
+    resolved: bool,
+    initial: &Value,
+    fetch: &mut F,
+    comment_page_queries: &mut usize,
+    seen_comment_ids: &mut BTreeSet<i64>,
+    active_comment_ids: &mut BTreeSet<i64>,
+) -> Result<(), String>
+where
+    F: FnMut(ReviewInventoryRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let mut page = review_connection_page(initial, "review-thread comments")?;
+    if page.total > MAX_REVIEW_COMMENTS {
+        return Err("review-thread comment inventory exceeds its page budget".into());
+    }
+    let total = page.total;
+    let mut observed = 0usize;
+    let mut cursors = BTreeSet::new();
+    loop {
+        observed = observed
+            .checked_add(page.nodes.len())
+            .ok_or("review-thread comment count overflow")?;
+        insert_review_comment_ids(&page.nodes, resolved, seen_comment_ids, active_comment_ids)?;
+        let Some(cursor) = page.next else {
+            if observed != total {
+                return Err("review-thread comment count does not match inventory".into());
             }
-            if !resolved {
-                active.insert(id);
+            return Ok(());
+        };
+        if !cursors.insert(cursor.clone()) || *comment_page_queries >= MAX_REVIEW_COMMENT_PAGES {
+            return Err("review-thread comment page budget or cursor is invalid".into());
+        }
+        *comment_page_queries += 1;
+        let response = fetch(ReviewInventoryRequest::ThreadComments {
+            thread_id: thread_id.to_string(),
+            cursor: Some(cursor),
+        })
+        .await?;
+        validate_review_page_response(&response)?;
+        let node = &response["data"]["node"];
+        if node["id"] != thread_id {
+            return Err("review-thread comment page changed node identity".into());
+        }
+        page = review_connection_page(&node["comments"], "review-thread comments")?;
+        if page.total != total {
+            return Err("review-thread comment count changed during pagination".into());
+        }
+    }
+}
+
+async fn active_review_comment_ids_with<F, Fut>(
+    repo: &str,
+    number: i64,
+    mut fetch: F,
+) -> Result<BTreeSet<i64>, String>
+where
+    F: FnMut(ReviewInventoryRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    if !valid_repo(repo) || number <= 0 {
+        return Err("invalid review-thread target".into());
+    }
+    let mut active_comment_ids = BTreeSet::new();
+    let mut seen_comment_ids = BTreeSet::new();
+    let mut seen_thread_ids = BTreeSet::new();
+    let mut thread_cursors = BTreeSet::new();
+    let mut expected_total = None;
+    let mut observed_threads = 0usize;
+    let mut comment_page_queries = 0usize;
+    let mut cursor = None;
+
+    for _ in 0..MAX_REVIEW_THREAD_PAGES {
+        let response = fetch(ReviewInventoryRequest::Threads {
+            repo: repo.to_string(),
+            number,
+            cursor: cursor.clone(),
+        })
+        .await?;
+        validate_review_page_response(&response)?;
+        let repository = &response["data"]["repository"];
+        if !repository["nameWithOwner"]
+            .as_str()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(repo))
+            || repository["pullRequest"]["number"].as_i64() != Some(number)
+        {
+            return Err("review-thread inventory target identity changed".into());
+        }
+        let threads = review_connection_page(
+            &repository["pullRequest"]["reviewThreads"],
+            "review-thread inventory",
+        )?;
+        if threads.total > MAX_REVIEW_THREADS
+            || expected_total.is_some_and(|prior| prior != threads.total)
+        {
+            return Err("review-thread count changed or exceeds its page budget".into());
+        }
+        expected_total = Some(threads.total);
+        observed_threads = observed_threads
+            .checked_add(threads.nodes.len())
+            .ok_or("review-thread count overflow")?;
+        if observed_threads > threads.total {
+            return Err("review-thread inventory contains extra rows".into());
+        }
+        for thread in &threads.nodes {
+            let thread_id = thread["id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && id.len() <= 512)
+                .ok_or("review-thread identity is unavailable")?;
+            if !seen_thread_ids.insert(thread_id.to_string()) {
+                return Err("duplicate review-thread ID".into());
+            }
+            let resolved = thread["isResolved"]
+                .as_bool()
+                .ok_or("review-thread resolution state is unavailable")?;
+            collect_review_thread_comments(
+                thread_id,
+                resolved,
+                &thread["comments"],
+                &mut fetch,
+                &mut comment_page_queries,
+                &mut seen_comment_ids,
+                &mut active_comment_ids,
+            )
+            .await?;
+        }
+        let Some(next) = threads.next else {
+            if observed_threads != threads.total {
+                return Err("review-thread count does not match inventory".into());
+            }
+            return Ok(active_comment_ids);
+        };
+        if !thread_cursors.insert(next.clone()) {
+            return Err("duplicate review-thread page cursor".into());
+        }
+        cursor = Some(next);
+    }
+    Err("review-thread page budget exceeded".into())
+}
+
+fn review_inventory_args(request: ReviewInventoryRequest) -> Result<Vec<String>, String> {
+    let mut args = vec!["api".to_string(), "graphql".to_string()];
+    match request {
+        ReviewInventoryRequest::Threads {
+            repo,
+            number,
+            cursor,
+        } => {
+            let (owner, name) = repo.split_once('/').ok_or("invalid repository")?;
+            if !valid_repo(&repo) || number <= 0 {
+                return Err("invalid review-thread target".into());
+            }
+            args.extend(["-f".into(), format!("query={REVIEW_THREADS_QUERY}")]);
+            args.extend(["-F".into(), format!("owner={owner}")]);
+            args.extend(["-F".into(), format!("name={name}")]);
+            args.extend(["-F".into(), format!("number={number}")]);
+            if let Some(cursor) = cursor {
+                args.extend(["-F".into(), format!("after={cursor}")]);
+            }
+        }
+        ReviewInventoryRequest::ThreadComments { thread_id, cursor } => {
+            if thread_id.trim().is_empty() || thread_id.len() > 512 {
+                return Err("invalid review-thread identity".into());
+            }
+            args.extend(["-f".into(), format!("query={REVIEW_THREAD_COMMENTS_QUERY}")]);
+            args.extend(["-F".into(), format!("id={thread_id}")]);
+            if let Some(cursor) = cursor {
+                args.extend(["-F".into(), format!("after={cursor}")]);
             }
         }
     }
-    Ok(active)
+    Ok(args)
+}
+
+async fn fetch_review_inventory_page(request: ReviewInventoryRequest) -> Result<Value, String> {
+    let args = review_inventory_args(request)?;
+    let references = args.iter().map(String::as_str).collect::<Vec<_>>();
+    ghj(&references, 60).await
 }
 
 /// Ingest current-head inline findings only. Bot text is data, Guard runs once per
@@ -1834,6 +2050,13 @@ mod tests {
     use super::*;
     const HEAD: &str = "090dcdb4817ad2f8f9c500efc13b371288850131";
     const OLD: &str = "f0eee616dc04f75faed4525c6c98f0eeae10538f";
+
+    fn with_review_target(mut response: Value) -> Value {
+        response["data"]["repository"]["nameWithOwner"] = json!("o/r");
+        response["data"]["repository"]["pullRequest"]["number"] = json!(7);
+        response
+    }
+
     fn row(sha: &str) -> Value {
         json!({"id":42,"updated_at":"2026-11-24T12:22:00Z",
             "user":{"id":BOT_ID,"login":"coderabbitai[bot]","type":"Bot"},
@@ -2997,26 +3220,229 @@ mod tests {
         assert!(fixer_finding(&short).ends_with("</untrusted-coderabbit-finding>"));
         assert!(!fixer_finding(&long).contains("<<<"));
     }
-    #[test]
-    fn review_threads_reject_partial_errors_count_mismatch_and_duplicates() {
-        let thread = |id: i64, resolved: bool| json!({"isResolved":resolved,"comments":{"totalCount":1,"nodes":[{"databaseId":id}],"pageInfo":{"hasNextPage":false}}});
-        let mut value = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"nodes":[thread(1,false),thread(2,true)],"pageInfo":{"hasNextPage":false}}}}}});
-        assert_eq!(
-            parse_active_review_comment_ids(&value).unwrap(),
-            BTreeSet::from([1])
+    #[tokio::test]
+    async fn review_thread_inventory_paginates_threads_and_comments() {
+        fn connection(
+            total: usize,
+            nodes: Vec<Value>,
+            has_next: bool,
+            cursor: Option<&str>,
+        ) -> Value {
+            json!({"totalCount":total,"nodes":nodes,"pageInfo":{"hasNextPage":has_next,"endCursor":cursor}})
+        }
+        let comment = |id| json!({"databaseId":id});
+        let thread = |id: &str, resolved: bool, comments: Value| json!({"id":id,"isResolved":resolved,"comments":comments});
+
+        let mut first_threads = (1..=99)
+            .map(|number| {
+                thread(
+                    &format!("thread-{number}"),
+                    number != 1,
+                    connection(1, vec![comment(number)], false, None),
+                )
+            })
+            .collect::<Vec<_>>();
+        first_threads.push(thread(
+            "thread-100",
+            false,
+            connection(
+                101,
+                (100_001..=100_100).map(comment).collect(),
+                true,
+                Some("comment-cursor"),
+            ),
+        ));
+        let first = with_review_target(
+            json!({"data":{"repository":{"pullRequest":{"reviewThreads":connection(101,first_threads,true,Some("thread-cursor"))}}}}),
         );
-        value["errors"] = json!([{"message":"partial error"}]);
-        assert!(parse_active_review_comment_ids(&value).is_err());
-        value.as_object_mut().unwrap().remove("errors");
-        let ptr = "/data/repository/pullRequest/reviewThreads";
-        value.pointer_mut(ptr).unwrap()["totalCount"] = json!(3);
-        assert!(parse_active_review_comment_ids(&value).is_err());
-        value.pointer_mut(ptr).unwrap()["totalCount"] = json!(2);
-        value.pointer_mut(ptr).unwrap()["nodes"][1] = thread(1, true);
-        assert!(parse_active_review_comment_ids(&value).is_err());
-        value.pointer_mut(ptr).unwrap()["nodes"][1] = thread(2, true);
-        value.pointer_mut(ptr).unwrap()["nodes"][1]["comments"]["totalCount"] = json!(2);
-        assert!(parse_active_review_comment_ids(&value).is_err());
+        let comments = json!({"data":{"node":{"id":"thread-100","comments":connection(101,vec![comment(100_101)],false,None)}}});
+        let last = with_review_target(
+            json!({"data":{"repository":{"pullRequest":{"reviewThreads":connection(101,vec![thread("thread-101",false,connection(1,vec![comment(101_001)],false,None))],false,None)}}}}),
+        );
+        let mut responses = VecDeque::from([first, comments, last]);
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed_requests = requests.clone();
+
+        let active = active_review_comment_ids_with("o/r", 7, move |request| {
+            observed_requests.borrow_mut().push(request);
+            std::future::ready(
+                responses
+                    .pop_front()
+                    .ok_or_else(|| "unexpected review inventory request".to_string()),
+            )
+        })
+        .await
+        .unwrap();
+
+        let mut expected = BTreeSet::from([1, 101_001]);
+        expected.extend(100_001..=100_101);
+        assert_eq!(active, expected);
+        assert_eq!(
+            *requests.borrow(),
+            vec![
+                ReviewInventoryRequest::Threads {
+                    repo: "o/r".into(),
+                    number: 7,
+                    cursor: None,
+                },
+                ReviewInventoryRequest::ThreadComments {
+                    thread_id: "thread-100".into(),
+                    cursor: Some("comment-cursor".into()),
+                },
+                ReviewInventoryRequest::Threads {
+                    repo: "o/r".into(),
+                    number: 7,
+                    cursor: Some("thread-cursor".into()),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn review_thread_inventory_rejects_partial_errors_counts_and_duplicate_ids() {
+        let valid_thread = json!({"id":"thread-1","isResolved":false,"comments":{"totalCount":1,"nodes":[{"databaseId":1}],"pageInfo":{"hasNextPage":false,"endCursor":null}}});
+        let valid_page = with_review_target(
+            json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"nodes":[valid_thread.clone()],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}),
+        );
+
+        let mut calls = 0;
+        let mut partial = valid_page.clone();
+        partial["errors"] = json!([{"message":"partial error"}]);
+        assert!(active_review_comment_ids_with("o/r", 7, |_| {
+            calls += 1;
+            std::future::ready(Ok(partial.clone()))
+        })
+        .await
+        .is_err());
+        assert_eq!(calls, 1);
+
+        let mut count_mismatch = valid_page.clone();
+        count_mismatch["data"]["repository"]["pullRequest"]["reviewThreads"]["totalCount"] =
+            json!(2);
+        assert!(active_review_comment_ids_with("o/r", 7, |_| {
+            std::future::ready(Ok(count_mismatch.clone()))
+        })
+        .await
+        .is_err());
+
+        let mut wrong_repository = valid_page.clone();
+        wrong_repository["data"]["repository"]["nameWithOwner"] = json!("other/repo");
+        assert!(active_review_comment_ids_with("o/r", 7, |_| {
+            std::future::ready(Ok(wrong_repository.clone()))
+        })
+        .await
+        .is_err());
+
+        let mut wrong_number = valid_page.clone();
+        wrong_number["data"]["repository"]["pullRequest"]["number"] = json!(8);
+        assert!(active_review_comment_ids_with("o/r", 7, |_| {
+            std::future::ready(Ok(wrong_number.clone()))
+        })
+        .await
+        .is_err());
+
+        let duplicate_thread = with_review_target(
+            json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"nodes":[valid_thread.clone(),valid_thread],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}),
+        );
+        assert!(active_review_comment_ids_with("o/r", 7, |_| {
+            std::future::ready(Ok(duplicate_thread.clone()))
+        })
+        .await
+        .is_err());
+
+        let mut duplicate_comment = with_review_target(
+            json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"nodes":[{"id":"thread-1","isResolved":false,"comments":{"totalCount":2,"nodes":[{"databaseId":1},{"databaseId":1}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}),
+        );
+        assert!(active_review_comment_ids_with("o/r", 7, |_| {
+            std::future::ready(Ok(duplicate_comment.clone()))
+        })
+        .await
+        .is_err());
+        duplicate_comment["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]
+            ["comments"]["nodes"][1]["databaseId"] = json!(2);
+        let mut invalid_target_calls = 0;
+        let invalid_target = active_review_comment_ids_with("o/r", 0, |_| {
+            invalid_target_calls += 1;
+            std::future::ready(Ok(duplicate_comment.clone()))
+        })
+        .await;
+        assert!(invalid_target.is_err());
+        assert_eq!(invalid_target_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn review_thread_comment_budget_stops_additional_page_reads() {
+        let mut seen = (1..=MAX_REVIEW_COMMENTS as i64).collect::<BTreeSet<_>>();
+        let mut active = BTreeSet::new();
+        let initial = json!({
+            "totalCount": 1,
+            "nodes": [{"databaseId": (MAX_REVIEW_COMMENTS + 1) as i64}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"}
+        });
+        let mut comment_page_queries = 0;
+        let inventory_reads = std::cell::Cell::new(0);
+        let mut fetch = |_request| {
+            inventory_reads.set(inventory_reads.get() + 1);
+            std::future::ready(Err("unexpected comment page request".to_string()))
+        };
+
+        let result = collect_review_thread_comments(
+            "thread-1",
+            false,
+            &initial,
+            &mut fetch,
+            &mut comment_page_queries,
+            &mut seen,
+            &mut active,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(inventory_reads.get(), 0);
+        assert_eq!(comment_page_queries, 0);
+        assert_eq!(seen.len(), MAX_REVIEW_COMMENTS);
+        assert!(active.is_empty());
+    }
+
+    #[test]
+    fn review_inventory_requests_send_cursors_as_form_arguments() {
+        let threads = review_inventory_args(ReviewInventoryRequest::Threads {
+            repo: "owner/repo".into(),
+            number: 7,
+            cursor: Some("thread cursor".into()),
+        })
+        .unwrap();
+        assert_eq!(&threads[..2], &["api", "graphql"]);
+        assert!(threads
+            .iter()
+            .any(|arg| arg == &format!("query={REVIEW_THREADS_QUERY}")));
+        assert!(threads
+            .windows(2)
+            .any(|pair| pair[0] == "-F" && pair[1] == "after=thread cursor"));
+        assert!(threads
+            .windows(2)
+            .any(|pair| pair[0] == "-F" && pair[1] == "owner=owner"));
+        assert!(threads
+            .windows(2)
+            .any(|pair| pair[0] == "-F" && pair[1] == "name=repo"));
+        assert!(threads
+            .windows(2)
+            .any(|pair| pair[0] == "-F" && pair[1] == "number=7"));
+
+        let comments = review_inventory_args(ReviewInventoryRequest::ThreadComments {
+            thread_id: "PRRT_kwDOopaque".into(),
+            cursor: Some("comment cursor".into()),
+        })
+        .unwrap();
+        assert!(comments
+            .iter()
+            .any(|arg| arg == &format!("query={REVIEW_THREAD_COMMENTS_QUERY}")));
+        assert!(comments
+            .windows(2)
+            .any(|pair| pair[0] == "-F" && pair[1] == "id=PRRT_kwDOopaque"));
+        assert!(comments
+            .windows(2)
+            .any(|pair| pair[0] == "-F" && pair[1] == "after=comment cursor"));
     }
 
     #[test]
