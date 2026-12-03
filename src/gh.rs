@@ -193,17 +193,104 @@ fn compare_inventory<T: PartialEq>(before: T, after: T, drift: &str) -> Result<T
     Ok(after)
 }
 
-/// A read-only change hint for an idle Scout. Any row (including a closed
-/// issue or PR) requires a full reconciliation; absence is never a snapshot.
-pub async fn issue_changes_since(repo: &str, since: &str) -> Result<bool, String> {
+/// Return every issue changed since a validated cursor. Stable creation-order
+/// pagination avoids page shifts as issues are updated; two equal observations
+/// are still required before the caller may advance its local cursor.
+pub async fn issue_deltas_since(repo: &str, since: &str) -> Result<Vec<Value>, String> {
+    issue_deltas_since_with(repo, since, |endpoint| async move { apip(&endpoint).await }).await
+}
+
+async fn issue_deltas_since_with<F, Fut>(
+    repo: &str,
+    since: &str,
+    fetch: F,
+) -> Result<Vec<Value>, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    if chrono::DateTime::parse_from_rfc3339(since).is_err() {
+        return Err("Invalid issue delta cursor".into());
+    }
     let endpoint = format!(
-        "repos/{repo}/issues?state=all&sort=updated&direction=desc&per_page=1&since={since}"
+        "repos/{repo}/issues?state=all&sort=created&direction=asc&per_page=100&since={since}"
     );
-    let response = ghj(&["api", &endpoint], 60).await?;
-    response
-        .as_array()
-        .map(|rows| !rows.is_empty())
-        .ok_or_else(|| "Invalid issue change hint".into())
+    stable_inventory_with(
+        endpoint,
+        fetch,
+        normalize_issue_deltas,
+        "Issue delta changed during pagination; retry with full reconciliation",
+    )
+    .await
+}
+
+fn normalize_issue_deltas(rows: Vec<Value>) -> Result<Vec<Value>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deltas = Vec::new();
+    for row in rows {
+        let number = row["number"]
+            .as_i64()
+            .filter(|number| *number > 0)
+            .ok_or("GitHub issue delta contains an invalid number")?;
+        if !seen.insert(number) {
+            return Err(format!(
+                "GitHub issue delta duplicated #{number}; require full reconciliation"
+            ));
+        }
+        if let Some(marker) = row.get("pull_request") {
+            if !marker.is_object() {
+                return Err(format!(
+                    "GitHub issue delta #{number} has invalid PR metadata"
+                ));
+            }
+            continue;
+        }
+        // Match the established full-snapshot contract: GitHub may omit the
+        // user for deleted accounts, which is stored as an empty author.
+        let author = row.get("user").cloned().unwrap_or(Value::Null);
+        if !author.is_null()
+            && !author["login"]
+                .as_str()
+                .is_some_and(|login| !login.is_empty())
+        {
+            return Err(format!(
+                "GitHub issue delta #{number} has invalid author metadata"
+            ));
+        }
+        if !matches!(row["state"].as_str(), Some("open" | "closed"))
+            || !row["title"].is_string()
+            || !row
+                .get("body")
+                .is_some_and(|body| body.is_null() || body.is_string())
+            || !row["html_url"].as_str().is_some_and(|url| !url.is_empty())
+            || !row["updated_at"]
+                .as_str()
+                .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+            || !row["labels"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item["name"].is_string()))
+            || !row["assignees"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item["login"].is_string()))
+        {
+            return Err(format!(
+                "GitHub issue delta #{number} has incomplete or invalid metadata"
+            ));
+        }
+        deltas.push(json!({
+            "number": number,
+            "state": row["state"],
+            "title": row["title"],
+            "body": row["body"],
+            "author": author,
+            "updatedAt": row["updated_at"],
+            "labels": row["labels"],
+            "assignees": row["assignees"],
+            "url": row["html_url"]
+        }));
+    }
+    deltas.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
+    Ok(deltas)
 }
 
 /// Fetch the complete open issue listing, excluding pull requests returned by REST.
@@ -393,6 +480,83 @@ mod issue_listing_tests {
         json!({"number":number,"state":"open","title":"Bug","body":null,"html_url":format!("https://github.com/o/r/issues/{number}"),
             "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z",
             "labels":[],"assignees":[],"user":{"login":"reporter"}})
+    }
+
+    #[tokio::test]
+    async fn issue_delta_requires_two_equal_complete_paginated_observations() {
+        let mut closed = issue(2);
+        closed["state"] = json!("closed");
+        let pull_request = json!({"number":3,"state":"closed","pull_request":{"url":"fixture"}});
+        let rows = vec![issue(1), closed.clone(), pull_request];
+        let mut calls = Vec::new();
+        let result = issue_deltas_since_with("o/r", "2026-01-02T00:00:00Z", |endpoint| {
+            calls.push(endpoint);
+            let rows = if calls.len() == 1 {
+                rows.clone()
+            } else {
+                vec![closed.clone(), issue(1), rows[2].clone()]
+            };
+            std::future::ready(Ok(rows))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|endpoint| endpoint
+            == "repos/o/r/issues?state=all&sort=created&direction=asc&per_page=100&since=2026-01-02T00:00:00Z"));
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0]["number"], 1);
+        assert_eq!(result[1]["state"], "closed");
+    }
+
+    #[tokio::test]
+    async fn issue_delta_rejects_drift_duplicates_bad_metadata_and_invalid_cursor() {
+        let mut calls = 0;
+        let result = issue_deltas_since_with("o/r", "2026-01-02T00:00:00Z", |_| {
+            calls += 1;
+            let mut row = issue(1);
+            if calls == 2 {
+                row["title"] = json!("Changed during delta scan");
+            }
+            std::future::ready(Ok(vec![row]))
+        })
+        .await;
+        assert!(result.unwrap_err().contains("changed during pagination"));
+        assert_eq!(calls, 2);
+
+        calls = 0;
+        let result = issue_deltas_since_with("o/r", "2026-01-02T00:00:00Z", |_| {
+            calls += 1;
+            std::future::ready(Ok(vec![issue(1), issue(1)]))
+        })
+        .await;
+        assert!(result.unwrap_err().contains("duplicated"));
+        assert_eq!(calls, 1);
+
+        let mut malformed = issue(1);
+        malformed["labels"] = json!([{"name": 2}]);
+        assert!(normalize_issue_deltas(vec![malformed]).is_err());
+        let mut missing_body = issue(1);
+        missing_body.as_object_mut().unwrap().remove("body");
+        assert!(normalize_issue_deltas(vec![missing_body]).is_err());
+        let mut missing_author = issue(1);
+        missing_author.as_object_mut().unwrap().remove("user");
+        assert_eq!(
+            normalize_issue_deltas(vec![missing_author]).unwrap()[0]["author"],
+            Value::Null
+        );
+        let mut malformed_author = issue(1);
+        malformed_author["user"] = json!({});
+        assert!(normalize_issue_deltas(vec![malformed_author]).is_err());
+
+        calls = 0;
+        assert!(issue_deltas_since_with("o/r", "not-a-date", |_| {
+            calls += 1;
+            std::future::ready(Ok(vec![]))
+        })
+        .await
+        .is_err());
+        assert_eq!(calls, 0);
     }
 
     #[tokio::test]

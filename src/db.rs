@@ -3,6 +3,8 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+const ISSUE_FULL_RECONCILIATION_MS: i64 = 15 * 60 * 1000;
+
 #[derive(Clone)]
 pub struct Db(pub Arc<Mutex<Connection>>);
 
@@ -1325,6 +1327,141 @@ impl Db {
                 })
     }
 
+    fn issue_snapshot_rows(
+        tx: &rusqlite::Transaction<'_>,
+        repo: &str,
+    ) -> rusqlite::Result<std::collections::BTreeMap<i64, Value>> {
+        let mut stmt = tx.prepare(
+            "select num,title,url,author,updated,labels,assignees,seen_at,skip_reason
+             from github_issues where repo=? and is_open=1",
+        )?;
+        let rows = stmt.query_map([repo], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                json!([
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?
+                ]),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
+    }
+
+    fn issue_snapshot_fingerprint(
+        rows: &std::collections::BTreeMap<i64, Value>,
+    ) -> rusqlite::Result<String> {
+        use sha2::{Digest, Sha256};
+        let source_rows = rows
+            .iter()
+            .map(|(number, row)| {
+                (
+                    *number,
+                    json!([row[0], row[1], row[2], row[3], row[4], row[5]]),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let bytes = serde_json::to_vec(&source_rows).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+
+    /// Reserve a delta attempt only while the exact successful snapshot is
+    /// still current and a full reconciliation remains recent.
+    pub fn begin_issue_delta_scan(
+        &self,
+        repo: &str,
+        at: i64,
+    ) -> rusqlite::Result<Option<(String, Value, i64)>> {
+        if at <= 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let enabled: bool = tx.query_row(
+            "select exists(select 1 from rp where full=? and on_=1 and iss=1 and ci<>'')",
+            [repo],
+            |row| row.get(0),
+        )?;
+        if !enabled {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let key = format!("iscan:{repo}");
+        let raw: Option<String> =
+            tx.query_row("select (select v from kv where k=?1)", [&key], |row| {
+                row.get(0)
+            })?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let prior: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let Some(cursor_at) = prior["at"].as_i64().filter(|value| *value > 0) else {
+            return Ok(None);
+        };
+        let full_at = match prior.get("full_at") {
+            None => cursor_at,
+            Some(value) => {
+                let Some(full_at) = value.as_i64().filter(|value| *value > 0) else {
+                    return Ok(None);
+                };
+                full_at
+            }
+        };
+        let Some(prior_ticket) = prior["ticket"].as_str() else {
+            return Ok(None);
+        };
+        let fingerprint = prior["fingerprint"].as_str().unwrap_or("");
+        if full_at <= 0
+            || full_at > cursor_at
+            || full_at > at
+            || at.saturating_sub(full_at) >= ISSUE_FULL_RECONCILIATION_MS
+            || prior.get("error") != Some(&Value::Null)
+            || prior.get("error_at") != Some(&Value::Null)
+            || prior["truncated"] != false
+            || !prior["count"].as_i64().is_some_and(|count| count >= 0)
+            || fingerprint.len() != 64
+            || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || prior_ticket.len() != 32
+            || !prior_ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !Self::issue_scan_ticket_current(&tx, repo, Some(prior_ticket))?
+        {
+            return Ok(None);
+        }
+        let rows = Self::issue_snapshot_rows(&tx, repo)?;
+        if rows.len() as i64 != prior["count"].as_i64().unwrap_or(-1)
+            || Self::issue_snapshot_fingerprint(&rows)? != fingerprint
+        {
+            return Ok(None);
+        }
+        let error_at = prior["error_at"].as_i64().unwrap_or(0);
+        let scan_at = at
+            .max(cursor_at.saturating_add(1))
+            .max(error_at.saturating_add(1));
+        if !Self::issue_scan_is_newer(&prior, scan_at) {
+            return Ok(None);
+        }
+
+        let ticket = format!("{:032x}", rand::random::<u128>());
+        let attempt_key = format!("iscan_attempt:{repo}");
+        let encoded_ticket = json!(ticket).to_string();
+        if tx.execute(
+            "insert into kv(k,v) select ?1,?2 where exists(
+             select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')
+             on conflict(k) do update set v=excluded.v",
+            rusqlite::params![attempt_key, encoded_ticket, repo],
+        )? != 1
+            || !Self::issue_scan_ticket_current(&tx, repo, Some(&ticket))?
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        Ok(Some((ticket, prior, scan_at)))
+    }
+
     /// Reserve an opaque ticket before remote I/O. Starting another scan or
     /// changing repository policy revokes the previous observation.
     pub fn begin_issue_scan(&self, repo: &str) -> rusqlite::Result<String> {
@@ -1408,7 +1545,8 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let receipt = json!({
-            "at":prior["at"],"count":prior["count"],"limit":prior["limit"],
+            "at":prior["at"],"full_at":prior["full_at"].as_i64().or_else(|| prior["at"].as_i64()),
+            "count":prior["count"],"limit":prior["limit"],"fingerprint":prior["fingerprint"],
             "truncated":prior["truncated"],"error":crate::sh::head(error,300),"error_at":at
         })
         .to_string();
@@ -1426,6 +1564,246 @@ impl Db {
             |row| row.get(0),
         )?;
         if !retained || !Self::issue_scan_ticket_current(&tx, repo, ticket)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
+    /// Apply a complete paginated delta atomically against the exact captured
+    /// baseline. A mismatch leaves the existing snapshot and cursor intact.
+    pub fn apply_issue_delta_with_ticket(
+        &self,
+        repo: &str,
+        baseline: &Value,
+        issues: &[Value],
+        at: i64,
+        ticket: &str,
+    ) -> rusqlite::Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let enabled: bool = tx.query_row(
+            "select exists(select 1 from rp where full=? and on_=1 and iss=1 and ci<>'')",
+            [repo],
+            |row| row.get(0),
+        )?;
+        if !enabled || at <= 0 || !Self::issue_scan_ticket_current(&tx, repo, Some(ticket))? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let key = format!("iscan:{repo}");
+        let raw: Option<String> =
+            tx.query_row("select (select v from kv where k=?1)", [&key], |row| {
+                row.get(0)
+            })?;
+        let Some(raw) = raw else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        let prior: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if &prior != baseline || !Self::issue_scan_is_newer(&prior, at) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let cursor_at = prior["at"]
+            .as_i64()
+            .filter(|value| *value > 0)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let fingerprint = prior["fingerprint"]
+            .as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let full_at = match prior.get("full_at") {
+            None => cursor_at,
+            Some(value) => value
+                .as_i64()
+                .filter(|value| *value > 0)
+                .ok_or(rusqlite::Error::InvalidQuery)?,
+        };
+        prior["ticket"]
+            .as_str()
+            .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if full_at > cursor_at
+            || cursor_at > at
+            || prior.get("error") != Some(&Value::Null)
+            || prior.get("error_at") != Some(&Value::Null)
+            || prior["truncated"] != false
+            || !prior["count"].as_i64().is_some_and(|count| count >= 0)
+            || !Self::issue_scan_is_newer(&prior, at)
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let initial_rows = Self::issue_snapshot_rows(&tx, repo)?;
+        if initial_rows.len() as i64 != prior["count"].as_i64().unwrap_or(-1)
+            || Self::issue_snapshot_fingerprint(&initial_rows)? != fingerprint
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+
+        let mut expected_snapshot = initial_rows.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut expected = std::collections::BTreeMap::new();
+        for issue in issues {
+            let number = issue["number"]
+                .as_i64()
+                .filter(|number| *number > 0)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            if !seen.insert(number) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let state = issue["state"]
+                .as_str()
+                .filter(|state| matches!(*state, "open" | "closed"))
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let title = issue["title"]
+                .as_str()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let url = issue["url"]
+                .as_str()
+                .filter(|url| !url.is_empty())
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let author = match issue.get("author").ok_or(rusqlite::Error::InvalidQuery)? {
+                Value::Null => "",
+                value => value["login"]
+                    .as_str()
+                    .filter(|login| !login.is_empty())
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+            };
+            let body = issue.get("body").ok_or(rusqlite::Error::InvalidQuery)?;
+            if !body.is_null() && !body.is_string() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let updated = issue["updatedAt"]
+                .as_str()
+                .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let updated_at = chrono::DateTime::parse_from_rfc3339(updated)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let labels: Vec<&str> = issue["labels"]
+                .as_array()
+                .ok_or(rusqlite::Error::InvalidQuery)?
+                .iter()
+                .map(|value| value["name"].as_str().ok_or(rusqlite::Error::InvalidQuery))
+                .collect::<Result<_, _>>()?;
+            let assignees: Vec<&str> = issue["assignees"]
+                .as_array()
+                .ok_or(rusqlite::Error::InvalidQuery)?
+                .iter()
+                .map(|value| value["login"].as_str().ok_or(rusqlite::Error::InvalidQuery))
+                .collect::<Result<_, _>>()?;
+            let labels = json!(labels).to_string();
+            let assignees = json!(assignees).to_string();
+            let (old_updated, old_skip): (String, String) = tx.query_row(
+                "select coalesce((select updated from github_issues where repo=?1 and num=?2),''),
+                 coalesce((select skip_reason from github_issues where repo=?1 and num=?2),'')",
+                rusqlite::params![repo, number],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if !old_updated.is_empty() {
+                let old_at = chrono::DateTime::parse_from_rfc3339(&old_updated)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                if updated_at < old_at {
+                    continue;
+                }
+            }
+            let skip = if old_updated == updated {
+                old_skip
+            } else {
+                String::new()
+            };
+            let is_open = i64::from(state == "open");
+            if tx.execute(
+                "insert into github_issues(repo,num,title,url,author,updated,labels,assignees,seen_at,is_open,skip_reason)
+                 values(?,?,?,?,?,?,?,?,?,?,?) on conflict(repo,num) do update set title=excluded.title,
+                 url=excluded.url,author=excluded.author,updated=excluded.updated,labels=excluded.labels,
+                 assignees=excluded.assignees,seen_at=excluded.seen_at,is_open=excluded.is_open,
+                 skip_reason=case when github_issues.updated<>excluded.updated then '' else github_issues.skip_reason end",
+                rusqlite::params![repo, number, title, url, author, updated, labels, assignees, at, is_open, skip],
+            )? != 1
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if is_open == 1 {
+                expected_snapshot.insert(
+                    number,
+                    json!([title, url, author, updated, labels, assignees, at, skip]),
+                );
+            } else {
+                expected_snapshot.remove(&number);
+            }
+            expected.insert(
+                number,
+                json!([title, url, author, updated, labels, assignees, at, is_open, skip]),
+            );
+        }
+
+        let observed = Self::issue_snapshot_rows(&tx, repo)?;
+        if observed != expected_snapshot {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let count = observed.len();
+        let digest = Self::issue_snapshot_fingerprint(&observed)?;
+        let mut scan = prior.clone();
+        scan["at"] = json!(at);
+        scan["full_at"] = json!(full_at);
+        scan["count"] = json!(count);
+        scan["limit"] = Value::Null;
+        scan["truncated"] = json!(false);
+        scan["error"] = Value::Null;
+        scan["error_at"] = Value::Null;
+        scan["ticket"] = json!(ticket);
+        scan["fingerprint"] = json!(digest);
+        let scan = scan.to_string();
+        if tx.execute(
+            "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+            rusqlite::params![key, scan],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let changed_rows = {
+            let mut rows = std::collections::BTreeMap::new();
+            for number in expected.keys() {
+                let row: Value = tx.query_row(
+                    "select title,url,author,updated,labels,assignees,seen_at,is_open,skip_reason
+                     from github_issues where repo=?1 and num=?2",
+                    rusqlite::params![repo, number],
+                    |row| {
+                        Ok(json!([
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, String>(8)?
+                        ]))
+                    },
+                )?;
+                rows.insert(*number, row);
+            }
+            rows
+        };
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from kv where k=?1 and v=?2)
+             and exists(select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')
+             and exists(select 1 from kv where k=?4 and v=?5)",
+            rusqlite::params![
+                key,
+                scan,
+                repo,
+                format!("iscan_attempt:{repo}"),
+                json!(ticket).to_string()
+            ],
+            |row| row.get(0),
+        )?;
+        if changed_rows != expected
+            || !retained
+            || Self::issue_snapshot_rows(&tx, repo)? != expected_snapshot
+            || Self::issue_snapshot_fingerprint(&observed)? != digest
+            || !Self::issue_scan_ticket_current(&tx, repo, Some(ticket))?
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -1531,7 +1909,13 @@ impl Db {
              and num not in (select value from json_each(?2))",
             rusqlite::params![repo, numbers],
         )?;
-        let mut scan = json!({"at":at,"count":issues.len(),"limit":null,"truncated":false,"error":null,"error_at":null});
+        let observed = Self::issue_snapshot_rows(&tx, repo)?;
+        if observed != expected {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let fingerprint = Self::issue_snapshot_fingerprint(&observed)?;
+        let mut scan = json!({"at":at,"full_at":at,"count":issues.len(),"limit":null,
+            "truncated":false,"error":null,"error_at":null,"fingerprint":fingerprint});
         if let Some(ticket) = ticket {
             scan["ticket"] = json!(ticket);
         }
@@ -1543,35 +1927,17 @@ impl Db {
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let observed = {
-            let mut stmt = tx.prepare(
-                "select num,title,url,author,updated,labels,assignees,seen_at,skip_reason
-                 from github_issues where repo=? and is_open=1",
-            )?;
-            let rows = stmt.query_map([repo], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    json!([
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?
-                    ]),
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?
-        };
+        let retained_rows = Self::issue_snapshot_rows(&tx, repo)?;
         let retained: bool = tx.query_row(
             "select exists(select 1 from kv where k=?1 and v=?2)
              and exists(select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')",
             rusqlite::params![key, scan, repo],
             |row| row.get(0),
         )?;
-        if observed != expected || !retained || !Self::issue_scan_ticket_current(&tx, repo, ticket)?
+        if retained_rows != observed
+            || Self::issue_snapshot_fingerprint(&retained_rows)? != fingerprint
+            || !retained
+            || !Self::issue_scan_ticket_current(&tx, repo, ticket)?
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -3879,6 +4245,181 @@ mod issue_snapshot_tests {
     fn issue(number: i64) -> Value {
         json!({"number":number,"title":"Bug","url":"https://github.com/o/r/issues/1",
             "updatedAt":"2026-01-01T00:00:00Z","labels":[],"assignees":[]})
+    }
+
+    fn delta(number: i64, state: &str, updated: &str, title: &str) -> Value {
+        json!({"number":number,"state":state,"title":title,"url":format!("https://github.com/o/r/issues/{number}"),
+            "body":null,"author":{"login":"reporter"},"updatedAt":updated,"labels":[],"assignees":[]})
+    }
+
+    #[test]
+    fn issue_delta_is_atomic_ticketed_and_keeps_full_reconciliation_deadline() {
+        let db = Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        let full_ticket = db.begin_issue_scan("o/r").unwrap();
+        db.replace_issue_snapshot_with_ticket("o/r", &[issue(1), issue(2)], 10, Some(&full_ticket))
+            .unwrap();
+        let baseline = db.kg("iscan:o/r");
+        assert_eq!(baseline["full_at"], 10);
+        assert_eq!(baseline["fingerprint"].as_str().unwrap().len(), 64);
+        db.run(
+            "update github_issues set skip_reason='preserve' where repo='o/r' and num=1",
+            vec![],
+        );
+
+        let (ticket, captured, at) = db.begin_issue_delta_scan("o/r", 20).unwrap().unwrap();
+        assert_eq!(captured, baseline);
+        let updates = [
+            delta(1, "open", "2026-01-02T00:00:00Z", "Updated"),
+            delta(2, "closed", "2026-01-02T00:00:00Z", "Closed"),
+            delta(3, "open", "2026-01-02T00:00:00Z", "New"),
+        ];
+        db.run(
+            "create trigger delta_fault before insert on github_issues when new.num=3 begin select raise(ignore); end",
+            vec![],
+        );
+        assert!(db
+            .apply_issue_delta_with_ticket("o/r", &captured, &updates, at, &ticket)
+            .is_err());
+        assert_eq!(db.kg("iscan:o/r"), baseline);
+        assert_eq!(
+            db.all(
+                "select num,title,is_open from github_issues order by num",
+                vec![]
+            ),
+            vec![
+                json!({"num":1,"title":"Bug","is_open":1}),
+                json!({"num":2,"title":"Bug","is_open":1})
+            ]
+        );
+        db.run("drop trigger delta_fault", vec![]);
+        db.run(
+            "create trigger delta_corrupts_unaffected after insert on github_issues when new.num=3 begin
+             update github_issues set title='trigger drift' where repo='o/r' and num=1;
+             end",
+            vec![],
+        );
+        assert!(db
+            .apply_issue_delta_with_ticket("o/r", &captured, &updates, at, &ticket)
+            .is_err());
+        assert_eq!(db.kg("iscan:o/r"), baseline);
+        assert_eq!(
+            db.all(
+                "select num,title,is_open from github_issues order by num",
+                vec![]
+            ),
+            vec![
+                json!({"num":1,"title":"Bug","is_open":1}),
+                json!({"num":2,"title":"Bug","is_open":1})
+            ]
+        );
+        db.run("drop trigger delta_corrupts_unaffected", vec![]);
+
+        db.apply_issue_delta_with_ticket("o/r", &captured, &updates, at, &ticket)
+            .unwrap();
+        let receipt = db.kg("iscan:o/r");
+        assert_eq!(receipt["at"], 20);
+        assert_eq!(receipt["full_at"], 10);
+        assert_eq!(receipt["count"], 2);
+        assert_eq!(receipt["ticket"], ticket);
+        assert_eq!(
+            db.all(
+                "select num,title,is_open from github_issues order by num",
+                vec![]
+            ),
+            vec![
+                json!({"num":1,"title":"Updated","is_open":1}),
+                json!({"num":2,"title":"Closed","is_open":0}),
+                json!({"num":3,"title":"New","is_open":1})
+            ]
+        );
+        assert_eq!(
+            db.one("select skip_reason from github_issues where num=1", vec![])
+                .unwrap()["skip_reason"],
+            ""
+        );
+        assert!(db.begin_issue_delta_scan("o/r", 900_010).unwrap().is_none());
+        assert_eq!(db.kg("iscan:o/r"), receipt);
+        let prior_attempt = db.kg("iscan_attempt:o/r");
+        let mut malformed = receipt.clone();
+        malformed["full_at"] = json!("10");
+        db.ks("iscan:o/r", &malformed);
+        assert!(db.begin_issue_delta_scan("o/r", 30).unwrap().is_none());
+        assert_eq!(db.kg("iscan_attempt:o/r"), prior_attempt);
+    }
+
+    #[test]
+    fn issue_delta_fences_local_drift_and_survives_database_reopen() {
+        let directory =
+            std::env::temp_dir().join(format!("apollo-issue-delta-{}", rand::random::<u64>()));
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("state.db");
+        let open = || Db::open(&file).unwrap();
+        {
+            let db = open();
+            db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+            let ticket = db.begin_issue_scan("o/r").unwrap();
+            db.replace_issue_snapshot_with_ticket("o/r", &[issue(1)], 10, Some(&ticket))
+                .unwrap();
+            let baseline = db.kg("iscan:o/r");
+            let (delta_ticket, captured, at) =
+                db.begin_issue_delta_scan("o/r", 20).unwrap().unwrap();
+            assert_eq!(captured, baseline);
+            db.apply_issue_delta_with_ticket(
+                "o/r",
+                &captured,
+                &[delta(1, "open", "2026-01-02T00:00:00Z", "Updated")],
+                at,
+                &delta_ticket,
+            )
+            .unwrap();
+        }
+        {
+            let db = open();
+            let receipt = db.kg("iscan:o/r");
+            assert_eq!(receipt["at"], 20);
+            assert_eq!(receipt["full_at"], 10);
+            let next = db.begin_issue_delta_scan("o/r", 30).unwrap().unwrap();
+            assert_eq!(next.1, receipt);
+            assert_eq!(next.2, 30);
+        }
+        let _ = std::fs::remove_dir_all(directory);
+
+        let db = Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        let ticket = db.begin_issue_scan("o/r").unwrap();
+        db.replace_issue_snapshot_with_ticket("o/r", &[issue(1)], 10, Some(&ticket))
+            .unwrap();
+        let baseline = db.kg("iscan:o/r");
+        let (delta_ticket, captured, at) = db.begin_issue_delta_scan("o/r", 20).unwrap().unwrap();
+        db.run(
+            "update github_issues set title='local drift' where repo='o/r' and num=1",
+            vec![],
+        );
+        assert!(db
+            .apply_issue_delta_with_ticket(
+                "o/r",
+                &captured,
+                &[delta(2, "open", "2026-01-02T00:00:00Z", "New")],
+                at,
+                &delta_ticket,
+            )
+            .is_err());
+        assert_eq!(db.kg("iscan:o/r"), baseline);
+        assert_eq!(
+            db.n("select count(*) from github_issues where num=2", vec![]),
+            0
+        );
+        assert!(db.begin_issue_delta_scan("o/r", 30).unwrap().is_none());
+        let repair = db.begin_issue_scan("o/r").unwrap();
+        db.replace_issue_snapshot_with_ticket("o/r", &[issue(1)], 40, Some(&repair))
+            .unwrap();
+        assert_eq!(
+            db.one("select title from github_issues where num=1", vec![])
+                .unwrap()["title"],
+            "Bug"
+        );
+        assert_eq!(db.kg("iscan:o/r")["full_at"], 40);
     }
 
     #[test]
