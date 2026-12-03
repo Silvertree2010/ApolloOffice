@@ -5241,6 +5241,128 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adaptive_fix_persists_route_before_dispatch_and_uses_history_selected_model() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let (app, id, data_dir, _) = staged_fixture();
+        let settings = json!({
+            "staged_tdd": false,
+            "free_first": false,
+            "adaptive_routing": true,
+            "big": true,
+            "md": {
+                "fixer": "codex:gpt-5.6",
+                "big": "codex:gpt-6",
+                "reviewer": "cc:haiku"
+            }
+        });
+        app.db.ks("set", &settings);
+        app.db.jset(id, &[("st", json!("repro"))]);
+        let at = crate::db::now();
+        let started = at.saturating_sub(2_000);
+        let finished = at.saturating_sub(1_000);
+        for (model, accepted) in [
+            ("codex:gpt-5.6", false),
+            ("codex:gpt-5.6", false),
+            ("codex:gpt-5.6", false),
+            ("codex:gpt-5.6", false),
+            ("codex:gpt-5.6", true),
+            ("codex:gpt-6", true),
+            ("codex:gpt-6", true),
+            ("codex:gpt-6", true),
+            ("codex:gpt-6", true),
+            ("codex:gpt-6", true),
+        ] {
+            let history_job = app.db.jnew(
+                "o/r",
+                1,
+                "fix",
+                "historical fix",
+                "",
+                "done",
+                "",
+                json!({}),
+                None,
+                0.0,
+            );
+            app.db.run(
+                "insert into fix_attempts(job,attempt,model,started,finished,outcome) values(?,1,?,?,?,?)",
+                pa![
+                    history_job,
+                    model.to_string(),
+                    started,
+                    finished,
+                    if accepted { "accepted" } else { "rejected" }.to_string()
+                ],
+            );
+        }
+
+        let cli = data_dir.join("adaptive-codex-cli");
+        let marker = data_dir.join("adaptive-model-dispatches");
+        std::fs::write(
+            &cli,
+            r##"#!/usr/bin/python3
+import json, os, sys
+
+args = sys.argv[1:]
+model = args[args.index("-m") + 1]
+with open(os.environ["APOLLO_FIXTURE_ADAPTIVE_MODEL_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write(model + "\n")
+answer = json.dumps({"give_up": "stop after recording the selected route"})
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": answer}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}))
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env =
+            EnvVarGuard::set("APOLLO_FIXTURE_ADAPTIVE_MODEL_MARKER", marker.as_os_str());
+        let _free_first_env =
+            EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
+
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_adaptive_route before update on jobs
+             when old.id={id} and new.d<>old.d
+             and json_type(new.d,'$.adaptive_route')='object'
+             begin select raise(ignore); end;"
+        )).unwrap();
+        let mut blocked_job = app.db.jg(id).unwrap();
+        let blocked = fix(&app, &mut blocked_job, String::new(), 0).await;
+        let blocked_job = app.db.jg(id).unwrap();
+        assert!(
+            matches!(&blocked, Err(X::Defer(message)) if message.contains("attempt reservation failed")),
+            "result={blocked:?}"
+        );
+        assert!(!marker.exists(), "provider dispatch must wait for durable route evidence");
+        assert_eq!(blocked_job.st, "repro", "failed route persistence must roll back admission");
+        assert!(blocked_job.d["adaptive_route"].is_null());
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+
+        app.db.run("drop trigger ignore_adaptive_route", pa![]);
+        let mut recovered_job = app.db.jg(id).unwrap();
+        let recovered = fix(&app, &mut recovered_job, String::new(), 0).await;
+        let dispatched = std::fs::read_to_string(&marker).unwrap();
+        let persisted = app.db.jg(id).unwrap();
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(recovered, Err(X::Drop(_))), "result={recovered:?}");
+        assert_eq!(dispatched.lines().collect::<Vec<_>>(), vec!["gpt-6"]);
+        assert_eq!(persisted.d["adaptive_route"]["model"], "codex:gpt-6");
+        assert_eq!(persisted.d["adaptive_route"]["reason"], "historical_first_pass");
+        assert_eq!(persisted.d["adaptive_route"]["history_evaluated"], true);
+        assert_eq!(persisted.d["adaptive_route"]["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].model, "codex:gpt-6");
+        assert_eq!(attempts[0].outcome, "rejected");
+        assert_eq!(attempts[0].gate, "output");
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
     fn fix_attempt_fixture() -> (Ax, i64) {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci) values('o/r','')", pa![]);
