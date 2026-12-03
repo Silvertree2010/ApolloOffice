@@ -1,10 +1,22 @@
-use rusqlite::{params_from_iter, types::ValueRef, Connection, ToSql};
+use rusqlite::{params_from_iter, types::ValueRef, Connection, OptionalExtension, ToSql};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct Db(pub Arc<Mutex<Connection>>);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProviderUsageReceipt {
+    pub(crate) attempt: String,
+    pub(crate) at: i64,
+    pub(crate) day: String,
+    pub(crate) job: Option<i64>,
+    pub(crate) repo: String,
+    pub(crate) worker: String,
+    pub(crate) model: String,
+    pub(crate) subscription: bool,
+}
 
 pub struct RetryObservation {
     pub job: Job,
@@ -122,7 +134,7 @@ create index if not exists watcher_inbox_pending on watcher_inbox(repo,num,state
 create table if not exists watcher_outbox(id text primary key, repo text not null, num int not null, author text not null, body text not null, state text not null check(state in ('pending','uncertain','sent','cancelled')), created int not null, updated int not null);
 create index if not exists watcher_outbox_pending on watcher_outbox(state,updated);
 create index if not exists watcher_outbox_pr on watcher_outbox(repo,num,created);
-create table if not exists cost(id integer primary key, t int, day text, job int, repo text default '', w text, md text, sub int default 0, tin int default 0, tcw int default 0, tcr int default 0, tout int default 0, usd real);
+create table if not exists cost(id integer primary key, t int, day text, job int, repo text default '', w text, md text, sub int default 0, tin int default 0, tcw int default 0, tcr int default 0, tout int default 0, usd real, attempt text, state text not null default 'settled' check(state in ('reserved','settled','uncertain')), usage_complete int not null default 1 check(usage_complete in (0,1)));
 create index if not exists cost_day on cost(day);
 create index if not exists cost_job on cost(job);
 create table if not exists fix_attempts(id integer primary key, job int not null, attempt int not null, model text not null, started int not null, finished int, elapsed_ms int, outcome text not null default 'running', gate text not null default '');
@@ -135,7 +147,7 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 pub(crate) type CiMarkerRow = (String, String, String);
 
@@ -266,6 +278,17 @@ const LEGACY_COLUMNS: &[(&str, &str, &str)] = &[
         "source_head",
         "alter table watcher_outbox add column source_head text not null default ''",
     ),
+    ("cost", "attempt", "alter table cost add column attempt text"),
+    (
+        "cost",
+        "state",
+        "alter table cost add column state text not null default 'settled' check(state in ('reserved','settled','uncertain'))",
+    ),
+    (
+        "cost",
+        "usage_complete",
+        "alter table cost add column usage_complete int not null default 1 check(usage_complete in (0,1))",
+    ),
 ];
 
 fn init(c: &mut Connection) -> anyhow::Result<()> {
@@ -287,6 +310,11 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
             tx.execute(sql, [])?;
         }
     }
+    tx.execute_batch(
+        "create unique index if not exists cost_attempt_unique on cost(attempt) where attempt is not null;
+         create index if not exists cost_day_repo on cost(day,repo);
+         create index if not exists cost_attempt_scope on cost(job,repo,w,md,state);",
+    )?;
     // SQLite may reuse a deleted maximum ROWID without AUTOINCREMENT.
     // Existing job references must never authorize a different future job.
     if version < 5 {
@@ -708,6 +736,120 @@ fn cv(v: ValueRef) -> Value {
     }
 }
 
+fn cost_total(c: &Connection, repo: Option<&str>, day: &str) -> rusqlite::Result<f64> {
+    let total: Option<f64> = match repo {
+        Some(repo) => c.query_row(
+            "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (state is null or state<>'settled' or usage_complete is null or usage_complete<>1 or usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=? and repo=?",
+            rusqlite::params![day, repo],
+            |row| row.get(0),
+        )?,
+        None => c.query_row(
+            "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (state is null or state<>'settled' or usage_complete is null or usage_complete<>1 or usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=?",
+            [day],
+            |row| row.get(0),
+        )?,
+    };
+    total
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn global_daily_budget(c: &Connection) -> rusqlite::Result<f64> {
+    let raw: Option<String> = c
+        .query_row("select v from kv where k='set'", [], |row| row.get(0))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(0.0);
+    };
+    let settings: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let settings = settings.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
+    let Some(value) = settings.get("budday") else {
+        return Ok(0.0);
+    };
+    value
+        .as_f64()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn repository_daily_budget(c: &Connection, repo: &str) -> rusqlite::Result<f64> {
+    let budget: f64 = c.query_row("select bud from rp where full=?", [repo], |row| row.get(0))?;
+    if budget.is_finite() && budget >= 0.0 {
+        Ok(budget)
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ProviderUsageRow {
+    at: i64,
+    day: String,
+    job: Option<i64>,
+    repo: String,
+    worker: String,
+    model: String,
+    subscription: i64,
+    input: i64,
+    cache_write: i64,
+    cache_read: i64,
+    output: i64,
+    usd: Option<f64>,
+    state: String,
+    usage_complete: i64,
+}
+
+fn provider_usage_row_matches(
+    c: &Connection,
+    receipt: &ProviderUsageReceipt,
+    state: &str,
+    usage_complete: bool,
+    tokens: [i64; 4],
+    usd: Option<f64>,
+) -> rusqlite::Result<bool> {
+    let row: Option<ProviderUsageRow> = c
+        .query_row(
+            "select t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd,state,usage_complete from cost where attempt=?",
+            [&receipt.attempt],
+            |row| {
+                Ok(ProviderUsageRow {
+                    at: row.get(0)?,
+                    day: row.get(1)?,
+                    job: row.get(2)?,
+                    repo: row.get(3)?,
+                    worker: row.get(4)?,
+                    model: row.get(5)?,
+                    subscription: row.get(6)?,
+                    input: row.get(7)?,
+                    cache_write: row.get(8)?,
+                    cache_read: row.get(9)?,
+                    output: row.get(10)?,
+                    usd: row.get(11)?,
+                    state: row.get(12)?,
+                    usage_complete: row.get(13)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row
+        == Some(ProviderUsageRow {
+            at: receipt.at,
+            day: receipt.day.clone(),
+            job: receipt.job,
+            repo: receipt.repo.clone(),
+            worker: receipt.worker.clone(),
+            model: receipt.model.clone(),
+            subscription: i64::from(receipt.subscription),
+            input: tokens[0],
+            cache_write: tokens[1],
+            cache_read: tokens[2],
+            output: tokens[3],
+            usd,
+            state: state.to_string(),
+            usage_complete: i64::from(usage_complete),
+        }))
+}
+
 impl Db {
     pub fn open(f: &Path) -> anyhow::Result<Db> {
         let mut c = Connection::open(f)?;
@@ -768,21 +910,201 @@ impl Db {
         })
     }
 
+    pub(crate) fn reserve_provider_usage(
+        &self,
+        job: Option<i64>,
+        repo: String,
+        worker: String,
+        model: String,
+        subscription: bool,
+    ) -> rusqlite::Result<ProviderUsageReceipt> {
+        if worker.trim().is_empty()
+            || model.trim().is_empty()
+            || job.is_some_and(|id| id <= 0)
+            || (job.is_some() && repo.trim().is_empty())
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let receipt = ProviderUsageReceipt {
+            attempt: hex::encode(rand::random::<[u8; 16]>()).to_ascii_lowercase(),
+            at: now(),
+            day: day(),
+            job,
+            repo,
+            worker,
+            model,
+            subscription,
+        };
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(job) = receipt.job {
+            let actual_repo: Option<String> = tx
+                .query_row("select repo from jobs where id=?", [job], |row| row.get(0))
+                .optional()?;
+            if actual_repo.as_deref() != Some(receipt.repo.as_str()) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+
+        let unresolved: bool = tx.query_row(
+            "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and state in ('reserved','uncertain'))",
+            rusqlite::params![receipt.job, receipt.repo, receipt.worker, receipt.model],
+            |row| row.get(0),
+        )?;
+        if unresolved {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+
+        let global_budget = global_daily_budget(&tx)?;
+        if global_budget > 0.0 && cost_total(&tx, None, &receipt.day)? >= global_budget {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if !receipt.repo.is_empty() {
+            let repo_budget = repository_daily_budget(&tx, &receipt.repo)?;
+            if repo_budget > 0.0
+                && cost_total(&tx, Some(&receipt.repo), &receipt.day)? >= repo_budget
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+
+        let inserted = tx.execute(
+            "insert into cost(t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd,attempt,state,usage_complete) values(?,?,?,?,?,?,?,0,0,0,0,null,?,'reserved',0)",
+            rusqlite::params![
+                receipt.at,
+                receipt.day,
+                receipt.job,
+                receipt.repo,
+                receipt.worker,
+                receipt.model,
+                i64::from(receipt.subscription),
+                receipt.attempt,
+            ],
+        )?;
+        if inserted != 1
+            || !provider_usage_row_matches(&tx, &receipt, "reserved", false, [0; 4], None)?
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        if !provider_usage_row_matches(&c, &receipt, "reserved", false, [0; 4], None)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        crate::app::chg();
+        Ok(receipt)
+    }
+
+    pub(crate) fn finish_provider_usage(
+        &self,
+        receipt: &ProviderUsageReceipt,
+        tokens: [i64; 4],
+        usd: Option<f64>,
+        complete: bool,
+    ) -> rusqlite::Result<()> {
+        if tokens.iter().any(|count| *count < 0)
+            || usd.is_some_and(|value| !value.is_finite() || value < 0.0)
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let state = if complete { "settled" } else { "uncertain" };
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !provider_usage_row_matches(&tx, receipt, "reserved", false, [0; 4], None)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+
+        let token_totals = if complete {
+            let input = tokens[0]
+                .checked_add(tokens[1])
+                .and_then(|value| value.checked_add(tokens[2]))
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let prior: Option<(i64, i64)> = tx
+                .query_row(
+                    "select tin,tout from tok where day=? and w=?",
+                    rusqlite::params![receipt.day, receipt.worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (prior_input, prior_output) = prior.unwrap_or((0, 0));
+            if prior_input < 0 || prior_output < 0 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Some((
+                prior_input
+                    .checked_add(input)
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+                prior_output
+                    .checked_add(tokens[3])
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+                input,
+            ))
+        } else {
+            None
+        };
+
+        let updated = tx.execute(
+            "update cost set tin=?,tcw=?,tcr=?,tout=?,usd=?,state=?,usage_complete=? where attempt=? and t=? and day=? and job is ? and repo=? and w=? and md=? and sub=? and state='reserved' and usage_complete=0 and tin=0 and tcw=0 and tcr=0 and tout=0 and usd is null",
+            rusqlite::params![
+                tokens[0],
+                tokens[1],
+                tokens[2],
+                tokens[3],
+                usd,
+                state,
+                i64::from(complete),
+                receipt.attempt,
+                receipt.at,
+                receipt.day,
+                receipt.job,
+                receipt.repo,
+                receipt.worker,
+                receipt.model,
+                i64::from(receipt.subscription),
+            ],
+        )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+
+        if let Some((expected_input, expected_output, input_delta)) = token_totals {
+            let affected = tx.execute(
+                "insert into tok(day,w,tin,tout) values(?,?,?,?) on conflict(day,w) do update set tin=tin+excluded.tin,tout=tout+excluded.tout",
+                rusqlite::params![receipt.day, receipt.worker, input_delta, tokens[3]],
+            )?;
+            let saved: (i64, i64) = tx.query_row(
+                "select tin,tout from tok where day=? and w=?",
+                rusqlite::params![receipt.day, receipt.worker],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if affected != 1 || saved != (expected_input, expected_output) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+
+        if !provider_usage_row_matches(&tx, receipt, state, complete, tokens, usd)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        if !provider_usage_row_matches(&c, receipt, state, complete, tokens, usd)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if let Some((expected_input, expected_output, _)) = token_totals {
+            let saved: (i64, i64) = c.query_row(
+                "select tin,tout from tok where day=? and w=?",
+                rusqlite::params![receipt.day, receipt.worker],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if saved != (expected_input, expected_output) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+        crate::app::chg();
+        Ok(())
+    }
+
     pub fn try_usd(&self, r: Option<&str>) -> rusqlite::Result<f64> {
         let c = self.0.lock().unwrap();
-        let total: Option<f64> = match r {
-            Some(repo) => c.query_row(
-                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=? and repo=?",
-                rusqlite::params![day(), repo],
-                |row| row.get(0),
-            )?,
-            None => c.query_row(
-                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=?",
-                [day()],
-                |row| row.get(0),
-            )?,
-        };
-        total.ok_or(rusqlite::Error::InvalidQuery)
+        cost_total(&c, r, &day())
     }
 
     pub fn all(&self, s: &str, p: P) -> Vec<Value> {
@@ -4542,6 +4864,197 @@ mod strict_db_tests {
 
         assert!(db.try_usd(None).is_err());
         assert!(db.try_usd(Some("o/r")).is_err());
+    }
+
+    #[test]
+    fn provider_usage_migration_preserves_legacy_cost_rows_and_is_idempotent() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "create table cost(id integer primary key,t int,day text,job int,repo text,w text,md text,sub int,tin int,tcw int,tcr int,tout int,usd real);
+             insert into cost(id,t,day,repo,w,md,sub,tin,tout,usd) values(7,10,'2026-12-03','o/r','guard','anthropic:model',0,2,3,0.25);
+             pragma user_version=13;",
+        )
+        .unwrap();
+
+        init(&mut c).unwrap();
+        init(&mut c).unwrap();
+
+        let version: i64 = c
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
+        let legacy: (Option<String>, String, i64, i64, f64) = c
+            .query_row(
+                "select attempt,state,usage_complete,tin,usd from cost where id=7",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(legacy, (None, "settled".into(), 1, 2, 0.25));
+    }
+
+    #[test]
+    fn provider_usage_reservation_is_durable_and_finalization_is_once_only() {
+        let db = Db::mem();
+        db.run("insert into rp(full,bud) values('o/r',1.0)", pa![]);
+        let receipt = db
+            .reserve_provider_usage(
+                None,
+                "o/r".into(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            db.try_n(
+                "select count(*) from cost where attempt=? and state='reserved' and usage_complete=0",
+                pa![receipt.attempt.clone()],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(db.try_usd(Some("o/r")).is_err());
+        assert!(db
+            .reserve_provider_usage(
+                None,
+                "o/r".into(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .is_err());
+
+        db.finish_provider_usage(&receipt, [1, 2, 3, 4], Some(0.25), true)
+            .unwrap();
+        assert_eq!(db.try_usd(Some("o/r")).unwrap(), 0.25);
+        assert_eq!(
+            db.try_n(
+                "select tin from tok where day=? and w='guard'",
+                pa![receipt.day.clone()]
+            )
+            .unwrap(),
+            6
+        );
+        assert_eq!(
+            db.try_n(
+                "select tout from tok where day=? and w='guard'",
+                pa![receipt.day.clone()]
+            )
+            .unwrap(),
+            4
+        );
+        assert!(db
+            .finish_provider_usage(&receipt, [1, 2, 3, 4], Some(0.25), true)
+            .is_err());
+        assert_eq!(
+            db.try_n(
+                "select tin from tok where day=? and w='guard'",
+                pa![receipt.day]
+            )
+            .unwrap(),
+            6
+        );
+    }
+
+    #[test]
+    fn provider_usage_reservation_serializes_repository_budget_checks() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-provider-budget-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("office.db");
+        let first = Db::open(&path).unwrap();
+        first.run("insert into rp(full,bud) values('o/r',1.0)", pa![]);
+        let second = Db::open(&path).unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(3));
+        let workers = [("guard", first), ("watcher", second)].map(|(worker, db)| {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                db.reserve_provider_usage(
+                    None,
+                    "o/r".into(),
+                    worker.to_string(),
+                    format!("anthropic:{worker}"),
+                    false,
+                )
+                .is_ok()
+            })
+        });
+        gate.wait();
+        let admitted = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|admitted| *admitted)
+            .count();
+        assert_eq!(admitted, 1);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            db.n("select count(*) from cost where state='reserved'", pa![]),
+            1
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provider_usage_finalization_rolls_back_ignored_and_mutated_writes() {
+        let faults = [
+            "create trigger fault before update of state on cost begin select raise(ignore); end;",
+            "create trigger fault after update of state on cost begin update cost set usd=0.5 where attempt=new.attempt; end;",
+            "create trigger fault before insert on tok begin select raise(ignore); end;",
+            "create trigger fault after insert on tok begin update tok set tin=tin+1 where day=new.day and w=new.w; end;",
+        ];
+        for fault in faults {
+            let db = Db::mem();
+            let receipt = db
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model".into(),
+                    false,
+                )
+                .unwrap();
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(
+                db.finish_provider_usage(&receipt, [1, 0, 0, 2], Some(0.25), true)
+                    .is_err(),
+                "{fault}"
+            );
+            assert_eq!(
+                db.try_n(
+                    "select count(*) from cost where attempt=? and state='reserved' and usage_complete=0",
+                    pa![receipt.attempt.clone()],
+                )
+                .unwrap(),
+                1,
+                "{fault}"
+            );
+            assert_eq!(db.n("select count(*) from tok", pa![]), 0, "{fault}");
+            db.0.lock()
+                .unwrap()
+                .execute_batch("drop trigger fault")
+                .unwrap();
+            db.finish_provider_usage(&receipt, [1, 0, 0, 2], Some(0.25), true)
+                .unwrap();
+            assert_eq!(
+                db.n("select count(*) from cost where state='settled'", pa![]),
+                1
+            );
+            assert_eq!(db.n("select tin from tok where w='guard'", pa![]), 1);
+        }
     }
 }
 
