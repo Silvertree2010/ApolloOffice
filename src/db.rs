@@ -2158,10 +2158,45 @@ impl Db {
         Ok((until > at).then_some(value))
     }
 
+    pub fn try_kg(&self, k: &str) -> rusqlite::Result<Option<Value>> {
+        let c = self.0.lock().unwrap();
+        let raw: Option<String> = c
+            .query_row("select v from kv where k=?", [k], |row| row.get(0))
+            .optional()?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
+    }
+
     pub fn kg(&self, k: &str) -> Value {
-        self.one("select v from kv where k=?", crate::pa![k.to_string()])
-            .and_then(|r| r["v"].as_str().and_then(|s| serde_json::from_str(s).ok()))
-            .unwrap_or(Value::Null)
+        self.try_kg(k).ok().flatten().unwrap_or(Value::Null)
+    }
+
+    pub fn try_ks(&self, k: &str, v: &Value) -> rusqlite::Result<()> {
+        let value = v.to_string();
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+            rusqlite::params![k, value],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let stored: String = tx.query_row("select v from kv where k=?", [k], |row| row.get(0))?;
+        if stored != value {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
     }
 
     pub fn ks(&self, k: &str, v: &Value) {
@@ -2169,6 +2204,31 @@ impl Db {
             "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
             crate::pa![k.to_string(), v.to_string()],
         );
+    }
+
+    pub fn try_kd(&self, k: &str) -> rusqlite::Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<String> = tx
+            .query_row("select v from kv where k=?", [k], |row| row.get(0))
+            .optional()?;
+        if existing.is_none() {
+            tx.commit()?;
+            return Ok(());
+        }
+        let changed = tx.execute("delete from kv where k=?", [k])?;
+        if changed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let remaining: Option<String> = tx
+            .query_row("select v from kv where k=?", [k], |row| row.get(0))
+            .optional()?;
+        if remaining.is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
     }
 
     pub fn kd(&self, k: &str) {
