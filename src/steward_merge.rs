@@ -4,6 +4,7 @@ use crate::app::Ax;
 use crate::pa;
 use crate::sh::{apip_counted, apip_unique, ghj};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 fn allowed_file(path: &str) -> bool {
     if path.is_empty() {
@@ -2124,7 +2125,14 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
 }
 
 /// No máximo um merge por repositório e leitura, para reavaliar a nova main.
-pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value], allow_new: bool) {
+pub async fn run(
+    a: &Ax,
+    repo: &str,
+    listed: &[Value],
+    assessed: &[Value],
+    allow_new: bool,
+    plan_blocked_prs: &BTreeSet<i64>,
+) {
     let Some(_permit) = MergePermit::acquire(a, repo) else {
         return;
     };
@@ -2164,6 +2172,9 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value], allow
                     &format!("steward:merge_error:{repo}"),
                     &json!({"pr":number,"phase":"reconciliation","at":crate::db::now(),"reason":crate::sh::head(&error, 500)}),
                 );
+                continue;
+            }
+            if plan_blocked_prs.contains(&number) {
                 continue;
             }
         }

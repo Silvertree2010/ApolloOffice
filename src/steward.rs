@@ -6,15 +6,24 @@ use crate::db::now;
 use crate::pa;
 use crate::sh::ghj;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Use the paginated REST inventory as the completeness authority. The CLI
 // batch is only an enrichment optimization, never proof that all PRs were read.
 const DETAIL_FIELDS: &str = "number,title,body,url,isDraft,headRefOid,baseRefName,baseRefOid,createdAt,updatedAt,mergeStateStatus,reviewDecision,statusCheckRollup,files";
 const DETAIL_BATCH: usize = 1000;
-type Inventory = BTreeMap<i64, (String, String, String)>;
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PrIdentity {
+    head_sha: String,
+    base_sha: String,
+    base_ref: String,
+    updated_at: String,
+}
 
-fn inventory_row(row: &Value) -> Result<(i64, (String, String, String)), String> {
+type Inventory = BTreeMap<i64, PrIdentity>;
+
+fn inventory_row(row: &Value) -> Result<(i64, PrIdentity), String> {
     let number = row["number"]
         .as_i64()
         .filter(|n| *n > 0)
@@ -32,13 +41,18 @@ fn inventory_row(row: &Value) -> Result<(i64, (String, String, String)), String>
         .as_str()
         .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
         .ok_or("PR without valid updated_at")?;
+    let base_ref = row["base"]["ref"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or("PR without a valid base ref")?;
     Ok((
         number,
-        (
-            sha(&row["head"]["sha"])?,
-            sha(&row["base"]["sha"])?,
-            updated.to_string(),
-        ),
+        PrIdentity {
+            head_sha: sha(&row["head"]["sha"])?,
+            base_sha: sha(&row["base"]["sha"])?,
+            base_ref: base_ref.to_string(),
+            updated_at: updated.to_string(),
+        },
     ))
 }
 
@@ -72,11 +86,12 @@ async fn inventory(repo: &str) -> Result<Inventory, String> {
     }
 }
 
-fn detail_matches(row: &Value, number: i64, identity: &(String, String, String)) -> bool {
+fn detail_matches(row: &Value, number: i64, identity: &PrIdentity) -> bool {
     row["number"] == number
-        && row["headRefOid"] == identity.0
-        && row["baseRefOid"] == identity.1
-        && row["updatedAt"] == identity.2
+        && row["headRefOid"] == identity.head_sha
+        && row["baseRefOid"] == identity.base_sha
+        && row["baseRefName"] == identity.base_ref
+        && row["updatedAt"] == identity.updated_at
         && row["title"].is_string()
         && row["body"].is_string()
         && row["url"].is_string()
@@ -398,8 +413,79 @@ fn common_base(prs: &[Value], members: &[usize]) -> Option<Value> {
         .then(|| json!({"branch":branch,"sha":sha}))
 }
 
+fn cause_statement_fingerprint(pr: &Value) -> Option<String> {
+    if pr["isDraft"] != false || pr["reviewDecision"] != "APPROVED" || check_state(pr) != "aprovado"
+    {
+        return None;
+    }
+    let body = pr["body"].as_str().filter(|body| body.len() <= 32 * 1024)?;
+    let mut cause_count = 0;
+    let mut in_fence: Option<char> = None;
+    let mut cause_lines = Vec::new();
+    let mut collecting = false;
+    let mut ended_by_fix = false;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(marker) = in_fence {
+            if trimmed.starts_with(&format!("{marker}{marker}{marker}")) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = trimmed.chars().next();
+            continue;
+        }
+        if let Some(heading) = trimmed
+            .strip_prefix("## ")
+            .filter(|_| !trimmed.starts_with("###"))
+        {
+            if heading.trim().eq_ignore_ascii_case("Cause") {
+                cause_count += 1;
+                if cause_count != 1 {
+                    return None;
+                }
+                collecting = true;
+                continue;
+            }
+            if collecting {
+                if heading.trim().eq_ignore_ascii_case("Fix") {
+                    ended_by_fix = true;
+                    collecting = false;
+                    continue;
+                }
+                return None;
+            }
+        }
+        if collecting {
+            cause_lines.push(line.trim());
+        }
+    }
+
+    if cause_count != 1 || !ended_by_fix {
+        return None;
+    }
+    let normalized = cause_lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if normalized.len() < 16
+        || normalized.len() > 2048
+        || matches!(
+            normalized.as_str(),
+            "unknown" | "unknown cause" | "not applicable" | "n/a" | "todo" | "tbd"
+        )
+    {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(normalized.as_bytes())))
+}
+
 /// Builds advisory-only work plans from exact PR snapshot evidence. It does
-/// not infer semantic causes, authorize execution, or mutate issue state.
+/// not authorize execution or mutate issue state.
 fn change_plan(prs: &[Value]) -> Value {
     let empty = || json!({"suggested_groups":[],"parallel_candidates":[]});
     let mut numbers = BTreeSet::new();
@@ -418,6 +504,7 @@ fn change_plan(prs: &[Value]) -> Value {
 
     let issues: Vec<_> = prs.iter().map(issue_refs).collect();
     let paths: Vec<_> = prs.iter().map(work_files).collect();
+    let causes: Vec<_> = prs.iter().map(cause_statement_fingerprint).collect();
     let mut adjacency = vec![BTreeSet::new(); prs.len()];
     let mut relationships = Vec::new();
 
@@ -425,12 +512,16 @@ fn change_plan(prs: &[Value]) -> Value {
         for j in i + 1..prs.len() {
             let shared_issues: Vec<_> = issues[i].intersection(&issues[j]).cloned().collect();
             let shared_paths: Vec<_> = paths[i].intersection(&paths[j]).cloned().collect();
-            if shared_issues.is_empty() && shared_paths.is_empty() {
+            let shared_cause = causes[i]
+                .as_ref()
+                .filter(|fingerprint| causes[j].as_ref() == Some(*fingerprint))
+                .cloned();
+            if shared_issues.is_empty() && shared_paths.is_empty() && shared_cause.is_none() {
                 continue;
             }
             adjacency[i].insert(j);
             adjacency[j].insert(i);
-            relationships.push((i, j, shared_issues, shared_paths));
+            relationships.push((i, j, shared_issues, shared_paths, shared_cause));
         }
     }
 
@@ -456,12 +547,26 @@ fn change_plan(prs: &[Value]) -> Value {
         let member_set: BTreeSet<_> = members.iter().copied().collect();
         let evidence: Vec<_> = relationships
             .iter()
-            .filter(|(left, right, _, _)| member_set.contains(left) && member_set.contains(right))
-            .map(|(left, right, shared_issues, shared_paths)| {
+            .filter(|(left, right, _, _, _)| member_set.contains(left) && member_set.contains(right))
+            .map(|(left, right, shared_issues, shared_paths, shared_cause)| {
                 json!({
                     "pull_requests":[prs[*left]["number"],prs[*right]["number"]],
                     "shared_closing_issue_refs":shared_issues,
-                    "overlapping_work_files":shared_paths
+                    "overlapping_work_files":shared_paths,
+                    "matching_cause_statement_sha256":shared_cause.as_ref().map(|fingerprint| format!("sha256:{fingerprint}"))
+                })
+            })
+            .collect();
+        let common_cause_evidence: Vec<_> = relationships
+            .iter()
+            .filter(|(left, right, _, _, cause)| {
+                member_set.contains(left) && member_set.contains(right) && cause.is_some()
+            })
+            .map(|(left, right, _, _, cause)| {
+                json!({
+                    "pull_requests":[prs[*left]["number"],prs[*right]["number"]],
+                    "method":"normalized_markdown_cause_section_match",
+                    "fingerprint":format!("sha256:{}",cause.as_deref().unwrap_or_default())
                 })
             })
             .collect();
@@ -473,7 +578,8 @@ fn change_plan(prs: &[Value]) -> Value {
             "pull_requests":pull_requests,
             "evidence":evidence,
             "suggestion":"review_together",
-            "semantic_common_cause":"unclassified",
+            "semantic_common_cause":if common_cause_evidence.is_empty() { "unclassified" } else { "cause_statement_match_candidate" },
+            "common_cause_evidence":common_cause_evidence,
             "issues_auto_closed":false,
             "common_base_snapshot":common_base(prs,&members),
             "base_revalidation_required_before_execution":true,
@@ -498,6 +604,8 @@ fn change_plan(prs: &[Value]) -> Value {
                 || !paths[i].is_disjoint(&paths[j])
                 || !adjacency[i].is_empty()
                 || !adjacency[j].is_empty()
+                || prs[i]["isDraft"] != false
+                || prs[j]["isDraft"] != false
                 || valid_git_sha(&prs[i]["headRefOid"]).is_none()
                 || valid_git_sha(&prs[j]["headRefOid"]).is_none()
             {
@@ -508,12 +616,13 @@ fn change_plan(prs: &[Value]) -> Value {
             };
             parallel_candidates.push(json!({
                 "pull_requests":[
-                    {"number":left_number,"head_sha":prs[i]["headRefOid"],"closing_issue_refs":issues[i]},
-                    {"number":right_number,"head_sha":prs[j]["headRefOid"],"closing_issue_refs":issues[j]}
+                    {"number":left_number,"head_sha":prs[i]["headRefOid"],"base_sha":prs[i]["baseRefOid"],"base":prs[i]["baseRefName"],"updated_at":prs[i]["updatedAt"],"closing_issue_refs":issues[i]},
+                    {"number":right_number,"head_sha":prs[j]["headRefOid"],"base_sha":prs[j]["baseRefOid"],"base":prs[j]["baseRefName"],"updated_at":prs[j]["updatedAt"],"closing_issue_refs":issues[j]}
                 ],
                 "disjoint_work_files":[paths[i].iter().collect::<Vec<_>>(),paths[j].iter().collect::<Vec<_>>()],
                 "common_base_snapshot":base,
                 "base_revalidation_required_before_execution":true,
+                "base_revalidation":{"status":"pending"},
                 "execution_authorized":false,
                 "issues_auto_closed":false
             }));
@@ -529,6 +638,181 @@ fn change_plan(prs: &[Value]) -> Value {
         "suggested_groups":suggested_groups,
         "parallel_candidates":parallel_candidates
     })
+}
+
+fn encode_path_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn candidate_members_match_inventory(candidate: &Value, observed: &Inventory) -> bool {
+    let Some(members) = candidate["pull_requests"].as_array() else {
+        return false;
+    };
+    if members.len() != 2 {
+        return false;
+    }
+    let base_sha = valid_git_sha(&candidate["common_base_snapshot"]["sha"]);
+    let Some(base_sha) = base_sha else {
+        return false;
+    };
+    let Some(base_ref) = candidate["common_base_snapshot"]["branch"].as_str() else {
+        return false;
+    };
+    let mut numbers = BTreeSet::new();
+    members.iter().all(|member| {
+        let Some(number) = member["number"].as_i64().filter(|number| *number > 0) else {
+            return false;
+        };
+        let Some(head_sha) = valid_git_sha(&member["head_sha"]) else {
+            return false;
+        };
+        let Some(member_base_sha) = valid_git_sha(&member["base_sha"]) else {
+            return false;
+        };
+        if member["base"].as_str() != Some(base_ref) {
+            return false;
+        }
+        let Some(updated_at) = member["updated_at"].as_str() else {
+            return false;
+        };
+        numbers.insert(number)
+            && member_base_sha == base_sha
+            && observed.get(&number).is_some_and(|identity| {
+                identity.head_sha == head_sha
+                    && identity.base_sha == base_sha
+                    && identity.base_ref == base_ref
+                    && identity.updated_at == updated_at
+            })
+    }) && numbers.len() == members.len()
+}
+
+fn detailed_inventory(prs: &[Value]) -> Option<Inventory> {
+    let mut snapshot = Inventory::new();
+    for pr in prs {
+        let number = pr["number"].as_i64().filter(|number| *number > 0)?;
+        let head_sha = valid_git_sha(&pr["headRefOid"])?;
+        let base_sha = valid_git_sha(&pr["baseRefOid"])?;
+        let base_ref = pr["baseRefName"]
+            .as_str()
+            .filter(|branch| !branch.trim().is_empty())?;
+        let updated_at = pr["updatedAt"]
+            .as_str()
+            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())?;
+        if snapshot
+            .insert(
+                number,
+                PrIdentity {
+                    head_sha: head_sha.to_string(),
+                    base_sha: base_sha.to_string(),
+                    base_ref: base_ref.to_string(),
+                    updated_at: updated_at.to_string(),
+                },
+            )
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(snapshot)
+}
+
+async fn revalidate_parallel_candidates(
+    repo: &str,
+    plan: &mut Value,
+    prs: &[Value],
+) -> BTreeSet<i64> {
+    let Some(candidates) = plan["parallel_candidates"].as_array_mut() else {
+        return BTreeSet::new();
+    };
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let expected_inventory = detailed_inventory(prs);
+    let current_inventory = inventory(repo).await;
+    let mut branch_observations = BTreeMap::<String, Result<Option<String>, ()>>::new();
+    let mut blocked = BTreeSet::new();
+
+    for candidate in candidates {
+        let members = candidate["pull_requests"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let candidate_status = match (&expected_inventory, &current_inventory) {
+            (None, _) => "invalid_snapshot",
+            (Some(_), Err(_)) => "unavailable",
+            (Some(expected), Ok(observed)) if expected != observed => "stale",
+            (Some(_), Ok(observed)) if !candidate_members_match_inventory(candidate, observed) => {
+                "stale"
+            }
+            (Some(_), Ok(_)) => {
+                let Some(branch) = candidate["common_base_snapshot"]["branch"]
+                    .as_str()
+                    .filter(|branch| !branch.trim().is_empty())
+                else {
+                    candidate["base_revalidation"] = json!({"status":"invalid_snapshot"});
+                    for member in &members {
+                        if let Some(number) = member["number"].as_i64().filter(|n| *n > 0) {
+                            blocked.insert(number);
+                        }
+                    }
+                    continue;
+                };
+                let expected_sha = valid_git_sha(&candidate["common_base_snapshot"]["sha"]);
+                let observation = if let Some(observation) = branch_observations.get(branch) {
+                    match observation {
+                        Ok(Some(sha)) => Some(sha.clone()),
+                        Ok(None) | Err(()) => None,
+                    }
+                } else {
+                    let endpoint = format!("repos/{repo}/branches/{}", encode_path_segment(branch));
+                    let observation = match ghj(&["api", &endpoint], 40).await {
+                        Ok(value) if value["name"] == branch => {
+                            Ok(valid_git_sha(&value["commit"]["sha"]).map(str::to_string))
+                        }
+                        Ok(_) => Ok(None),
+                        Err(_) => Err(()),
+                    };
+                    branch_observations.insert(branch.to_string(), observation.clone());
+                    match observation {
+                        Ok(Some(sha)) => Some(sha),
+                        Ok(None) | Err(()) => None,
+                    }
+                };
+                match (expected_sha, observation.as_deref()) {
+                    (Some(expected), Some(actual)) if expected == actual => "verified",
+                    (_, None) => "unavailable",
+                    _ => "stale",
+                }
+            }
+        };
+
+        let observed_branch_sha = candidate["common_base_snapshot"]["branch"]
+            .as_str()
+            .and_then(|branch| branch_observations.get(branch))
+            .and_then(|result| result.as_ref().ok())
+            .and_then(Option::as_ref);
+        candidate["base_revalidation"] = json!({
+            "status":candidate_status,
+            "observed_branch_sha":observed_branch_sha
+        });
+        if candidate_status != "verified" {
+            for member in &members {
+                if let Some(number) = member["number"].as_i64().filter(|n| *n > 0) {
+                    blocked.insert(number);
+                }
+            }
+        }
+    }
+    blocked
 }
 
 // Keep the legacy authorization policy in one place. A reviewer's push
@@ -1304,7 +1588,8 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let data = complete_open_prs(repo).await?;
     let list = data.as_slice();
     let report = assess(list);
-    let plan = change_plan(list);
+    let mut plan = change_plan(list);
+    let blocked_plan_prs = revalidate_parallel_candidates(repo, &mut plan, list).await;
     let ScanPolicy {
         merge_enabled,
         repair_enabled,
@@ -1321,8 +1606,23 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
         "blocked": report.iter().filter(|p| p["state"] != "revisao_final_necessaria").count(),
         "suggested_groups": plan["suggested_groups"].as_array().map_or(0, Vec::len),
         "parallel_candidates": plan["parallel_candidates"].as_array().map_or(0, Vec::len),
+        "plan_blocked_prs": blocked_plan_prs.len(),
         "states": state_counts(&report)
     });
+    let actionable: Vec<_> = list
+        .iter()
+        .zip(report.iter())
+        .filter(|(pr, _)| {
+            !pr["number"]
+                .as_i64()
+                .is_some_and(|number| blocked_plan_prs.contains(&number))
+        })
+        .collect();
+    let actionable_list: Vec<_> = actionable.iter().map(|(pr, _)| (**pr).clone()).collect();
+    let actionable_report: Vec<_> = actionable
+        .iter()
+        .map(|(_, status)| (**status).clone())
+        .collect();
     let key = format!("steward:{repo}");
     let prev = a.db.kg(&key);
     persist_scan_report(
@@ -1346,18 +1646,18 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     // Do not route any work when the current report could not be persisted.
     crate::drop_recovery::scan(a, repo, list).await;
     // Independently confirm tracked conflict work before any repair or merge.
-    route_tracked_rebases(a, repo, list).await?;
+    route_tracked_rebases(a, repo, &actionable_list).await?;
     if repair_enabled {
-        crate::steward_repair::run(a, repo, list, &report).await;
+        crate::steward_repair::run(a, repo, &actionable_list, &actionable_report).await;
     }
     if coderabbit_request_enabled {
-        crate::coderabbit::request_reviews(a, repo, list).await;
+        crate::coderabbit::request_reviews(a, repo, &actionable_list).await;
     }
     if coderabbit_repair_enabled {
-        crate::coderabbit::route_findings(a, repo, list, &report).await;
+        crate::coderabbit::route_findings(a, repo, &actionable_list, &actionable_report).await;
     }
     // Always reconcile existing merge attempts, even in read-only mode.
-    crate::steward_merge::run(a, repo, list, &report, merge_enabled).await;
+    crate::steward_merge::run(a, repo, list, &report, merge_enabled, &blocked_plan_prs).await;
     if prev["summary"] != summary {
         a.say(
             "watcher",
@@ -1596,6 +1896,7 @@ mod tests {
             "headRefOid":format!("{n:040x}"),
             "baseRefName":"main",
             "baseRefOid":"b".repeat(40),
+            "updatedAt":"2026-12-03T00:00:00Z",
             "mergeStateStatus":"CLEAN",
             "reviewDecision":"APPROVED",
             "statusCheckRollup":[{"name":"test-suite","conclusion":"SUCCESS"}],
@@ -1652,6 +1953,7 @@ mod tests {
         );
         assert_eq!(candidate["execution_authorized"], false);
         assert_eq!(candidate["issues_auto_closed"], false);
+        assert_eq!(candidate["base_revalidation"]["status"], "pending");
 
         let mut stale_base = second.clone();
         stale_base["baseRefOid"] = json!("c".repeat(40));
@@ -1673,6 +1975,151 @@ mod tests {
 
         let shared_issue = sample(12, "src/second.rs", "101");
         assert!(change_plan(&[first, shared_issue])["parallel_candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn parallel_plan_requires_exact_current_pr_inventory_identity() {
+        let first = sample(21, "src/first.rs", "201");
+        let second = sample(22, "src/second.rs", "202");
+        let candidate =
+            change_plan(&[first.clone(), second.clone()])["parallel_candidates"][0].clone();
+        let identity = |pr: &Value| PrIdentity {
+            head_sha: pr["headRefOid"].as_str().unwrap().to_string(),
+            base_sha: pr["baseRefOid"].as_str().unwrap().to_string(),
+            base_ref: pr["baseRefName"].as_str().unwrap().to_string(),
+            updated_at: pr["updatedAt"].as_str().unwrap().to_string(),
+        };
+        let inventory = BTreeMap::from([(21, identity(&first)), (22, identity(&second))]);
+        assert!(candidate_members_match_inventory(&candidate, &inventory));
+
+        for (number, changed) in [
+            (
+                21,
+                PrIdentity {
+                    head_sha: "c".repeat(40),
+                    ..identity(&first)
+                },
+            ),
+            (
+                21,
+                PrIdentity {
+                    base_sha: "c".repeat(40),
+                    ..identity(&first)
+                },
+            ),
+            (
+                21,
+                PrIdentity {
+                    updated_at: "2026-12-03T00:00:01Z".to_string(),
+                    ..identity(&first)
+                },
+            ),
+            (
+                21,
+                PrIdentity {
+                    base_ref: "release".to_string(),
+                    ..identity(&first)
+                },
+            ),
+        ] {
+            let mut observed = inventory.clone();
+            observed.insert(number, changed);
+            assert!(!candidate_members_match_inventory(&candidate, &observed));
+        }
+        let mut missing = inventory;
+        missing.remove(&22);
+        assert!(!candidate_members_match_inventory(&candidate, &missing));
+    }
+
+    #[test]
+    fn common_cause_group_requires_matching_statement_and_current_gates() {
+        let cause = "A missing ownership check lets a foreign workspace write credentials.";
+        let body = |issue: &str, statement: &str| {
+            format!("Fixes #{issue}\n\n## Cause\n{statement}\n\n## Fix\nReject writes outside the workspace.\n\n## Verified\nRegression test passes.")
+        };
+        let mut first = sample(31, "src/first.rs", "301");
+        let mut second = sample(32, "src/second.rs", "302");
+        first["body"] = json!(body("301", cause));
+        second["body"] = json!(body(
+            "302",
+            "A MISSING ownership check lets a foreign workspace write\ncredentials."
+        ));
+
+        let plan = change_plan(&[first.clone(), second.clone()]);
+        assert_eq!(plan["suggested_groups"].as_array().unwrap().len(), 1);
+        let group = &plan["suggested_groups"][0];
+        assert_eq!(
+            group["semantic_common_cause"],
+            "cause_statement_match_candidate"
+        );
+        assert_eq!(group["common_cause_evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            group["common_cause_evidence"][0]["method"],
+            "normalized_markdown_cause_section_match"
+        );
+        assert_eq!(group["issues_auto_closed"], false);
+        assert_eq!(group["execution_authorized"], false);
+        assert!(!plan.to_string().contains(cause));
+        assert!(plan["parallel_candidates"].as_array().unwrap().is_empty());
+
+        let mut different_cause = second.clone();
+        different_cause["body"] = json!(body(
+            "302",
+            "A missing tenant filter lets a foreign workspace write credentials."
+        ));
+        assert!(
+            change_plan(&[first.clone(), different_cause])["suggested_groups"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut duplicate_cause = second.clone();
+        duplicate_cause["body"] = json!(format!(
+            "Closes #302\n\n## Cause\n{cause}\n\n## Fix\nReject writes outside the workspace.\n\n## Cause\nA second cause section is ambiguous."
+        ));
+        assert!(
+            change_plan(&[first.clone(), duplicate_cause])["suggested_groups"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        for (field, value) in [
+            ("reviewDecision", json!("REVIEW_REQUIRED")),
+            ("isDraft", json!(true)),
+        ] {
+            let mut unreviewed = second.clone();
+            unreviewed[field] = value;
+            assert!(
+                change_plan(&[first.clone(), unreviewed])["suggested_groups"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        let mut failed_tests = second;
+        failed_tests["statusCheckRollup"] = json!([
+            {"name":"test-suite","conclusion":"FAILURE"}
+        ]);
+        assert!(
+            change_plan(&[first.clone(), failed_tests])["suggested_groups"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut feature = first;
+        feature["body"] =
+            json!("Closes #301\n\n## Why\nSame statement.\n\n## Change\nFeature body.");
+        let mut other_feature = sample(33, "src/third.rs", "303");
+        other_feature["body"] =
+            json!("Closes #303\n\n## Why\nSame statement.\n\n## Change\nFeature body.");
+        assert!(change_plan(&[feature, other_feature])["suggested_groups"]
             .as_array()
             .unwrap()
             .is_empty());
@@ -1897,7 +2344,7 @@ mod tests {
             .map(|n| {
                 json!({
                     "number":n,"state":"open","head":{"sha":"a".repeat(40)},
-                    "base":{"sha":"b".repeat(40)},"updated_at":"2026-01-01T00:00:00Z"
+                    "base":{"ref":"main","sha":"b".repeat(40)},"updated_at":"2026-01-01T00:00:00Z"
                 })
             })
             .collect();
@@ -1912,31 +2359,36 @@ mod tests {
 
     #[test]
     fn enrichment_must_match_inventory_head_base_and_timestamp() {
-        let identity = (
-            "a".repeat(40),
-            "b".repeat(40),
-            "2026-01-01T00:00:00Z".to_string(),
-        );
+        let identity = PrIdentity {
+            head_sha: "a".repeat(40),
+            base_sha: "b".repeat(40),
+            base_ref: "main".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
         let mut row = sample(1, "src/a.rs", "1");
-        row["headRefOid"] = json!(identity.0);
-        row["baseRefOid"] = json!(identity.1);
-        row["updatedAt"] = json!(identity.2);
+        row["headRefOid"] = json!(identity.head_sha);
+        row["baseRefOid"] = json!(identity.base_sha);
+        row["updatedAt"] = json!(identity.updated_at);
         assert!(detail_matches(&row, 1, &identity));
         row["baseRefOid"] = json!("c".repeat(40));
+        assert!(!detail_matches(&row, 1, &identity));
+        row["baseRefOid"] = json!(identity.base_sha);
+        row["baseRefName"] = json!("release");
         assert!(!detail_matches(&row, 1, &identity));
     }
 
     #[test]
     fn enrichment_rejects_missing_or_malformed_issue_reference_source() {
-        let identity = (
-            "a".repeat(40),
-            "b".repeat(40),
-            "2026-01-01T00:00:00Z".to_string(),
-        );
+        let identity = PrIdentity {
+            head_sha: "a".repeat(40),
+            base_sha: "b".repeat(40),
+            base_ref: "main".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
         let mut row = sample(1, "src/a.rs", "42");
-        row["headRefOid"] = json!(identity.0);
-        row["baseRefOid"] = json!(identity.1);
-        row["updatedAt"] = json!(identity.2);
+        row["headRefOid"] = json!(identity.head_sha);
+        row["baseRefOid"] = json!(identity.base_sha);
+        row["updatedAt"] = json!(identity.updated_at);
         assert!(detail_matches(&row, 1, &identity));
         assert!(issue_refs(&row).contains("42"));
         for body in [Value::Null, json!(42), json!(["Fixes #42"])] {

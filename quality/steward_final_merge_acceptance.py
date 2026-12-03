@@ -44,6 +44,26 @@ def github():
         if not reservation or reservation["head"] != HEAD or reservation["base_sha"] != BASE:
             record("unexpected-mutation")
             return 98
+        if fixture.get("parallel_candidate") or fixture.get("common_cause_group"):
+            report = read_value(root, "steward:o/r") or {}
+            plan = report.get("change_plan", {})
+            if fixture.get("common_cause_group"):
+                groups = plan.get("suggested_groups", [])
+                if (not groups or groups[0].get("pull_requests") != [1, 2]
+                        or groups[0].get("semantic_common_cause") != "cause_statement_match_candidate"
+                        or groups[0].get("issues_auto_closed") is not False
+                        or groups[0].get("execution_authorized") is not False
+                        or report.get("summary", {}).get("plan_blocked_prs") != 0
+                        or "A missing workspace scope lets another tenant write credentials." in json.dumps(report)):
+                    record("unexpected-mutation")
+                    return 98
+            else:
+                candidates = plan.get("parallel_candidates", [])
+                if (not candidates
+                        or candidates[0].get("base_revalidation", {}).get("status") != "verified"
+                        or report.get("summary", {}).get("plan_blocked_prs") != 0):
+                    record("unexpected-mutation")
+                    return 98
         if stage == "not-applied":
             print("fixture: request outcome unknown; PR remains open", file=sys.stderr)
             return 1
@@ -97,6 +117,22 @@ def github():
         return out(detail)
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
         return out([])
+    if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and fixture.get("parallel_candidate"):
+        previous = len(list(root.glob(f"{stage}-parallel-inventory-*")))
+        record("parallel-inventory")
+        rows = [fixture["rest"], fixture["peer_rest"]]
+        if fixture.get("drift_during_revalidation") and previous >= 2:
+            changed_peer = dict(fixture["peer_rest"])
+            changed_base = dict(changed_peer["base"])
+            changed_base["ref"] = "release"
+            changed_peer["base"] = changed_base
+            changed_peer["updated_at"] = "2026-12-03T00:00:01Z"
+            rows[1] = changed_peer
+        if fixture.get("new_pr_during_revalidation") and previous >= 2:
+            rows.append(fixture["new_pr_rest"])
+        return out(rows)
+    if args[:4] == ["pr", "list", "-R", "o/r"] and fixture.get("parallel_candidate"):
+        return out([fixture["detail"], fixture["peer_detail"]])
     if args == ["api", f"repos/o/r/git/commits/{HEAD}"]:
         previous = len(list(root.glob(f"{stage}-commit-*")))
         record("commit")
@@ -132,7 +168,13 @@ def github():
     if args == ["api", "repos/o/r/branches/main"]:
         previous = len(list(root.glob(f"{stage}-branch-*")))
         record("branch")
-        branch = {"name": "main", "protected": not fixture.get("local_mode", False), "commit": {"sha": BASE}}
+        if fixture.get("plan_branch_unavailable"):
+            print("fixture: base branch lookup unavailable", file=sys.stderr)
+            return 1
+        base_sha = "d" * 40 if fixture.get("stale_plan_base", False) else BASE
+        branch = {"name": "main", "protected": not fixture.get("local_mode", False), "commit": {"sha": base_sha}}
+        if fixture.get("plan_branch_malformed"):
+            branch["commit"]["sha"] = "not-a-sha"
         if previous % 2 == 1:
             if stage == "late-protection-removed":
                 branch["protected"] = False
@@ -192,7 +234,11 @@ def github():
     return fake_gh()
 
 
-def scenario(source_binary, lost=False, revoke=False, failure=None, negative_group=None):
+def scenario(source_binary, lost=False, revoke=False, failure=None, negative_group=None,
+             parallel_candidate=False, stale_plan_base=False,
+             drift_during_revalidation=False, common_cause_group=False,
+             new_pr_during_revalidation=False, plan_branch_unavailable=False,
+             plan_branch_malformed=False):
     with acceptance_directory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -220,8 +266,61 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
         if local_mode:
             detail["statusCheckRollup"] = []
             detail["reviewDecision"] = "REVIEW_REQUIRED"
-        (root / "fixture.json").write_text(json.dumps(
-            {"rest": rest, "detail": detail, "local_mode": local_mode}))
+        fixture = {"rest": rest, "detail": detail, "local_mode": local_mode}
+        if parallel_candidate or common_cause_group:
+            detail["body"] = "Fixes #10001"
+            if common_cause_group:
+                detail["body"] = (
+                    "Fixes #10001\n\n## Cause\n"
+                    "A missing workspace scope lets another tenant write credentials.\n\n"
+                    "## Fix\nReject writes outside the workspace."
+                )
+            peer_sha = "d" * 40
+            peer_rest = {
+                "number": 2, "state": "open", "draft": False, "updated_at": timestamp,
+                "head": {"sha": peer_sha, "ref": "peer", "repo": {"full_name": "o/r"}},
+                "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "o/r"}},
+                "user": {"login": "another-author"}, "mergeable": False,
+                "mergeable_state": "blocked", "changed_files": 1,
+            }
+            peer_detail = {
+                "number": 2, "title": "Independent fixture", "body": "Closes #10002",
+                "url": "https://github.com/o/r/pull/2", "isDraft": False,
+                "headRefOid": peer_sha, "baseRefName": "main", "baseRefOid": BASE,
+                "createdAt": timestamp, "updatedAt": timestamp, "mergeStateStatus": "BLOCKED",
+                "reviewDecision": "REVIEW_REQUIRED", "statusCheckRollup": [],
+                "files": [{"path": "src/peer.rs"}],
+            }
+            if common_cause_group:
+                peer_detail["body"] = (
+                    "Closes #10002\n\n## Cause\n"
+                    "A MISSING workspace scope lets another tenant write\ncredentials.\n\n"
+                    "## Fix\nReject writes outside the workspace."
+                )
+                peer_detail["reviewDecision"] = "APPROVED"
+                peer_detail["statusCheckRollup"] = [
+                    {"name": "test-suite", "conclusion": "SUCCESS"}
+                ]
+                peer_detail["mergeStateStatus"] = "CLEAN"
+            fixture.update(parallel_candidate=True, common_cause_group=common_cause_group,
+                           stale_plan_base=stale_plan_base,
+                           drift_during_revalidation=drift_during_revalidation,
+                           plan_branch_unavailable=plan_branch_unavailable,
+                           plan_branch_malformed=plan_branch_malformed,
+                           peer_rest=peer_rest, peer_detail=peer_detail)
+            if new_pr_during_revalidation:
+                fixture["new_pr_during_revalidation"] = True
+                fixture["new_pr_rest"] = {
+                    "number": 3, "state": "open", "draft": False,
+                    "updated_at": timestamp,
+                    "head": {"sha": "e" * 40, "ref": "new-change",
+                             "repo": {"full_name": "o/r"}},
+                    "base": {"sha": BASE, "ref": "main",
+                             "repo": {"full_name": "o/r"}},
+                    "user": {"login": "third-author"}, "mergeable": False,
+                    "mergeable_state": "blocked", "changed_files": 1,
+                }
+        (root / "fixture.json").write_text(json.dumps(fixture))
         (root / "stage").write_text("init")
         subprocess.run([str(binary), "--data", str(root / "data"), "status"],
                        env=env, cwd=root, check=True, capture_output=True, timeout=20)
@@ -245,6 +344,51 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 db.execute("insert into jobs(repo,num,pr,kind,st,title,url,why,d,t0,t1) "
                            "values('o/r',1,1,'mergecheck','done','Fixture','url','fixture',?,1,1)",
                            (json.dumps(proof),))
+
+        if (stale_plan_base or drift_during_revalidation or new_pr_during_revalidation
+                or plan_branch_unavailable or plan_branch_malformed):
+            stage = ("plan-stale-pr-base" if drift_during_revalidation
+                     else "plan-new-pr" if new_pr_during_revalidation
+                     else "plan-base-unavailable" if plan_branch_unavailable
+                     else "plan-base-malformed" if plan_branch_malformed
+                     else "plan-stale-branch-tip")
+            (root / "stage").write_text(stage)
+
+            expected_status = "unavailable" if (
+                plan_branch_unavailable or plan_branch_malformed
+            ) else "stale"
+
+            def failed_candidate_recorded():
+                report = read_value(root, "steward:o/r") or {}
+                candidates = report.get("change_plan", {}).get("parallel_candidates", [])
+                rejected = (bool(candidates)
+                            and candidates[0].get("base_revalidation", {}).get("status") == expected_status)
+                completed_scan = len(list(root.glob(f"{stage}-parallel-inventory-*"))) >= 4
+                return rejected and completed_scan
+
+            with running(binary, root, env) as process:
+                wait_for(root, process, failed_candidate_recorded, "parallel plan base revalidation failure")
+            report = read_value(root, "steward:o/r")
+            candidate = report["change_plan"]["parallel_candidates"][0]
+            assert candidate["execution_authorized"] is False
+            if stale_plan_base:
+                assert candidate["base_revalidation"]["observed_branch_sha"] == "d" * 40
+            else:
+                assert candidate["base_revalidation"]["observed_branch_sha"] is None
+            assert report["summary"]["plan_blocked_prs"] == 2
+            if drift_during_revalidation or new_pr_during_revalidation:
+                assert len(list(root.glob(f"{stage}-parallel-inventory-*"))) >= 3
+            assert read_value(root, "steward:merge_attempt:o/r#1") is None
+            assert read_value(root, "steward:merged:o/r#1") is None
+            assert read_value(root, "steward:update:o/r#1") is None
+            assert not (root / "merged").exists()
+            assert not list(root.glob(f"{stage}-mutation-*"))
+            assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
+            with closing(db_connection(root)) as db:
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
+            print("F10: changed parallel-plan base blocked before merge reservation or PUT", flush=True)
+            return
 
         if local_mode:
             for stage in ("local-late-tree-proof", "local-late-review-proof", "local-late-epoch"):
@@ -524,6 +668,13 @@ if __name__ == "__main__":
             pool.submit(scenario, binary, negative_group="identity"),
             pool.submit(scenario, binary, negative_group="tree"),
             pool.submit(scenario, binary, negative_group="local"),
+            pool.submit(scenario, binary, parallel_candidate=True),
+            pool.submit(scenario, binary, common_cause_group=True),
+            pool.submit(scenario, binary, parallel_candidate=True, stale_plan_base=True),
+            pool.submit(scenario, binary, parallel_candidate=True, drift_during_revalidation=True),
+            pool.submit(scenario, binary, parallel_candidate=True, new_pr_during_revalidation=True),
+            pool.submit(scenario, binary, parallel_candidate=True, plan_branch_unavailable=True),
+            pool.submit(scenario, binary, parallel_candidate=True, plan_branch_malformed=True),
             pool.submit(scenario, binary, lost=True),
             pool.submit(scenario, binary, lost=True, revoke=True),
             pool.submit(scenario, binary, failure="receipt-failure"),
