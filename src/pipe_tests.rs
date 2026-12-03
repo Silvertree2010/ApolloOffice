@@ -1,32 +1,10 @@
 #[cfg(test)]
 mod t {
     use super::*;
-
     #[cfg(unix)]
-    struct EnvVarGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
+    use crate::test_support::{lock_provider_command_env, EnvVarGuard};
     #[cfg(unix)]
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.previous {
-                std::env::set_var(self.key, value);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn scheduler_ci_hold_rechecks_marker_after_remote_observation() {
@@ -1162,27 +1140,27 @@ mod t {
             "create trigger fault after update on jobs begin update rp set on_=0 where full='o/r'; end",
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
-            assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+            assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
             assert_eq!(job.d,original);
             assert_eq!(db.jg(id).unwrap().d,original);
             assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is null and outcome='running'",pa![attempt]),1);
             assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
             db.run("drop trigger fault",pa![]);
         }
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started+1))).is_err());
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt+1,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started+1))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt+1,started))).is_err());
         assert_eq!(job.d,original);
         db.ks(&format!("kill:{id}"),&json!(true));
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
         db.kd(&format!("kill:{id}"));
-        finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).unwrap();
+        finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).unwrap();
         assert_eq!(db.jg(id).unwrap().d,job.d);
         assert_eq!(job.d["f"],f);
         assert!(job.d["staged_red"].is_null() && job.d["staged_green"].is_null());
         assert!(job.d["red_output"].is_null());
         assert!(!has_staged_checkpoint(&job));
         assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is not null and outcome='accepted'",pa![attempt]),1);
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
     }
 
     #[test]
@@ -4025,7 +4003,8 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
 print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tokens':10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::env::set_var("APOLLO_OFFICE_CODEX", &cli);
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"free_first":true}));
         db.run(
@@ -4046,7 +4025,6 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let mut job = a.db.jg(id).unwrap();
         let mut f = json!({"title":"Fix addition","cause":"subtraction","fix":"hardcode five"});
         let feedback = review(&a, &mut job, &mut f).await.unwrap();
-        std::env::remove_var("APOLLO_OFFICE_CODEX");
         assert!(feedback.contains("Replace hardcoded 5"));
         assert_eq!(a.db.jg(id).unwrap().d["last_review"]["model"], "codex:");
         assert_eq!(
@@ -4061,6 +4039,552 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
             "review must not claim code authorship"
         );
         std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[test]
+    fn review_phase_admission_uses_persisted_allowlisted_state() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 7, "mergecheck", "PR review", "", "ready", "", json!({}), Some(7), 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(review_phase_admit_tx(&app, &mut job).unwrap());
+        assert_eq!(job.st, "review");
+        assert_eq!(app.db.jg(id).unwrap().st, "review");
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_disallowed_persisted_state() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "repro", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "repro");
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_changed_persisted_job_data() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "fix",
+            "",
+            json!({"version":"observed"}),
+            None,
+            0.0,
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        app.db.jset(id, &[("d", json!({"version":"changed"}))]);
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(job.st, "fix");
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({"version":"changed"}));
+    }
+
+    #[test]
+    fn review_phase_admission_persists_verification_feedback_atomically() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("Executed regression proof and repository CI passed.");
+
+        assert!(review_phase_admit_tx(&app, &mut job).unwrap());
+        assert_eq!(job.st, "review");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "review");
+        assert_eq!(
+            persisted.d["verification_feedback"],
+            "Executed regression proof and repository CI passed."
+        );
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_stale_verification_feedback() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "fix",
+            "",
+            json!({"verification_feedback":"persisted"}),
+            None,
+            0.0,
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("stale overwrite");
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d["verification_feedback"], "persisted");
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_non_string_verification_feedback() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!({"unexpected":"object"});
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({}));
+    }
+
+    #[test]
+    fn submission_phase_admission_persists_allowlisted_transitions_and_retries() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        let admitted = submission_phase_admit_tx(&app, &mut job, SubmissionPhase::Gate).unwrap();
+        assert!(matches!(admitted, SubmissionPhaseOutcome::Admitted { ref previous_state } if previous_state == "fix"));
+        assert_eq!(job.st, "gate");
+        let gate_t1 = app.db.jg(id).unwrap();
+        assert_eq!(gate_t1.st, "gate");
+
+        let repeated = submission_phase_admit_tx(&app, &mut job, SubmissionPhase::Gate).unwrap();
+        assert!(matches!(repeated, SubmissionPhaseOutcome::Admitted { ref previous_state } if previous_state == "gate"));
+        assert_eq!(app.db.jg(id).unwrap().st, "gate");
+
+        let submitted = submission_phase_admit_tx(&app, &mut job, SubmissionPhase::Submit).unwrap();
+        assert!(matches!(submitted, SubmissionPhaseOutcome::Admitted { ref previous_state } if previous_state == "gate"));
+        assert_eq!(job.st, "submit");
+        assert_eq!(app.db.jg(id).unwrap().st, "submit");
+
+        let restarted = submission_phase_admit_tx(&app, &mut job, SubmissionPhase::Gate).unwrap();
+        assert!(matches!(restarted, SubmissionPhaseOutcome::Admitted { ref previous_state } if previous_state == "submit"));
+        assert_eq!(job.st, "gate");
+        assert_eq!(app.db.jg(id).unwrap().st, "gate");
+    }
+
+    #[test]
+    fn submission_phase_admission_rejects_disallowed_state_and_stale_payload() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "ready", "", json!({"v":1}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(submission_phase_admit_tx(&app, &mut job, SubmissionPhase::Gate).is_err());
+        assert_eq!(job.st, "ready");
+        assert_eq!(app.db.jg(id).unwrap().st, "ready");
+
+        app.db.jset(id, &[("st", json!("fix"))]);
+        job = app.db.jg(id).unwrap();
+        job.d["v"] = json!(2);
+        assert!(submission_phase_admit_tx(&app, &mut job, SubmissionPhase::Gate).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({"v":1}));
+    }
+
+    #[test]
+    fn submission_phase_admission_rolls_back_trigger_mutation_and_cancellation() {
+        for trigger_body in [
+            "update jobs set st='drop' where id=new.id;",
+            "update jobs set prio=prio+1 where id=new.id;",
+            "insert or replace into kv(k,v) values('kill:'||new.id,'true');",
+        ] {
+            let db = crate::db::Db::mem();
+            let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+            db.0.lock().unwrap().execute_batch(&format!(
+                "create trigger mutate_submission_phase after update of st on jobs
+                 when old.id={id} and new.st='gate'
+                 begin {trigger_body} end;"
+            )).unwrap();
+            let app = std::sync::Arc::new(crate::app::App::new(
+                db,
+                std::env::temp_dir(),
+                1,
+                "apollo-office".into(),
+            ));
+            let previous_t1: i64 = app
+                .db
+                .0
+                .lock()
+                .unwrap()
+                .query_row("select t1 from jobs where id=?", [id], |row| row.get(0))
+                .unwrap();
+            let mut job = app.db.jg(id).unwrap();
+
+            let outcome = submission_phase_admit_tx(&app, &mut job, SubmissionPhase::Gate);
+            if trigger_body.starts_with("update") {
+                assert!(outcome.is_err(), "trigger mutation must fail the exact readback");
+                assert_eq!(job.st, "fix");
+                assert_eq!(app.db.jg(id).unwrap().st, "fix");
+                let priority: f64 = app
+                    .db
+                    .0
+                    .lock()
+                    .unwrap()
+                    .query_row("select prio from jobs where id=?", [id], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(priority, 0.0);
+            } else {
+                assert!(matches!(outcome.unwrap(), SubmissionPhaseOutcome::Cancelled));
+                assert_eq!(job.st, "fix");
+                assert_eq!(app.db.jg(id).unwrap().st, "fix");
+                assert_eq!(app.db.n("select count(*) from kv where k=?", pa![format!("kill:{id}")]), 0);
+            }
+            let persisted_t1: i64 = app
+                .db
+                .0
+                .lock()
+                .unwrap()
+                .query_row("select t1 from jobs where id=?", [id], |row| row.get(0))
+                .unwrap();
+            assert_eq!(persisted_t1, previous_t1);
+        }
+    }
+
+    #[cfg(unix)]
+    fn submission_phase_fake_github(directory: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let executable = directory.join("gh");
+        let marker = directory.join("github-invocations");
+        std::fs::write(&executable, r##"#!/usr/bin/python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["APOLLO_SUBMISSION_PHASE_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write(" ".join(args) + "\n")
+if args[:2] == ["api", "rate_limit"]:
+    print("5000")
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps({"state": "OPEN"}))
+else:
+    print("{}")
+"##).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (executable, marker)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_phase_write_failure_prevents_github_call_and_recovers() {
+        let _provider_env_lock = lock_provider_command_env().await;
+        let directory = std::env::temp_dir().join(format!(
+            "apollo-gate-admission-{}",
+            hex::encode(rand::random::<[u8; 8]>()),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (github, marker) = submission_phase_fake_github(&directory);
+        let _github_env = EnvVarGuard::set("APOLLO_OFFICE_GH", github.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_SUBMISSION_PHASE_MARKER", marker.as_os_str());
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 17, "review", "fixture PR", "", "submit", "", json!({"h":""}), Some(17), 0.0);
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_gate_admission before update of st on jobs
+             when old.id={id} and new.st='gate'
+             begin select raise(ignore); end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            directory.clone(),
+            1,
+            "apollo-office".into(),
+        ));
+        crate::net::down(&app, "gh");
+        let mut job = app.db.jg(id).unwrap();
+
+        let rejected = gate(&app, &mut job).await;
+        assert!(matches!(&rejected, Err(X::Defer(message)) if message.contains("phase admission")));
+        assert!(!marker.exists(), "a failed gate admission must precede GitHub calls");
+        assert_eq!(job.st, "submit");
+        assert_eq!(app.db.jg(id).unwrap().st, "submit");
+
+        app.db.run("drop trigger ignore_gate_admission", pa![]);
+        crate::net::down(&app, "gh");
+        gate(&app, &mut job).await.unwrap();
+        assert_eq!(job.st, "gate");
+        assert_eq!(app.db.jg(id).unwrap().st, "gate");
+        let calls = std::fs::read_to_string(&marker).unwrap();
+        assert!(calls.contains("api rate_limit"));
+        assert!(calls.contains("pr view 17"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn submit_phase_write_failure_prevents_github_call_and_recovers() {
+        let _provider_env_lock = lock_provider_command_env().await;
+        let directory = std::env::temp_dir().join(format!(
+            "apollo-submit-admission-{}",
+            hex::encode(rand::random::<[u8; 8]>()),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (github, marker) = submission_phase_fake_github(&directory);
+        let _github_env = EnvVarGuard::set("APOLLO_OFFICE_GH", github.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_SUBMISSION_PHASE_MARKER", marker.as_os_str());
+        let db = crate::db::Db::mem();
+        let id = db.jnew(
+            "o/r",
+            17,
+            "review",
+            "fixture PR",
+            "",
+            "gate",
+            "",
+            json!({"h":"", "source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "old":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+            Some(17),
+            0.0,
+        );
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_submit_admission before update of st on jobs
+             when old.id={id} and new.st='submit'
+             begin select raise(ignore); end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            directory.clone(),
+            1,
+            "apollo-office".into(),
+        ));
+        crate::net::down(&app, "gh");
+        let mut job = app.db.jg(id).unwrap();
+
+        let rejected = submit(&app, &mut job).await;
+        assert!(matches!(&rejected, Err(X::Defer(message)) if message.contains("phase admission")));
+        assert!(!marker.exists(), "a failed submit admission must precede GitHub calls");
+        assert_eq!(job.st, "gate");
+        assert_eq!(app.db.jg(id).unwrap().st, "gate");
+
+        app.db.run("drop trigger ignore_submit_admission", pa![]);
+        crate::net::down(&app, "gh");
+        let resumed = submit(&app, &mut job).await;
+        assert!(resumed.is_err(), "incomplete source evidence must not publish");
+        assert_eq!(job.st, "submit");
+        assert_eq!(app.db.jg(id).unwrap().st, "submit");
+        assert!(load_submit_publication(&app.db, &job).unwrap().is_none());
+        let calls = std::fs::read_to_string(&marker).unwrap();
+        assert!(calls.contains("api rate_limit"));
+        assert!(!calls.contains("api -X POST"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn diagnosis_propagates_review_phase_admission_failure() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_review_phase before update of st on jobs
+             when old.id={id} and new.st='review'
+             begin select raise(ignore); end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        let mut report = json!({"title":"review fixture"});
+
+        let result = diagnosis(&app, &mut job, &mut report).await;
+        assert!(
+            matches!(&result, Err(X::Defer(message)) if message.contains("phase admission")),
+            "diagnosis must propagate phase admission failure, got {result:?}"
+        );
+        assert_eq!(job.st, "fix");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+    }
+
+    #[test]
+    fn review_phase_admission_rolls_back_trigger_mutation() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger mutate_review_phase after update of st on jobs
+             when old.id={id} and new.st='review'
+             begin update jobs set st='drop' where id=new.id; end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("passed verification");
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({}));
+    }
+
+    #[test]
+    fn review_phase_admission_rolls_back_when_cancelled_during_write() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger cancel_review_phase after update of st on jobs
+             when old.id={id} and new.st='review'
+             begin insert or replace into kv(k,v) values('kill:{id}','true'); end;"
+        )).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(!review_phase_admit_tx(&app, &mut job).unwrap());
+        assert_eq!(job.st, "fix");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+        assert_eq!(app.db.n("select count(*) from kv where k=?", pa![format!("kill:{id}")]), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_phase_write_failure_prevents_provider_call_and_recovers() {
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.ks("set", &json!({"md":{"reviewer":"codex:"}}));
+        let cli = data_dir.join("reviewer-cli");
+        let marker = data_dir.join("reviewer-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import json
+import os
+import pathlib
+import sys
+
+with open(os.environ["APOLLO_REVIEW_PHASE_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+args = sys.argv[1:]
+answer = json.dumps({"ok": True, "issues": [], "text": {}})
+pathlib.Path(args[args.index("-o") + 1]).write_text(answer)
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_REVIEW_PHASE_MARKER", marker.as_os_str());
+        let mut job = app.db.jg(id).unwrap();
+        let observed_data = job.d.clone();
+        app.db.jset(id, &[("st", json!("ci"))]);
+
+        app.db.jset(id, &[("d", json!({"tampered": true}))]);
+        let mut changed_report = json!({"title":"review fixture"});
+        let changed_data = review(&app, &mut job, &mut changed_report).await;
+        assert!(
+            matches!(&changed_data, Err(X::Defer(message)) if message.contains("phase admission")),
+            "changed persisted data must defer before provider dispatch, got {changed_data:?}"
+        );
+        assert!(std::fs::read_to_string(&marker).unwrap_or_default().is_empty());
+        assert_eq!(job.d, observed_data);
+        assert_eq!(app.db.jg(id).unwrap().d, json!({"tampered": true}));
+        app.db.jset(id, &[("d", observed_data)]);
+        job.d["verification_feedback"] =
+            json!("Executed regression proof and repository CI passed.");
+
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_review_phase before update of st on jobs
+             when old.id={id} and new.st='review'
+             begin select raise(ignore); end;"
+        )).unwrap();
+
+        let mut report = json!({"title":"review fixture","cause":"cause","fix":"change"});
+        let failed = review(&app, &mut job, &mut report).await;
+        assert!(
+            matches!(&failed, Err(X::Defer(message)) if message.contains("phase admission")),
+            "result={failed:?}"
+        );
+        assert!(std::fs::read_to_string(&marker).unwrap_or_default().is_empty());
+        assert_eq!(job.st, "fix", "failed admission must not change the in-memory job");
+        assert_eq!(app.db.jg(id).unwrap().st, "ci", "ignored write must preserve the persisted phase");
+
+        let mut diagnostic_report = report.clone();
+        let diagnostic = diagnosis(&app, &mut job, &mut diagnostic_report).await;
+        assert!(
+            matches!(&diagnostic, Err(X::Defer(message)) if message.contains("phase admission")),
+            "diagnosis must propagate phase admission failure, got {diagnostic:?}"
+        );
+        assert!(std::fs::read_to_string(&marker).unwrap_or_default().is_empty());
+
+        app.db.0.lock().unwrap().execute_batch("drop trigger ignore_review_phase").unwrap();
+        let accepted = review(&app, &mut job, &mut report).await.unwrap();
+        assert!(accepted.is_empty());
+        assert_eq!(app.db.jg(id).unwrap().st, "review");
+        assert_eq!(
+            app.db.jg(id).unwrap().d["verification_feedback"],
+            "Executed regression proof and repository CI passed."
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+
+        app.db.run(
+            "insert or replace into kv(k,v) values(?,?)",
+            pa![format!("kill:{id}"), "true".to_string()],
+        );
+        let cancelled = review(&app, &mut job, &mut report).await;
+        assert!(matches!(cancelled, Err(X::Drop(_))));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[test]
@@ -4261,7 +4785,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     #[cfg(unix)]
     #[tokio::test]
     async fn resumed_free_first_submission_without_owner_approval_never_invokes_github() {
-        use std::os::unix::fs::PermissionsExt;
+        let _provider_env_lock = lock_provider_command_env().await;
         let dd = std::env::temp_dir().join(format!(
             "apollo-publish-{}",
             hex::encode(rand::random::<[u8; 8]>())
@@ -4301,7 +4825,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         )
         .unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::env::set_var("APOLLO_OFFICE_GH", &gh);
+        let _github_env = EnvVarGuard::set("APOLLO_OFFICE_GH", gh.as_os_str());
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"free_first":true}));
         db.run(
@@ -4332,7 +4856,6 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
             assert!(matches!(result,Ok(Err(X::Back(ref reason))) if reason.is_empty()));
             assert_eq!(a.db.jg(id).unwrap().st, "approve");
         }
-        std::env::remove_var("APOLLO_OFFICE_GH");
         std::fs::remove_dir_all(dd).unwrap();
     }
     // ---- staged RED/GREEN two-phase TDD ----
@@ -4368,6 +4891,475 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let id = db.jnew("o/r", 0, "fix", "wrong addition", "", "fix", "", json!({"h":"local","base":base,"br":"work","repro":{"how":"add 2 3 prints -1"}}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "apollo-office".into()));
         (a, id, dd, repo)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_verification_logs_are_isolated_for_concurrent_jobs_with_same_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (app_a, id_a, data_dir_a, _) = staged_fixture();
+        let (app_b, id_b, data_dir_b, _) = staged_fixture();
+        assert_eq!(id_a, id_b, "independent in-memory databases reuse job IDs");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let barrier = tokio::spawn(async move {
+            let mut clients = Vec::new();
+            for _ in 0..2 {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut label = [0_u8; 1];
+                client.read_exact(&mut label).await.unwrap();
+                clients.push((client, label[0]));
+            }
+            assert_ne!(clients[0].1, clients[1].1);
+            for (mut client, _) in clients {
+                client.write_all(&[1]).await.unwrap();
+            }
+        });
+
+        let command = |label: &str| {
+            let script = format!(
+                "import socket; client=socket.create_connection(('127.0.0.1',{port})); client.sendall(b'{label}'); client.recv(1); client.close()"
+            );
+            format!(
+                "printf '%s\\n' {}; python3 -c {}",
+                q(&format!("APOLLO_STAGED_LOG_{label}")),
+                q(&script)
+            )
+        };
+        let command_a = command("A");
+        let command_b = command("B");
+        let job_a = app_a.db.jg(id_a).unwrap();
+        let job_b = app_b.db.jg(id_b).unwrap();
+        let runs = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(
+                run_t(&app_a, &job_a, "HEAD", &command_a, &[]),
+                run_t(&app_b, &job_b, "HEAD", &command_b, &[])
+            )
+        })
+        .await;
+        let (result_a, result_b) = match runs {
+            Ok(results) => results,
+            Err(error) => {
+                barrier.abort();
+                let _ = std::fs::remove_dir_all(&data_dir_a);
+                let _ = std::fs::remove_dir_all(&data_dir_b);
+                panic!("concurrent verification did not finish: {error}");
+            }
+        };
+        let barrier_result = barrier.await;
+        let cleanup_a = std::fs::remove_dir_all(&data_dir_a);
+        let cleanup_b = std::fs::remove_dir_all(&data_dir_b);
+
+        assert!(barrier_result.is_ok(), "barrier task failed: {barrier_result:?}");
+        assert!(cleanup_a.is_ok(), "fixture A cleanup failed: {cleanup_a:?}");
+        assert!(cleanup_b.is_ok(), "fixture B cleanup failed: {cleanup_b:?}");
+        assert_eq!(result_a.0, 0, "{}", result_a.1);
+        assert_eq!(result_b.0, 0, "{}", result_b.1);
+        assert!(result_a.1.contains("APOLLO_STAGED_LOG_A"), "{}", result_a.1);
+        assert!(!result_a.1.contains("APOLLO_STAGED_LOG_B"), "{}", result_a.1);
+        assert!(result_b.1.contains("APOLLO_STAGED_LOG_B"), "{}", result_b.1);
+        assert!(!result_b.1.contains("APOLLO_STAGED_LOG_A"), "{}", result_b.1);
+    }
+
+    #[test]
+    fn fix_attempt_start_rolls_back_interrupted_rows_when_insert_is_ignored() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
+        let old_started = crate::db::now() - 1_000;
+        let old_attempt = db.run(
+            "insert into fix_attempts(job,attempt,model,started) values(?,1,'codex:',?)",
+            pa![id, old_started],
+        );
+        assert!(old_attempt > 0);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_fix_attempt_insert before insert on fix_attempts
+             begin select raise(ignore); end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 2, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+
+        let persisted: (Option<i64>, Option<i64>, String, String) = app.db.0.lock().unwrap().query_row(
+            "select finished,elapsed_ms,outcome,gate from fix_attempts where id=?",
+            [old_attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(persisted, (None, None, "running".into(), "".into()));
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 1);
+
+        app.db.run("drop trigger ignore_fix_attempt_insert", pa![]);
+        let (new_attempt, new_started) = fix_attempt_start(&app, &mut job, 2, "codex:").unwrap();
+        assert!(new_attempt > old_attempt && new_started > 0);
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].outcome, "interrupted");
+        assert_eq!(attempts[1].outcome, "running");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+    }
+
+    #[test]
+    fn fix_attempt_start_rolls_back_trigger_mutation() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_fix_attempt_receipt after insert on fix_attempts
+             begin update fix_attempts set outcome='failed' where id=new.id; end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+    }
+
+    #[test]
+    fn fix_attempt_start_rejects_unprepared_fix_job() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("ready"))]);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "ready");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+    }
+
+    #[test]
+    fn fix_attempt_start_uses_persisted_phase_when_job_snapshot_is_stale() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "ready", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        app.db.jset(id, &[("st", json!("repro"))]);
+
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        assert!(attempt > 0 && started > 0);
+        assert_eq!(job.st, "fix");
+        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 1);
+    }
+
+    #[test]
+    fn fix_attempt_start_rolls_back_cross_table_job_mutation() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_job_after_fix_attempt after insert on fix_attempts
+             begin update jobs set st='drop' where id=new.job; end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+    }
+
+    #[test]
+    fn fix_attempt_start_rejects_receipts_injected_by_phase_trigger() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
+        db.0.lock().unwrap().execute_batch(
+            "create trigger inject_attempt_after_phase after update on jobs
+             when old.id>0 and new.st='fix'
+             begin insert into fix_attempts(job,attempt,model,started) values(new.id,1,'trigger',1); end;",
+        ).unwrap();
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+    }
+
+    #[test]
+    fn fix_attempt_start_returns_database_error_when_ledger_is_unavailable() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("repro"))]);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        app.db.0.lock().unwrap().execute_batch("drop table fix_attempts").unwrap();
+
+        assert!(fix_attempt_start(&app, &mut job, 1, "codex:").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixer_does_not_dispatch_model_when_attempt_receipt_is_ignored() {
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.jset(id, &[("st", json!("repro"))]);
+        let mut job = app.db.jg(id).unwrap();
+        app.sim.lock().unwrap().push_back(json!({
+            "title": "Repair addition",
+            "cause": "addition subtracts",
+            "fix": "add the operands"
+        }));
+        app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_fix_attempt_insert before insert on fix_attempts
+             begin select raise(ignore); end;",
+        ).unwrap();
+
+        let result = fix(&app, &mut job, String::new(), 0).await;
+        let remaining_simulated_responses = app.sim.lock().unwrap().len();
+
+        assert!(
+            matches!(&result, Err(X::Defer(message)) if message.contains("attempt reservation failed")),
+            "result={result:?}"
+        );
+        assert_eq!(remaining_simulated_responses, 1, "Fixer must not be invoked before its attempt receipt is durable");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixer_does_not_dispatch_model_when_phase_transition_is_ignored() {
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.jset(id, &[("st", json!("repro"))]);
+        app.db
+            .ks("set", &json!({"staged_tdd":false,"free_first":false,"md":{"fixer":"codex:"}}));
+        let cli = data_dir.join("fixer-cli");
+        let marker = data_dir.join("fixer-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import os
+
+with open(os.environ["APOLLO_FIXTURE_FIXER_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+print('{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}')
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_FIXER_MARKER", marker.as_os_str());
+        let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_fix_phase_transition before update on jobs
+             when old.id={id} and new.st='fix' begin select raise(ignore); end;"
+        )).unwrap();
+        let mut job = app.db.jg(id).unwrap();
+
+        let result = fix(&app, &mut job, String::new(), 0).await;
+        let invocations = std::fs::read_to_string(&marker).unwrap_or_default();
+        let persisted = app.db.jg(id).unwrap();
+
+        assert!(
+            matches!(&result, Err(X::Defer(message)) if message.contains("attempt reservation failed")),
+            "result={result:?}"
+        );
+        assert!(invocations.is_empty(), "provider must not run before the phase and attempt receipt are durable");
+        assert_eq!(persisted.st, "repro", "ignored phase transition must roll back");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixer_defers_before_next_model_when_attempt_finish_is_ignored() {
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.jset(id, &[("st", json!("repro"))]);
+        app.db.ks("set", &json!({"staged_tdd":false,"free_first":false,"md":{"fixer":"codex:"}}));
+        let cli = data_dir.join("fixer-cli");
+        let invocations = data_dir.join("fixer-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import json, os, pathlib, sys
+
+with open(os.environ["APOLLO_FIXTURE_FIXER_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+args = sys.argv[1:]
+answer = "null"
+pathlib.Path(args[args.index("-o") + 1]).write_text(answer, encoding="utf-8")
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_FIXER_MARKER", invocations.as_os_str());
+        let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
+        app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_fix_attempt_rejection before update on fix_attempts
+             when new.outcome='rejected' begin select raise(ignore); end;",
+        ).unwrap();
+        let mut job = app.db.jg(id).unwrap();
+
+        let result = fix(&app, &mut job, String::new(), 0).await;
+        let model_invocations = std::fs::read_to_string(&invocations).unwrap_or_default();
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(result, Err(X::Defer(_))), "result={result:?}");
+        assert_eq!(model_invocations.lines().count(), 1, "a failed receipt must stop the retry loop");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "running");
+        assert!(attempts[0].finished.is_none());
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    fn fix_attempt_fixture() -> (Ax, i64) {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','')", pa![]);
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("review"))]);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        (app, id)
+    }
+
+    #[test]
+    fn fix_attempt_finish_fails_closed_when_update_is_ignored_and_recovers() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_fix_attempt_rejection before update on fix_attempts
+                 when new.outcome='rejected' begin select raise(ignore); end;",
+            )
+            .unwrap();
+
+        let failed = fix_attempt_finish(&app, id, attempt, started, "rejected", "output");
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger ignore_fix_attempt_rejection", pa![]);
+        fix_attempt_finish(&app, id, attempt, started, "rejected", "output").unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(receipt[0].outcome, "rejected");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_acceptance_rolls_back_ignored_job_write_and_recovers() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        app.db.jset(id, &[("st", json!("review"))]);
+        let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_accepted_job before update on jobs
+             when old.id={id} and json_extract(new.d,'$.f.title')='accepted result'
+             begin select raise(ignore); end;"
+        )).unwrap();
+
+        let failed = finish_fix_acceptance(&app, &mut job, &result, false, Some((attempt, started)));
+        let persisted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert!(persisted.d["f"].is_null());
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger ignore_accepted_job", pa![]);
+        let mut retry = app.db.jg(id).unwrap();
+        finish_fix_acceptance(&app, &mut retry, &result, false, Some((attempt, started))).unwrap();
+        let accepted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(receipt[0].outcome, "accepted");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_acceptance_rejects_cross_table_receipt_mutation() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        app.db.jset(id, &[("st", json!("review"))]);
+        let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger mutate_receipt_after_acceptance after update on jobs
+             when old.id={id} and json_extract(new.d,'$.f.title')='accepted result'
+             begin update fix_attempts set outcome='failed' where id={attempt}; end;"
+        )).unwrap();
+
+        let failed = finish_fix_acceptance(&app, &mut job, &result, false, Some((attempt, started)));
+        let persisted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert!(persisted.d["f"].is_null());
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger mutate_receipt_after_acceptance", pa![]);
+        let mut retry = app.db.jg(id).unwrap();
+        finish_fix_acceptance(&app, &mut retry, &result, false, Some((attempt, started))).unwrap();
+        let accepted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(receipt[0].outcome, "accepted");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_legacy_acceptance_without_attempt_history_still_succeeds() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let result = json!({"title":"legacy accepted result","cause":"cause","fix":"change"});
+
+        finish_fix_acceptance(&app, &mut job, &result, false, None).unwrap();
+
+        let accepted = app.db.jg(id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
     }
 
     // Direct RED tests must establish the same persisted checkpoint as staged_author.
@@ -4521,8 +5513,9 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         a.db.jd(&job);
         a.db.jset(id, &[("st", json!("review"))]);
 
-        let (attempt, started) = fix_attempt_start(&a, &job, 1, "codex:");
+        let (attempt, started) = fix_attempt_start(&a, &mut job, 1, "codex:").unwrap();
         assert!(attempt > 0 && started > 0);
+        a.db.jset(id, &[("st", json!("review"))]);
         a.db.0.lock().unwrap().execute_batch(
             &format!("create trigger fixture_acceptance_failure before update on jobs when old.id={id} begin select raise(ignore); end"),
         ).unwrap();
@@ -4554,6 +5547,7 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_REVIEW_MARKER", review_marker.as_os_str());
 

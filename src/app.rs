@@ -382,6 +382,7 @@ impl App {
         chg();
     }
 
+    #[cfg(test)]
     pub fn tok(&self, w: &str, i: i64, o: i64) {
         self.db.run("insert into tok(day,w,tin,tout) values(?,?,?,?) on conflict(day,w) do update set tin=tin+excluded.tin, tout=tout+excluded.tout", pa![crate::db::day(), w.to_string(), i, o]);
     }
@@ -738,6 +739,21 @@ mod provider_limit_tests {
         assert_eq!(a.md("fixer"), "codex:");
         a.lv.lock().unwrap().o.man = true;
         assert!(a.hold("fixer"));
+    }
+
+    #[test]
+    fn unknown_paid_cost_pauses_configured_global_budget() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        a.db.ks("set", &json!({"budday": 1.0}));
+        a.db.run(
+            "insert into cost(day,repo,sub,usd) values(?,'o/r',0,null)",
+            crate::pa![crate::db::day()],
+        );
+
+        a.tick();
+
+        assert!(a.hold("fixer"));
+        assert!(a.lv.lock().unwrap().o.pause.contains("ledger unavailable"));
     }
 }
 

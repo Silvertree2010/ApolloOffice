@@ -47,7 +47,9 @@
   let receivedAt = 0;
   // A base temporal é a hora do servidor, atualizada pelo relógio monotónico.
   // Evita contagens incorretas quando os relógios locais divergem.
-  const nowMs = () => Number.isFinite(serverTime) && serverTime > 0
+  const validTime = (at) => Number.isSafeInteger(at) && at > 0
+    && Number.isFinite(new Date(at).getTime());
+  const nowMs = () => validTime(serverTime)
     ? serverTime + Math.max(0, performance.now() - receivedAt) : Date.now();
   const formatter = new Intl.DateTimeFormat("pt-PT", {
     day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"
@@ -64,8 +66,8 @@
     if (hours) return hours + " h " + minutes + " min";
     return minutes + " min " + (seconds % 60) + " s";
   };
-  const validReset = (w) => Number.isSafeInteger(w?.resets_at) && w.resets_at > 0
-    && Number.isFinite(new Date(w.resets_at * 1000).getTime());
+  const validReset = (w) => Number.isSafeInteger(w?.resets_at)
+    && validTime(w.resets_at * 1000);
   const currentWindow = (w) => validReset(w) && w.resets_at * 1000 > nowMs()
     && typeof w.remaining === "number" && Number.isFinite(w.remaining)
     && w.remaining >= 0 && w.remaining <= 100;
@@ -106,7 +108,7 @@
       message = "Previsão suspensa: é necessária uma leitura Codex atualizada.";
     } else if (!currentWindow(usage?.weekly)) {
       message = "A aguardar uma leitura válida do período semanal atual.";
-    } else if (usage?.weekly?.remaining === 0 || f?.status === "exhausted") {
+    } else if (usage?.weekly?.remaining === 0) {
       level = "exhausted";
       message = "Quota semanal esgotada. Aguarde a próxima reposição.";
     } else if (f?.status === "expired") {
@@ -117,11 +119,17 @@
       level = "low";
       message = "Consumo pouco significativo no período observado; sem esgotamento projetado neste ritmo.";
     } else if (["at_risk", "near_limit", "on_track"].includes(f?.status)) {
-      const hrs = Number(f.observed_hours);
-      const period = Number.isFinite(hrs) && hrs >= 2
-        ? " (últimas " + hrs.toLocaleString("pt-PT", { maximumFractionDigits: 1 }) + " h)" : "";
-      const at = Number(f.projected_exhaust_at);
-      const date = Number.isFinite(at) && at > 0
+      const hrs = f.observed_hours;
+      const at = f.projected_exhaust_at;
+      const validProjection = Number.isSafeInteger(at) && validTime(at * 1000);
+      if (f.estimated !== true || !Number.isFinite(hrs) || hrs < 2 || hrs > 24
+        || (f.status !== "on_track" && !validProjection)) {
+        prediction.textContent = "Previsão indisponível: dados de estimativa inválidos.";
+        prediction.dataset.risk = "unknown";
+        return;
+      }
+      const period = " (últimas " + hrs.toLocaleString("pt-PT", { maximumFractionDigits: 1 }) + " h)";
+      const date = validProjection
         ? formatter.format(new Date(at * 1000)) : "hora não disponível";
       if (f.status === "at_risk") {
         level = "risk";
@@ -140,7 +148,7 @@
   };
   const renderPolicy = (live) => {
     const p = usage?.background_policy;
-    const age = nowMs() - p?.observed_at;
+    const age = validTime(p?.observed_at) ? nowMs() - p.observed_at : Infinity;
     // The policy is a historical server decision. Do not retain it across
     // a quota-window boundary while waiting for the next server snapshot.
     const windowChanged = ["five_hour", "weekly"].some(name => {
@@ -169,9 +177,9 @@
   };
   const refresh = () => {
     if (!panel.isConnected) return;
-    const at = Number(usage?.updated_at);
-    const age = Number.isFinite(at) && at > 0 ? nowMs() - at : Infinity;
-    const live = usage?.status === "ok" && age >= 0 && age <= 360000
+    const at = usage?.updated_at;
+    const age = validTime(at) ? nowMs() - at : Infinity;
+    const live = validTime(serverTime) && usage?.status === "ok" && age >= 0 && age <= 360000
       && ["five_hour", "weekly"].some(name => currentWindow(usage?.[name]));
     const historical = age < Infinity;
     status.textContent = live ? "Atualizado" : usage?.status === "loading"
@@ -190,7 +198,7 @@
     renderPolicy(live);
   };
   const receiveState = (s) => {
-    serverTime = Number(s?.t);
+    serverTime = s?.t;
     receivedAt = performance.now();
     usage = s?.codex_usage || null;
     refresh();
