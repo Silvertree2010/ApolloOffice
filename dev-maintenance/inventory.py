@@ -3,12 +3,25 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
 
-def command(args, cwd):
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+def isolated_git_env():
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    return env
+
+
+def command(args, cwd, *, git=False):
+    env = dict(os.environ)
+    if git:
+        env = isolated_git_env()
     try:
         result = subprocess.run(args, cwd=cwd, env=env, capture_output=True,
                                 timeout=30, check=False)
@@ -23,6 +36,7 @@ def parse_worktrees(raw):
     if raw and not raw.endswith(b"\0\0"):
         raise ValueError("Incomplete worktree inventory")
     records = []
+    seen_paths = set()
     for record in raw.split(b"\0\0"):
         if not record:
             continue
@@ -32,6 +46,10 @@ def parse_worktrees(raw):
         item = {"path": os.fsdecode(fields[0][9:]), "flags": []}
         if not item["path"] or not os.path.isabs(item["path"]):
             raise ValueError("Invalid worktree path")
+        normalized_path = os.path.normcase(os.path.abspath(item["path"]))
+        if normalized_path in seen_paths:
+            raise ValueError("Duplicate worktree path")
+        seen_paths.add(normalized_path)
         for field in fields[1:]:
             key, _, value = field.partition(b" ")
             if key in (b"HEAD", b"branch"):
@@ -40,15 +58,28 @@ def parse_worktrees(raw):
                     raise ValueError("Duplicate or missing worktree metadata")
                 item[name] = os.fsdecode(value)
             elif key in (b"detached", b"bare", b"locked", b"prunable"):
-                item["flags"].append(key.decode("ascii"))
+                flag = key.decode("ascii")
+                if flag in item["flags"]:
+                    raise ValueError("Duplicate worktree flag")
+                item["flags"].append(flag)
             else:
-                item["flags"].append("unknown")
+                raise ValueError("Unknown worktree metadata")
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", item.get("HEAD", "")):
+            raise ValueError("Missing or invalid worktree HEAD")
+        flags = item["flags"]
+        if "branch" in item:
+            if not item["branch"].startswith("refs/heads/") or "detached" in flags or "bare" in flags:
+                raise ValueError("Invalid worktree branch metadata")
+        elif "detached" not in flags and "bare" not in flags:
+            raise ValueError("Missing worktree branch state")
+        if "detached" in flags and "bare" in flags:
+            raise ValueError("Conflicting worktree state")
         records.append(item)
     return records
 
 
 def worktree_inventory(repo):
-    result = command(["git", "worktree", "list", "--porcelain", "-z"], repo)
+    result = command(["git", "worktree", "list", "--porcelain", "-z"], repo, git=True)
     if result["status"] != "ok":
         return result
     try:

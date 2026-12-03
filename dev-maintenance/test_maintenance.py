@@ -63,6 +63,15 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(result, code)
             self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_run_job_directories_are_private_on_posix(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permission bits do not describe Windows ACLs")
+        code = ("import os,stat,pathlib; temp=pathlib.Path(os.environ['DEV_MAINT_TASK_DIR']); "
+                "paths=(temp.parent.parent,temp.parent,temp); "
+                "assert all(stat.S_IMODE(p.stat().st_mode)&0o077==0 for p in paths)")
+        self.assertEqual(m.run_job(self.root, [sys.executable, "-B", "-c", code]), 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_interruption_retains_data(self):
         with patch.object(m.subprocess, "run", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):

@@ -20,6 +20,12 @@ PROFILES = {
 }
 
 
+def crosses_device(expected, actual):
+    # Windows reports st_dev=0 for child files on this Python runtime; links
+    # and volume mount points are rejected separately as reparse points.
+    return os.name != "nt" and expected is not None and actual != expected
+
+
 def checked(path):
     """Reject symlinks and Windows reparse points, including ancestors."""
     path = Path(os.path.abspath(path))
@@ -33,12 +39,25 @@ def checked(path):
     return path
 
 
+def ensure_private_directory(path, *, parents=False):
+    path.mkdir(parents=parents, exist_ok=True, mode=0o700)
+    path = checked(path)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"Not a directory: {path}")
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+        path.chmod(0o700)
+        if stat.S_IMODE(path.lstat().st_mode) & 0o077:
+            raise ValueError(f"Managed directory is not private: {path}")
+    return path
+
+
 def size(path, device=None):
     path = checked(path)
     if not path.exists():
         return 0
     info = path.lstat()
-    if (device is not None and info.st_dev != device) or os.path.ismount(path):
+    if crosses_device(device, info.st_dev) or os.path.ismount(path):
         raise ValueError(f"Mount/device boundary: {path}")
     if stat.S_ISREG(info.st_mode):
         return info.st_size
@@ -158,7 +177,7 @@ def audit_size(path, seconds=2.0, max_entries=100_000):
                 item = entry.stat(follow_symlinks=False)
                 if (stat.S_ISLNK(item.st_mode) or
                         getattr(item, "st_file_attributes", 0) & 0x400 or
-                        item.st_dev != info.st_dev):
+                        crosses_device(info.st_dev, item.st_dev)):
                     skipped += 1
                 elif stat.S_ISREG(item.st_mode):
                     total += item.st_size
@@ -199,11 +218,11 @@ def audit(repo, profile, root):
 def run_job(root, command, disposable_build=False):
     if not command:
         raise ValueError("Missing foreground command")
-    checked(root).mkdir(parents=True, exist_ok=True)
+    root = ensure_private_directory(checked(root), parents=True)
     job = root / uuid.uuid4().hex
-    job.mkdir()
+    ensure_private_directory(job)
     temp = job / "temp"
-    temp.mkdir()
+    ensure_private_directory(temp)
     env = dict(os.environ, TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp), DEV_MAINT_TASK_DIR=str(temp))
     if disposable_build:
         env.update(CARGO_TARGET_DIR=str(temp / "cargo-target"),
