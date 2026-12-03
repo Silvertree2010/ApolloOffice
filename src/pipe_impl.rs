@@ -1287,16 +1287,15 @@ async fn dirty(a: &Ax, j: &Job) -> R<Option<String>> {
 
 const MAX_NAMED_CHECKS: usize = 64;
 const MAX_NAMED_CHECK_NAME_BYTES: usize = 512;
+const VERIFY_LOG_SETUP: &str = r#"umask 077; ao_t_log=$(mktemp /tmp/ao-t-XXXXXXXX) || { echo "could not create private verification log" >&2; exit 1; }; trap 'rm -f "$ao_t_log"' EXIT"#;
 
 async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> (i32, String) {
-    let l = format!("/tmp/ao-t-{}.log", j.id);
     let evidence = named
         .iter()
         .map(|name| {
             format!(
-                "grep -F -- {} {} | tail -n 4 | cut -b 1-1000",
-                q(name),
-                q(&l)
+                "grep -F -- {} \"$ao_t_log\" | tail -n 4 | cut -b 1-1000",
+                q(name)
             )
         })
         .collect::<Vec<_>>()
@@ -1306,7 +1305,7 @@ async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> (i32, St
     } else {
         format!("printf '\\n[Named check evidence]\\n'; {evidence}; printf '\\n[End named check evidence]\\n';")
     };
-    let r = x(a, j, &format!("rm -f {l}; if git checkout -q {} 2>&1; then {{ to 3600 bash -c {}\n}} > {l} 2>&1; e=$?; {evidence} tail -c 30000 {l}; git checkout -q -f -- . 2>/dev/null; git clean -fdq 2>/dev/null; else e=125; echo \"[checkout failed]\"; git status --short 2>&1 | head -20; fi; echo \"[exit $e]\"", q(at), q(c)), 3700).await;
+    let r = x(a, j, &format!("{VERIFY_LOG_SETUP}; if git checkout -q {} 2>&1; then {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\"; git checkout -q -f -- . 2>/dev/null; git clean -fdq 2>/dev/null; else e=125; echo \"[checkout failed]\"; git status --short 2>&1 | head -20; fi; echo \"[exit $e]\"", q(at), q(c)), 3700).await;
     let e = Regex::new(r"\[exit (\d+)\]\s*$")
         .unwrap()
         .captures(&r.o)
@@ -2546,6 +2545,135 @@ fn review_phase_admit(a: &Ax, j: &mut Job) -> R<()> {
             Err(X::Defer(
                 "Reviewer phase admission failed; work deferred".into(),
             ))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SubmissionPhase {
+    Gate,
+    Submit,
+}
+
+impl SubmissionPhase {
+    fn state(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Submit => "submit",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gate => "Gate",
+            Self::Submit => "Submit",
+        }
+    }
+
+    fn allows_transition_from(self, kind: &str, state: &str) -> bool {
+        if !matches!(kind, "fix" | "review" | "rebase") {
+            return false;
+        }
+        match self {
+            Self::Gate => matches!(state, "fix" | "ci" | "review" | "submit"),
+            Self::Submit => state == "gate",
+        }
+    }
+}
+
+enum SubmissionPhaseOutcome {
+    Admitted { previous_state: String },
+    Cancelled,
+}
+
+fn submission_phase_admit_tx(
+    a: &Ax,
+    j: &mut Job,
+    phase: SubmissionPhase,
+) -> rusqlite::Result<SubmissionPhaseOutcome> {
+    let started = crate::db::now();
+    if started <= 0
+        || j.id <= 0
+        || j.t0 <= 0
+        || !j.d.is_object()
+        || !matches!(j.kind.as_str(), "fix" | "review" | "rebase")
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let mut connection = a.db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if cancellation_requested_on(&tx, j.id)? {
+        return Ok(SubmissionPhaseOutcome::Cancelled);
+    }
+
+    let (previous_state, previous_t1, raw_data, previous_priority): (String, i64, String, f64) = tx.query_row(
+        "select st,t1,d,prio from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and pr is ?8 and t0=?9",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let persisted_data: Value =
+        serde_json::from_str(&raw_data).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if previous_t1 <= 0
+        || !previous_priority.is_finite()
+        || !persisted_data.is_object()
+        || persisted_data != j.d
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let already_admitted = previous_state == phase.state();
+    if !already_admitted {
+        if !phase.allows_transition_from(&j.kind, &previous_state) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let updated_t1 = previous_t1.max(started);
+        if tx.execute(
+            "update jobs set st=?1,t1=?2 where id=?3 and repo=?4 and num=?5 and kind=?6 and title=?7 and url=?8 and why=?9 and pr is ?10 and t0=?11 and st=?12 and t1=?13 and d=?14 and prio=?15",
+            rusqlite::params![phase.state(),updated_t1,j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,previous_state,previous_t1,raw_data,previous_priority],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let persisted = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and pr is ?8 and t0=?9 and st=?10 and t1=?11 and d=?12 and prio=?13)",
+            rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,phase.state(),updated_t1,raw_data,previous_priority],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !persisted {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+
+    if cancellation_requested_on(&tx, j.id)? {
+        return Ok(SubmissionPhaseOutcome::Cancelled);
+    }
+    tx.commit()?;
+
+    j.st = phase.state().into();
+    if !already_admitted {
+        crate::app::chg();
+        if matches!(phase, SubmissionPhase::Submit) {
+            crate::app::schedule_wake();
+        }
+    }
+    Ok(SubmissionPhaseOutcome::Admitted { previous_state })
+}
+
+fn submission_phase_admit(a: &Ax, j: &mut Job, phase: SubmissionPhase) -> R<String> {
+    match submission_phase_admit_tx(a, j, phase) {
+        Ok(SubmissionPhaseOutcome::Admitted { previous_state }) => Ok(previous_state),
+        Ok(SubmissionPhaseOutcome::Cancelled) => Err(X::Drop("dropped by the owner".into())),
+        Err(error) => {
+            eprintln!(
+                "{} phase admission failed for job {}: {error}",
+                phase.label(),
+                j.id
+            );
+            Err(X::Defer(format!(
+                "{} phase admission failed; work deferred",
+                phase.label()
+            )))
         }
     }
 }
@@ -4403,14 +4531,16 @@ async fn revalidate_gate_ci(a: &Ax, j: &mut Job) -> R<()> {
 }
 
 async fn gate(a: &Ax, j: &mut Job) -> R<()> {
-    a.db.jset(j.id, &[("st", json!("gate"))]);
+    let submitting_retry = j.st == "submit";
+    let previous_state = submission_phase_admit(a, j, SubmissionPhase::Gate)?;
+    let restartable_submit = submitting_retry || previous_state == "submit";
     a.st("submit", "work", Some(j.id), "");
     a.say(
         "submit",
         &format!("pre-push gate for {}", j.tag()),
         Some(j.id),
     );
-    if verified_checkpoint(j) || j.st=="submit" {
+    if verified_checkpoint(j) || restartable_submit {
         crate::net::need_once(a,&["gh",&j.h()]).await?;
     } else {
         job_need(a,j,"submit",&["gh",&j.h()]).await?;
@@ -5200,7 +5330,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         clean(a, j).await;
         return Err(X::Back(String::new()));
     }
-    a.db.jset(j.id, &[("st", json!("submit"))]);
+    submission_phase_admit(a, j, SubmissionPhase::Submit)?;
     a.st("submit", "work", Some(j.id), "");
     a.flow("reviewer", "submit", &j.tag());
     if let Some(checkpoint) = load_submit_publication(&a.db,j).map_err(|e| X::Defer(format!("publication checkpoint unavailable: {e}")))? {
