@@ -154,6 +154,8 @@ def github():
     recovery_fixture = fixture.get("auto_recovery_fixture")
     if args == ["api", "repos/o/r/issues/10003"] and recovery_fixture:
         record("recovery-issue")
+        if (root / "plan-base-tip-advanced").exists():
+            record("recovery-issue-after-plan-tip")
         return out({"number": 10003, "state": "open"})
     if (args == ["api", "repos/o/r/issues/10004"]
             and fixture.get("drop_recovery_case") in ("related-pr-race", "inventory-failure")):
@@ -830,7 +832,12 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     assert len(list(root.glob(f"{stage}-branch-*"))) >= 4
                     assert (root / "plan-base-tip-advanced").exists()
                 assert not list(root.glob(f"{stage}-tracked-rebase-route-detail-*"))
-                assert not list(root.glob(f"{stage}-recovery-issue-*"))
+                if plan_branch_late_drift or plan_branch_final_unavailable:
+                    assert not list(root.glob(
+                        f"{stage}-recovery-issue-after-plan-tip-*"
+                    ))
+                else:
+                    assert not list(root.glob(f"{stage}-recovery-issue-*"))
                 assert not list(root.glob(f"{stage}-recovery-post-issue-inventory-*"))
                 assert not list(root.glob(f"{stage}-mutation-*"))
                 assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
