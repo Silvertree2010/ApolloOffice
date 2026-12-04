@@ -264,6 +264,7 @@ pub fn adaptive_fixer(
         .unwrap_or(candidates[0]);
     // History cannot influence these paths; avoid unnecessary SQLite reads.
     let history_scope = if !job.d.is_object()
+        || job.d.get("cx").is_some_and(|value| !value.is_string())
         || ["opt", "feat"]
             .iter()
             .any(|key| job.d.get(*key).is_some_and(|v| !v.is_boolean()))
@@ -1054,6 +1055,24 @@ mod adaptive_tests {
         assert_eq!(decision["history_scope"], "unknown");
         assert_eq!(decision["history_evaluated"], false);
         assert_eq!(decision["samples"], json!([]));
+
+        let simple = a.db.jg(add_job("o/r", json!({"cx":"simple"}))).unwrap();
+        let decision = adaptive_fixer(&a, &simple, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["history_scope"], "repair");
+        assert_eq!(decision["history_evaluated"], true);
+        assert_eq!(decision["model"], "cc:sonnet");
+
+        let malformed_complexity = a.db.jg(add_job("o/r", json!({"cx":{}}))).unwrap();
+        let decision = adaptive_fixer(&a, &malformed_complexity, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["model"], "codex:");
+        assert_eq!(decision["history_evaluated"], false);
+        assert_eq!(decision["history_scope"], "unknown");
+        assert_eq!(decision["samples"], json!([]));
+
         for (complex, round) in [(true, 0), (false, 1)] {
             let decision = adaptive_fixer(&a, &job, "codex:", complex, round)
                 .unwrap()
