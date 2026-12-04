@@ -361,3 +361,6 @@ Um DELETE sem erro pode ser ignorado por trigger `RAISE(IGNORE)`. Operações de
 ### KB-038 — testar controlos de concorrência pelo caminho de produção
 
 Uma fixture não prova um hold live se alterar diretamente apenas a linha SQLite enquanto a aplicação mantém estado em memória. Em acceptance stale-source, ativar/desativar hold pela rota autenticada `/api/act` e confirmar `/api/state` antes de liberar o provider; manter a alteração do job para verificar a rejeição CAS do snapshot obsoleto. O controlo agora prova que o hold conteve a retoma e que a liberação permitiu a nova observação. Smoke do helper passou; acceptance Linux aguarda CI integral.
+### KB-039 — fluxos de telemetria em memória não sobrevivem a restart
+
+App::flow mantém eventos apenas na memória do processo. Acceptances que reiniciam o daemon não devem esperar que o estado /api/state preserve esses eventos; verificar recibos SQLite para durabilidade e, para telemetria volátil, exigir apenas os eventos emitidos pelo processo atual. CI #47286977520 mostrou a fixture Vet a esperar dois eventos após restart embora só o fluxo ativo o/r#3 existisse. A asserção local foi ajustada; o CI Linux do novo SHA ainda é necessário.

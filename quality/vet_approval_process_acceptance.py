@@ -606,8 +606,13 @@ def scenario(source_binary):
             offline_approvals = query(root, "select m from ev where w='vet' and j=1 and m like '%approved%'")
             assert len(offline_approvals) == 1, offline_approvals
             positive_state = state(root, port)
-            flows = [flow for flow in positive_state["fl"] if flow.get("a") == "vet" and flow.get("b") == "repro"]
-            assert len(flows) == 2, flows
+            flows = [
+                flow
+                for flow in positive_state["fl"]
+                if flow.get("a") == "vet" and flow.get("b") == "repro"
+            ]
+            assert len(flows) == 1, flows
+            assert flows[0].get("k") == "o/r#3", flows
             print("Vet process acceptance: malformed intent was quarantined before fresh approval", flush=True)
 
         stale_at = int(time.time() * 1000)
