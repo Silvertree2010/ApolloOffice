@@ -392,6 +392,17 @@ def block_provider_dispatch(root, env):
         env[f"APOLLO_OFFICE_{role}"] = str(provider)
 
 
+def assert_no_provider_dispatch(root, stage, context):
+    dispatched_roles = [
+        role for role in ("claude", "codex", "opencode")
+        if (root / f"{role}-dispatch").exists()
+    ]
+    assert not dispatched_roles, (
+        f"{stage}: unexpected provider dispatch; roles={dispatched_roles}, "
+        f"context={context}"
+    )
+
+
 def scenario(source_binary, lost=False, revoke=False, failure=None, negative_group=None,
              parallel_candidate=False, stale_plan_base=False,
              drift_during_revalidation=False, plan_branch_late_drift=False,
@@ -841,16 +852,14 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 assert not list(root.glob(f"{stage}-recovery-post-issue-inventory-*"))
                 assert not list(root.glob(f"{stage}-mutation-*"))
                 assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
-                dispatched_roles = [
-                    role
-                    for role in ("claude", "codex", "opencode")
-                    if (root / f"{role}-dispatch").exists()
-                ]
-                assert not dispatched_roles, (
-                    f"{stage}: unexpected provider dispatch; roles={dispatched_roles}, "
-                    f"late_drift={plan_branch_late_drift}, "
-                    f"final_unavailable={plan_branch_final_unavailable}, "
-                    f"tracked_rebase_route={tracked_rebase_route}"
+                assert_no_provider_dispatch(
+                    root,
+                    stage,
+                    {
+                        "late_drift": plan_branch_late_drift,
+                        "final_unavailable": plan_branch_final_unavailable,
+                        "tracked_rebase_route": tracked_rebase_route,
+                    },
                 )
                 assert read_value(root, "steward:merge_attempt:o/r#1") is None
                 assert read_value(root, "steward:update:o/r#1") is None
@@ -886,6 +895,16 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 assert len(list(root.glob(f"{stage}-branch-*"))) >= 4
                 assert (root / "plan-base-tip-advanced").exists()
             assert report["summary"]["plan_blocked_prs"] == 2
+            assert_no_provider_dispatch(
+                root,
+                stage,
+                {
+                    "stale_plan_base": stale_plan_base,
+                    "late_drift": plan_branch_late_drift,
+                    "final_unavailable": plan_branch_final_unavailable,
+                    "malformed": plan_branch_malformed,
+                },
+            )
             if drift_during_revalidation or new_pr_during_revalidation:
                 assert len(list(root.glob(f"{stage}-parallel-inventory-*"))) >= 3
             assert read_value(root, "steward:merge_attempt:o/r#1") is None

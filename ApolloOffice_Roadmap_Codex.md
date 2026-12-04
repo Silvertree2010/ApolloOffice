@@ -6,12 +6,12 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
-**Estado remoto — 04/12/2026, após CI 47337266209:** origin/main=8bfe8f3477258c55b1682e0a8930dd73e875b1dc; #430 é a única PR aberta, draft sobre esta base, HEAD b19000f82a1ecae52926262260fb13384069eeaf. Windows passou. Ubuntu passou Rustfmt, Clippy, testes Rust, release e as acceptances anteriores; falhou na aceitação final Steward, quality/steward_final_merge_acceptance.py:850. A asserção esperava o job 10003, mas os cenários de grupo com drift tardio e consulta final indisponível não o semeavam. Revisão independente confirmou uma lacuna da fixture, sem regressão de produção demonstrada. O patch local semeia o job e a flag auto_recovery_fixture antes de gravar fixture.json e acrescenta stage à mensagem da asserção. Teste focado 1/1, AST e git diff --check passaram. Acceptance Linux e CI exata do novo HEAD pendentes. CodeRabbit skipped, sem revisão externa. Contagem permanece 19/44 e 4/17; F04.1/F04.2, F07.2, F08.1/F08.2, F09.1 e F10.2 continuam abertas.
+**Estado remoto — 04/12/2026:** `origin/main=8bfe8f3477258c55b1682e0a8930dd73e875b1dc`; únicas PRs abertas #430 (F10, draft, HEAD `38f6e896e36be868e0bef53fd370445255fa1180`, CI exato [47346265039](https://github.com/croquete1/ApolloOffice/actions/runs/47346265039) verde Ubuntu/Windows) e #431 (F04, draft, HEAD `06fdb6e8bd8cb7b047de4b239f1b784ae581305c`, CI exato [47346795227](https://github.com/croquete1/ApolloOffice/actions/runs/47346795227) verde Ubuntu/Windows). Ambas estão limpas/mergeable sobre a mesma base, sem reviews submetidas; CodeRabbit `skipped`. #408, #414 e #417 estão integradas. Contagem oficial: 19/44 critérios, 4/17 fases; F04.1/F04.2, F07.2, F08.1/F08.2, F09.1 e F10.2 continuam abertas. A descrição da #430 continua desatualizada; o branch contém agora a asserção explícita de zero dispatch e a atualização documental, pelo que o novo SHA exige CI integral antes de marcar ready ou integrar. O lote F07 está apenas na worktree `codex/f07-observed-reservations-20261204`, HEAD `f6af59887ffc3143c63bd782c6e6ad6748756b8d`, 34 commits atrás de main e com alterações locais por preservar.
 
 **Validação local pré-integração #426 — 04/12/2026:** Rust 1.100.1/Rustfmt, fmt check, 5 testes de limpeza, Clippy, release, `cargo test --locked` (657 aprovados, 0 falhas, 1 ignorado; E2E 2/2; instance lock 1/1) e Node 146/146 passaram. Windows `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/opencode (9 erros) não passaram devido a limitações de plataforma; não são PASS. CI PR [47310627144](https://github.com/croquete1/ApolloOffice/actions/runs/47310627144) e push pós-merge #426 [47313827776](https://github.com/croquete1/ApolloOffice/actions/runs/47313827776) passaram depois no SHA exato. Postflight histórico: 0 bytes recuperados; worktrees e caches preservadas.
 
 
-**Validação F10.2 — 04/12/2026:** no commit funcional 3c113deb41d6f59cb3d090e84efd3d1ae514050a sobre 8bfe8f3477258c55b1682e0a8930dd73e875b1dc, Rustfmt preflight/check, Clippy, cargo test --locked (661 aprovados, 0 falhas, 1 ignorado; E2E 2/2; instance lock 1/1), build release e Node 146/146 passaram com Rust 1.100.1. quality Windows teve 7 falhas, 23 erros e 8 ignorados; adapters/opencode teve 9 erros; são limitações de plataforma e ambiente, não PASS. No CI exato 47337266209 do HEAD b19000f, Windows passou e Ubuntu falhou apenas na acceptance Steward final, linha 850, por falta do job 10003 em duas fixtures de revalidação. Patch local corrige a semente antes da serialização, mantendo a asserção de ausência de recuperação. Teste focado 1/1, AST e diff-check passaram; acceptance Linux não foi executada localmente. Novo CI integral do SHA corrigido pendente. Preflight anterior 78.409.654.272 bytes livres; postflight 78.410.526.720 antes/depois, 0 bytes recuperados; RAM livre 3.705 MiB.
+**Validação F10.2 — fotografia histórica anterior ao HEAD `38f6e896` (04/12/2026):** no commit funcional `3c113deb41d6f59cb3d090e84efd3d1ae514050a`, Rustfmt, Clippy, Rust, release e Node passaram; `quality` e `adapters/opencode` ficaram limitados no Windows. CI `47337266209` encontrou uma falha de setup na acceptance Steward final: o job 10003 não era semeado em duas fixtures. O patch `51fa70d` corrigiu a semente e `38f6e89` corrigiu o marcador de lookup da recuperação; o CI exato `47346265039` passou depois em Ubuntu/Windows, conforme estado remoto acima. Não transportar os resultados anteriores para o HEAD novo.
 
 **Postflight do diagnóstico F10.2 — 04/12/2026:** `maintenance.ps1 preflight --heavy` passou com `storage_status=ok`; espaço livre medido passou de 78.421.073.920 para 78.415.310.848 bytes. Não foram removidos recursos, pelo que 0 bytes foram recuperados. `inventory.py` identificou 11 worktrees, todas `not_authorized_by_inventory`; foram preservadas. RAM livre passou de 2.732 para 2.950 MiB; não ficaram processos cargo/rustc/Python ativos. Builds locais omitidos; CI remota e processos Docker/Node permaneceram ativos.
 
@@ -62,19 +62,16 @@
 
 | Elemento | Estado observado |
 |---|---|
-| `main` | `1e201aba0c96c124ef40cbb1cd195910975cfcda` |
-| PR #402 | Integrada por squash; CI do HEAD final 46791372291 aprovado em Ubuntu e Windows |
-| CI pós-merge #402 | [46839748389](https://github.com/croquete1/ApolloOffice/actions/runs/46839748389), em execução na observação |
-| PR #403 | Draft; branch `codex/f04-atomic-staged-acceptance` |
-| HEAD sincronizado #403 | `eedb0966b8aba14b6029196b5e397c8ec3875757` |
-| Base #403 | `1e201aba0c96c124ef40cbb1cd195910975cfcda` |
-| CI do HEAD anterior #403 | [46791614428](https://github.com/croquete1/ApolloOffice/actions/runs/46791614428), aprovado Ubuntu/Windows; não substitui CI do HEAD sincronizado |
-| CI atual #403 | [46839809353](https://github.com/croquete1/ApolloOffice/actions/runs/46839809353), em execução na observação |
-| Qualidade #402 | 623 testes Rust aprovados em Ubuntu, 0 falhas, 6 ignorados; 98 + 65 testes Python aprovados; Windows verde |
-| Revisão independente #402 | Não obtida; diff revisto, sem threads/revisões registadas, base atual e proteções verificadas antes de merge |
-| Toolchain local desta sessão | Cargo, Rustfmt e Rustup indisponíveis; validação oficial em GitHub Actions |
-| Versão Rust pinada | `quality/rust-version.txt`: `1.100.1` nesta observação; ler ficheiro antes de instalar |
-| Custos e releases | Nenhuma nova dependência ou custo adicional introduzido neste lote; nenhuma release ou alteração de produção |
+| `main` | `8bfe8f3477258c55b1682e0a8930dd73e875b1dc` |
+| PRs abertas | #430 F10 draft, HEAD `38f6e896`; #431 F04 draft, HEAD `06fdb6e8`; ambas baseadas na main observada |
+| CI #430 / #431 | Runs exatos [47346265039](https://github.com/croquete1/ApolloOffice/actions/runs/47346265039) e [47346795227](https://github.com/croquete1/ApolloOffice/actions/runs/47346795227) verdes em Ubuntu/Windows; #430 requer novo CI após atualização de teste/documentação; #431 requer nova base após #430 |
+| Outras PRs | #408, #414 e #417 integradas; nenhuma delas está aberta |
+| Reviews | Sem reviews externas submetidas em #430/#431; CodeRabbit `skipped`; revisão estática independente de #430 sem blockers no HEAD `38f6e896` |
+| Estado oficial | 19/44 critérios, 4/17 fases; os critérios F04.1/2, F07.2, F08.1/2, F09.1 e F10.2 continuam abertos |
+| Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
+| Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
+| Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
+| Custos e releases | Nenhuma dependência paga ou release introduzida neste lote; nenhuma alteração de produção |
 
 ### 1.1. Fontes de verdade e navegação
 
@@ -88,22 +85,21 @@ O resumo de critérios do roadmap atual é a referência de contagem; vários pa
 
 ## 2. Continuidade imediata: não perder trabalho
 
-### Lote 0 — concluir as PRs em curso
+### Lote 0 — reconciliar as PRs em curso
 
-1. Consultar a main, PRs abertas, HEADs, checks, reviews, threads, regras de proteção e automações em atividade. O inventário local desta sessão não encontrou automação ativa ligada ao Apollo Office; revalidar noutros hosts e coordenar sessões antes de editar uma branch partilhada.
-2. Confirmar o run pós-merge #402 no SHA exato da main de referência. Caso a main tenha avançado, identificar todas as alterações e os runs correspondentes.
-3. Rever a #403, confirmar que o diff contém apenas o trabalho pretendido e que o CI do HEAD sincronizado está verde em toda a matriz. O teste `staged_acceptance_rolls_back_both_writes_and_preserves_checkpoints` passou no HEAD anterior.
-4. Auditar especialmente a integração real de `finish_staged_acceptance`: compatibilidade de `proof.test_commit`, `proof.fix_commit`, `last_review`, resultado `f`, estado `review`, cancelamento, repo ativo, única tentativa em execução, comportamento após `X::Defer`. O teste unitário com fixture semeada não prova a aceitação integral pelo daemon. Se houver lacuna material, corrigir na mesma PR antes de merge.
-5. Integrar #403 apenas após revisão do diff, autorização, CI integral no HEAD atual, base atualizada, ausência de conflitos/findings bloqueantes e sucesso pós-merge #402. Confirmar depois o novo CI push da main antes da integração seguinte. Não reabrir PRs já integradas.
-6. Registar o SHA final, os runs e os resultados observados; atualizar roadmap e aprendizagem com os lotes efetivamente integrados, sem marcar F04.1/F04.2 como concluídos só por CI verde.
+1. Revalidar main, branches, checks, reviews, proteções e sessões ativas antes de qualquer escrita remota; trabalhar só nas branches próprias.
+2. Na #430, corrigir as notas ativas do roadmap/handoff e a lacuna de asserção de dispatch em candidatos stale/unavailable. O CI anterior do HEAD `38f6e896` passou, mas o novo commit documental/de aceitação requer CI integral no SHA novo. Atualizar a descrição da PR com resultados exatos, retirar draft e integrar apenas após novo CI, base limpa e revisão do diff.
+3. Confirmar CI push pós-merge da #430. Só depois sincronizar #431 sobre a main nova, preservando as reservas SQLite e a árvore já testada; executar CI integral no HEAD resultante e integrar sequencialmente se continuar elegível.
+4. Rebasear a worktree F07 preservando todas as alterações locais. Obter prova Linux/CI no SHA final e não fechar F07.2 com a atual reserva de um slot: faltam evidência de coordenação entre processos/bases e revisão independente concorrente; manter explícitos os limites de quota/token.
+5. Após cada integração, confirmar CI push pós-merge no SHA exato, atualizar a contagem oficial e registar o próximo bloqueio. #408, #414 e #417 já estão integradas; não reabrir trabalho resolvido.
 
-### Ponto técnico do último lote
+### Ponto técnico dos lotes em curso
 
-- #402: `src/web.rs::admit_report` exige deduplicação de relatório externo `kind='fix'`, `num=0`, identidade completa do registo, timestamp exato, estado e PR preservados; contador ausente mantém default 1, mas valores presentes inválidos, não positivos ou com overflow são rejeitados. O teste `report_dedup_rejects_mutated_identity_and_invalid_counters` passou no CI final.
-- #403: `src/pipe_impl.rs::finish_staged_acceptance` agrupa a atualização de `fix_attempts` e a aceitação `jobs.d.f`, removendo os checkpoints apenas na mesma transação com recibo confirmado. Verifica identidade do job, proof, review positivo, repo ativo, cancelamento e tentativa exata. Em falha, preserva a evidência e devolve `Defer`. O âmbito atual é **staged fix normal**, não todas as vias de aceitação.
-- As funções `fix_attempt_start`, `fix_attempt_finish`, `fix_attempt_finish_active`, `resume`, `review_mode`, `Db::jd` e `Db::jset` ainda exigem inventário de consumidores e auditoria. Não converter todas por pesquisa/substituição global; distinguir telemetria de gates de autorização e efeitos externos.
-- Priorizar a retoma de uma aceitação falhada: um erro de escrita não deve gerar outra execução desnecessária do agente, outro commit ou um segundo resultado aceite. Garantir compatibilidade com jobs legados sem tentativa durável, sem inventar métricas nem permitir bypass. Rever se o tratamento atual de `Defer` preserva checkpoint, estado e lane.
-- Não existe garantia de atomicidade distribuída SQLite/Git/GitHub. A abordagem correta é intenção durável, identidade imutável, reconciliação, recibo exato e ausência de replay cego.
+- #430/F10.2 revalida a base depois do inventário estável e bloqueia os planos antes de rotas automáticas quando a tip muda ou a consulta final falha. O plano continua consultivo (`execution_authorized=false`); a garantia é scan-time, sem lease remoto. A acceptance final passou no CI exato `47346265039`; revisão estática não encontrou blockers, mas a PR permanece draft e a descrição/documentação estão a ser reconciliadas.
+- #431/F04 reforça reservas diárias e transações SQLite; o CI exato `47346795227` passou antes de qualquer alteração da main. O HEAD necessita sincronização e nova matriz após #430.
+- F07 local adiciona uma reserva durável de slot low-priority, readback de observações, fence de quota após chamadas dispatched e finalização atómica de `cost`/`tok`/ledger. Não estima tokens nem é uma quota rígida. Os gates Rust, Clippy, release e Node passaram localmente; os testes Python Linux-only não passaram no Windows local.
+- A revisão F07 considera isto uma fatia de F07.2, não o fecho: a concorrência foi testada com duas ligações no mesmo processo, não com dois processos; bases SQLite distintas não partilham o slot; não há reserva de capacidade de tokens nem cenário de Reviewer independente durante Hunter. Recibos dispatched sem terminal continuam bloqueados até reconciliação fora do produto.
+- Sem atomidade distribuída SQLite/Git/GitHub. Efeitos remotos incertos exigem reconciliação pela identidade/recibo e não podem ser reenviados por conveniência.
 
 ## 3. Mapa global do roadmap
 
