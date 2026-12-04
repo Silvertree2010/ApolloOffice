@@ -91,9 +91,61 @@ fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
+        "create temp table history_cleanup_jobs as
+           select id from jobs where st in ('done','drop') and not exists(
+             select 1 from job_dependencies dep join jobs dependent on dependent.id=dep.job
+             where dep.prerequisite=jobs.id and (dependent.st is null or dependent.st not in ('done','drop')));
+         create temp table history_cleanup_schedules as
+           select s.job from job_schedule s
+           where not exists(select 1 from jobs j where j.id=s.job)
+             or s.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_dependencies as
+           select dep.job,dep.prerequisite from job_dependencies dep
+           where not exists(select 1 from jobs j where j.id=dep.job)
+             or dep.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_quarantine as
+           select q.id from vet_ready_intent_quarantine q
+           where not exists(select 1 from jobs j where j.id=q.job)
+             or q.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_vet_intents as
+           select i.job from vet_ready_intents i
+           where not exists(select 1 from jobs j where j.id=i.job and j.st='vet');
+         create temp table history_cleanup_attempts as
+           select f.id from fix_attempts f
+           where not exists(select 1 from jobs j where j.id=f.job)
+             or f.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_exposures as
+           select k.rowid as rowid,k.k from kv k where k.k glob 'lesson_exposure:*' and (
+             not exists(
+               select 1 from fix_attempts f
+               where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started))
+             or exists(
+               select 1 from fix_attempts f join history_cleanup_jobs j on j.id=f.job
+               where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started))
+             or exists(
+               select 1 from fix_attempts f join history_cleanup_attempts t on t.id=f.id
+               where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started)));
+         create temp table history_cleanup_events as
+           select e.id from ev e where e.j is null
+             or not exists(select 1 from jobs j where j.id=e.j)
+             or e.j in (select id from history_cleanup_jobs);",
+    )?;
+    tx.execute_batch(
+        "create temp table history_cleanup_counts as
+         select
+           (select count(*) from jobs) as jobs,
+           (select count(*) from job_schedule) as schedules,
+           (select count(*) from job_dependencies) as dependencies,
+           (select count(*) from vet_ready_intent_quarantine) as quarantine,
+           (select count(*) from vet_ready_intents) as vet_intents,
+           (select count(*) from fix_attempts) as attempts,
+           (select count(*) from kv) as kv_rows,
+           (select count(*) from ev) as events;",
+    )?;
+    tx.execute_batch(
         "delete from jobs where st in ('done','drop') and not exists(
            select 1 from job_dependencies dep join jobs dependent on dependent.id=dep.job
-           where dep.prerequisite=jobs.id and dependent.st not in ('done','drop'));
+           where dep.prerequisite=jobs.id and (dependent.st is null or dependent.st not in ('done','drop')));
          delete from job_schedule where job not in (select id from jobs);
          delete from job_dependencies where job not in (select id from jobs);
          delete from vet_ready_intent_quarantine where job not in (select id from jobs);
@@ -103,20 +155,86 @@ fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
            select 1 from fix_attempts f where kv.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started));
          delete from ev where j is null or j not in (select id from jobs);",
     )?;
-    let stale_vet_records_remain: bool = tx.query_row(
+    let cleanup_targets_remain: bool = tx.query_row(
         "select exists(
+           select 1 from jobs j
+           where j.st in ('done','drop') and not exists(
+             select 1 from job_dependencies dep join jobs dependent on dependent.id=dep.job
+             where dep.prerequisite=j.id and (dependent.st is null or dependent.st not in ('done','drop')))
+           union all
+           select 1 from job_schedule s where not exists(select 1 from jobs j where j.id=s.job)
+           union all
+           select 1 from job_dependencies dep where not exists(select 1 from jobs j where j.id=dep.job)
+           union all
            select 1 from vet_ready_intent_quarantine q
            where not exists(select 1 from jobs j where j.id=q.job)
            union all
            select 1 from vet_ready_intents i
            where not exists(select 1 from jobs j where j.id=i.job and j.st='vet')
+           union all
+           select 1 from fix_attempts f where not exists(select 1 from jobs j where j.id=f.job)
+           union all
+           select 1 from kv k where k.k glob 'lesson_exposure:*' and not exists(
+             select 1 from fix_attempts f
+             where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started))
+           union all
+           select 1 from ev e where e.j is null or not exists(select 1 from jobs j where j.id=e.j)
          )",
         [],
         |row| row.get(0),
     )?;
-    if stale_vet_records_remain {
+    let captured_targets_remain: bool = tx.query_row(
+        "select exists(
+           select 1 from temp.history_cleanup_jobs t join jobs j on j.id=t.id
+           union all
+           select 1 from temp.history_cleanup_schedules t join job_schedule s on s.job=t.job
+           union all
+           select 1 from temp.history_cleanup_dependencies t
+             join job_dependencies dep on dep.job=t.job and dep.prerequisite=t.prerequisite
+           union all
+           select 1 from temp.history_cleanup_quarantine t
+             join vet_ready_intent_quarantine q on q.id=t.id
+           union all
+           select 1 from temp.history_cleanup_vet_intents t join vet_ready_intents i on i.job=t.job
+           union all
+           select 1 from temp.history_cleanup_attempts t join fix_attempts f on f.id=t.id
+           union all
+           select 1 from temp.history_cleanup_exposures t join kv k on k.rowid=t.rowid
+           union all
+           select 1 from temp.history_cleanup_events t join ev e on e.id=t.id
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let cleanup_counts_mismatch: bool = tx.query_row(
+        "select exists(
+           select 1 from temp.history_cleanup_counts c
+           where (select count(*) from jobs) + (select count(*) from temp.history_cleanup_jobs) <> c.jobs
+             or (select count(*) from job_schedule) + (select count(*) from temp.history_cleanup_schedules) <> c.schedules
+             or (select count(*) from job_dependencies) + (select count(*) from temp.history_cleanup_dependencies) <> c.dependencies
+             or (select count(*) from vet_ready_intent_quarantine) + (select count(*) from temp.history_cleanup_quarantine) <> c.quarantine
+             or (select count(*) from vet_ready_intents) + (select count(*) from temp.history_cleanup_vet_intents) <> c.vet_intents
+             or (select count(*) from fix_attempts) + (select count(*) from temp.history_cleanup_attempts) <> c.attempts
+             or (select count(*) from kv) + (select count(*) from temp.history_cleanup_exposures) <> c.kv_rows
+             or (select count(*) from ev) + (select count(*) from temp.history_cleanup_events) <> c.events
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if cleanup_targets_remain || captured_targets_remain || cleanup_counts_mismatch {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    tx.execute_batch(
+        "drop table temp.history_cleanup_jobs;
+         drop table temp.history_cleanup_counts;
+         drop table temp.history_cleanup_schedules;
+         drop table temp.history_cleanup_dependencies;
+         drop table temp.history_cleanup_quarantine;
+         drop table temp.history_cleanup_vet_intents;
+         drop table temp.history_cleanup_attempts;
+         drop table temp.history_cleanup_exposures;
+         drop table temp.history_cleanup_events;",
+    )?;
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -3372,6 +3490,199 @@ mod t {
             ),
             1
         );
+    }
+
+    #[test]
+    fn history_cleanup_rolls_back_and_recovers_for_ignored_delete_targets() {
+        let cases = [
+            (
+                "eligible jobs",
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);",
+                "create trigger ignore_history before delete on jobs when old.id=1 begin select raise(ignore); end;",
+                "select count(*) from jobs where id=1",
+            ),
+            (
+                "orphan schedules",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into job_schedule(job) values(999);"#,
+                r#"create trigger ignore_history before delete on job_schedule
+                   when old.job=999 begin select raise(ignore); end;"#,
+                "select count(*) from job_schedule where job=999",
+            ),
+            (
+                "orphan dependencies",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into job_dependencies(job,prerequisite) values(999,1);"#,
+                r#"create trigger ignore_history before delete on job_dependencies
+                   when old.job=999 begin select raise(ignore); end;"#,
+                "select count(*) from job_dependencies where job=999",
+            ),
+            (
+                "quarantine records",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into vet_ready_intent_quarantine(job,reason,payload,record_key,quarantined_at)
+                   values(999,'fixture','{}','[]',1);"#,
+                r#"create trigger ignore_history before delete on vet_ready_intent_quarantine
+                   when old.job=999 begin select raise(ignore); end;"#,
+                "select count(*) from vet_ready_intent_quarantine where job=999",
+            ),
+            (
+                "Vet intents",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','ready',1);
+                   insert into vet_ready_intents(
+                     job,repo,kind,num,source_title,source_url,source_why,source_d,source_prio,
+                     source_t0,source_t1,title,why,data,prio,flow_target,message,created_at
+                   ) values(
+                     1,'o/r','fix',1,'source','https://example.test/1','','{}',0,1,1,
+                     'title','','{}',0,'flow','message',1
+                   );"#,
+                r#"create trigger ignore_history before delete on vet_ready_intents
+                   when old.job=1 begin select raise(ignore); end;"#,
+                "select count(*) from vet_ready_intents where job=1",
+            ),
+            (
+                "fix attempts",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into fix_attempts(id,job,attempt,model,started)
+                   values(99,999,1,'fixture',1);"#,
+                r#"create trigger ignore_history before delete on fix_attempts
+                   when old.id=99 begin select raise(ignore); end;"#,
+                "select count(*) from fix_attempts where id=99",
+            ),
+            (
+                "lesson exposures",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into kv(k,v) values('lesson_exposure:99:999:1','{}');"#,
+                r#"create trigger ignore_history before delete on kv
+                   when old.k='lesson_exposure:99:999:1' begin select raise(ignore); end;"#,
+                "select count(*) from kv where k='lesson_exposure:99:999:1'",
+            ),
+            (
+                "events",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into ev(id,t,w,m,j) values(99,1,'fixture','fixture',null);"#,
+                r#"create trigger ignore_history before delete on ev
+                   when old.id=99 begin select raise(ignore); end;"#,
+                "select count(*) from ev where id=99",
+            ),
+        ];
+
+        for (name, setup_sql, trigger_sql, remaining_sql) in cases {
+            let db = crate::db::Db::mem();
+            {
+                let c = db.0.lock().unwrap();
+                c.execute_batch(setup_sql).unwrap();
+                c.execute_batch(trigger_sql).unwrap();
+            }
+            assert!(clear_job_history(&db).is_err(), "{name}");
+            assert_eq!(db.n(remaining_sql, pa![]), 1, "{name}");
+            db.0.lock()
+                .unwrap()
+                .execute_batch("drop trigger ignore_history")
+                .unwrap();
+            clear_job_history(&db).unwrap();
+            assert_eq!(db.n(remaining_sql, pa![]), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn history_cleanup_rejects_triggers_that_recreate_deleted_targets() {
+        let cases = [
+            (
+                "terminal job",
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);",
+                r#"create trigger restore_history_job after delete on jobs when old.id=1
+                   begin insert into jobs(id,repo,st,pr) values(old.id,old.repo,'ready',old.pr); end;"#,
+                "select count(*) from jobs where id=1 and st='done'",
+                "select count(*) from jobs where id=1",
+            ),
+            (
+                "orphan schedule",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into job_schedule(job) values(999);"#,
+                r#"create trigger restore_history_schedule after delete on job_schedule when old.job=999
+                   begin
+                     insert into jobs(id,repo,st,pr) values(old.job,'o/r','ready',null);
+                     insert into job_schedule(job) values(old.job);
+                   end;"#,
+                "select count(*) from job_schedule where job=999",
+                "select count(*) from job_schedule where job=999",
+            ),
+            (
+                "attempt moved to active job",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1),(2,'o/r','ready',2);
+                   insert into fix_attempts(id,job,attempt,model,started)
+                   values(99,1,1,'fixture',1);"#,
+                r#"create trigger move_history_attempt after delete on jobs when old.id=1
+                   begin update fix_attempts set job=2 where id=99; end;"#,
+                "select count(*) from fix_attempts where id=99 and job=1",
+                "select count(*) from fix_attempts where id=99",
+            ),
+            (
+                "exposure reattributed by trigger",
+                r#"insert into jobs(id,repo,st,pr) values(2,'o/r','ready',2);
+                   insert into fix_attempts(id,job,attempt,model,started)
+                   values(99,999,1,'fixture',1),(100,2,1,'fixture',1);
+                   insert into kv(k,v) values('lesson_exposure:99:999:1','{}');"#,
+                r#"create trigger move_history_exposure after delete on fix_attempts when old.id=99
+                   begin
+                     update kv set rowid=rowid+10000,k='lesson_exposure:100:2:1'
+                     where k='lesson_exposure:99:999:1';
+                   end;"#,
+                "select count(*) from kv where k='lesson_exposure:99:999:1'",
+                "select count(*) from kv where k in ('lesson_exposure:99:999:1','lesson_exposure:100:2:1')",
+            ),
+        ];
+
+        for (name, setup_sql, trigger_sql, rollback_sql, remaining_sql) in cases {
+            let db = crate::db::Db::mem();
+            {
+                let c = db.0.lock().unwrap();
+                c.execute_batch(setup_sql).unwrap();
+                c.execute_batch(trigger_sql).unwrap();
+            }
+            assert!(clear_job_history(&db).is_err(), "{name}");
+            assert_eq!(db.n(rollback_sql, pa![]), 1, "{name} rollback");
+            if name == "orphan schedule" {
+                assert_eq!(db.n("select count(*) from jobs where id=999", pa![]), 0);
+            }
+            if name == "exposure reattributed by trigger" {
+                assert_eq!(
+                    db.n(
+                        "select count(*) from kv where k='lesson_exposure:100:2:1'",
+                        pa![]
+                    ),
+                    0
+                );
+            }
+            db.0.lock()
+                .unwrap()
+                .execute_batch(
+                    "drop trigger if exists restore_history_job;
+                     drop trigger if exists restore_history_schedule;
+                     drop trigger if exists move_history_attempt;
+                     drop trigger if exists move_history_exposure;",
+                )
+                .unwrap();
+            clear_job_history(&db).unwrap();
+            assert_eq!(db.n(remaining_sql, pa![]), 0, "{name} recovery");
+        }
+    }
+
+    #[test]
+    fn history_cleanup_preserves_jobs_with_unknown_dependent_state() {
+        let db = crate::db::Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1),(2,'o/r',null,2);
+             insert into job_dependencies(job,prerequisite) values(2,1);",
+            )
+            .unwrap();
+
+        clear_job_history(&db).unwrap();
+
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 2);
     }
 
     #[test]
