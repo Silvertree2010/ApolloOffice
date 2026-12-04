@@ -456,23 +456,23 @@ impl App {
 
     pub fn tick(&self) {
         let n = now();
-        let td = self.set()["tokday"].as_i64().unwrap_or(0);
+        let limits = self.db.try_daily_budget_limits().ok();
+        let td = limits.map_or(0, |limits| limits.token_limit);
         let used = if td > 0 {
-            self.db
-                .try_n(
-                    "select coalesce(sum(tin+tout),0) from tok where day=?",
-                    pa![crate::db::day()],
-                )
-                .ok()
-        } else {
+            self.db.try_daily_token_usage(&crate::db::day()).ok()
+        } else if limits.is_some() {
             Some(0)
+        } else {
+            None
         };
         let wh = off_hours(&self.set()["wh"]);
-        let bd = self.set()["budday"].as_f64().unwrap_or(0.0);
+        let bd = limits.map_or(0.0, |limits| limits.usd_limit);
         let bu = if bd > 0.0 {
             self.db.try_usd(None).ok()
-        } else {
+        } else if limits.is_some() {
             Some(0.0)
+        } else {
+            None
         };
         let free_first = crate::routing::enabled(self);
         let settings = self.set();
@@ -494,15 +494,15 @@ impl App {
         }
         let lim = l.o.rl != "allowed" && l.o.rl != "allowed_warning" && l.o.rst > n;
         l.o.warn = l.o.rl == "allowed_warning";
-        l.o.pause = if lim && !free_first && !mixed_providers {
+        l.o.pause = if limits.is_none() || used.is_none() || bu.is_none() {
+            "budget configuration invalid or ledger unavailable; paused until repaired".into()
+        } else if lim && !free_first && !mixed_providers {
             format!(
                 "Claude usage limit reached, paused until {}",
                 chrono::DateTime::from_timestamp_millis(l.o.rst)
                     .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
                     .unwrap_or_default()
             )
-        } else if used.is_none() || bu.is_none() {
-            "budget or token ledger unavailable; paused until database recovers".into()
         } else if td > 0 && used.is_some_and(|u| u >= td) {
             "daily token limit reached, paused until midnight".into()
         } else if bd > 0.0 && bu.is_some_and(|u| u >= bd) {
@@ -820,6 +820,39 @@ mod provider_limit_tests {
 
         assert!(a.hold("fixer"));
         assert!(a.lv.lock().unwrap().o.pause.contains("ledger unavailable"));
+    }
+
+    #[test]
+    fn malformed_daily_token_limit_pauses_until_configuration_is_repaired() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": "1", "budday": 0}));
+        let a = App::new(db, std::env::temp_dir(), 1, "x".into());
+
+        a.tick();
+
+        assert!(a.hold("fixer"));
+        assert!(a
+            .lv
+            .lock()
+            .unwrap()
+            .o
+            .pause
+            .contains("budget configuration invalid"));
+
+        a.db.ks("set", &json!({"tokday": 1, "budday": 0}));
+        a.tok("fixture", 1, 0);
+        a.tick();
+        assert!(a
+            .lv
+            .lock()
+            .unwrap()
+            .o
+            .pause
+            .contains("daily token limit reached"));
+
+        a.db.ks("set", &json!({"tokday": 0, "budday": 0}));
+        a.tick();
+        assert!(a.lv.lock().unwrap().o.pause.is_empty());
     }
 }
 
