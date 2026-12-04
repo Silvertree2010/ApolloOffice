@@ -1700,15 +1700,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         assert!(!marker.exists(), "reservation refusal must precede the CLI");
         assert_eq!(app.db.kg(key), cooldown);
         let leaked_provider_temp = match std::fs::read_dir(directory.join("run")) {
-            Ok(entries) => entries
-                .map(|entry| {
-                    entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("cx-")
-                })
-                .any(|is_codex_temp| is_codex_temp),
+            Ok(entries) => entries.any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cx-")
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => panic!("could not inspect provider temp directory: {error}"),
         };
@@ -1765,15 +1763,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             1
         );
         let leaked_codex_temp = match std::fs::read_dir(directory.join("run")) {
-            Ok(entries) => entries
-                .map(|entry| {
-                    entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("cx-")
-                })
-                .any(|is_codex_temp| is_codex_temp),
+            Ok(entries) => entries.any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cx-")
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => panic!("could not inspect provider temp directory: {error}"),
         };
