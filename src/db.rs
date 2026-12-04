@@ -1,4 +1,6 @@
 use rusqlite::{params_from_iter, types::ValueRef, Connection, OptionalExtension, ToSql};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -20,6 +22,12 @@ pub(crate) struct ProviderUsageReceipt {
     pub(crate) subscription: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DailyBudgetLimits {
+    pub(crate) token_limit: i64,
+    pub(crate) usd_limit: f64,
+}
+
 pub struct RetryObservation {
     pub job: Job,
     raw_data: String,
@@ -37,6 +45,13 @@ pub enum ProviderAdmission {
     Ready,
     Probe(String),
     Blocked,
+}
+
+#[derive(Clone, Copy)]
+enum ProviderProbeResolution {
+    Healthy,
+    Unhealthy,
+    Released,
 }
 
 /// Ownership of one persisted analysis attempt. Dropping it leaves the
@@ -805,22 +820,114 @@ fn cost_total(c: &Connection, repo: Option<&str>, day: &str) -> rusqlite::Result
         .ok_or(rusqlite::Error::InvalidQuery)
 }
 
-fn global_daily_budget(c: &Connection) -> rusqlite::Result<f64> {
+struct UniqueSettingsObject(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for UniqueSettingsObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueSettingsObjectVisitor;
+
+        impl<'de> Visitor<'de> for UniqueSettingsObjectVisitor {
+            type Value = UniqueSettingsObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a settings object with unique keys")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut settings = Map::new();
+                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                    if settings.insert(key.clone(), value).is_some() {
+                        return Err(de::Error::custom(format!("duplicate settings key: {key}")));
+                    }
+                }
+                Ok(UniqueSettingsObject(settings))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueSettingsObjectVisitor)
+    }
+}
+
+fn parse_daily_budget_limits(raw: Option<&str>) -> rusqlite::Result<DailyBudgetLimits> {
+    let Some(raw) = raw else {
+        return Ok(DailyBudgetLimits {
+            token_limit: 0,
+            usd_limit: 0.0,
+        });
+    };
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let UniqueSettingsObject(settings) = UniqueSettingsObject::deserialize(&mut deserializer)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    deserializer
+        .end()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+
+    let token_limit = match settings.get("tokday") {
+        Some(value) => value
+            .as_i64()
+            .filter(|value| *value >= 0)
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+        None => 0,
+    };
+    let usd_limit = match settings.get("budday") {
+        Some(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+        None => 0.0,
+    };
+    Ok(DailyBudgetLimits {
+        token_limit,
+        usd_limit,
+    })
+}
+
+fn global_daily_limits(c: &Connection) -> rusqlite::Result<DailyBudgetLimits> {
     let raw: Option<String> = c
         .query_row("select v from kv where k='set'", [], |row| row.get(0))
         .optional()?;
-    let Some(raw) = raw else {
-        return Ok(0.0);
-    };
-    let settings: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    let settings = settings.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
-    let Some(value) = settings.get("budday") else {
-        return Ok(0.0);
-    };
-    value
-        .as_f64()
-        .filter(|value| value.is_finite() && *value >= 0.0)
+    parse_daily_budget_limits(raw.as_deref())
+}
+
+fn daily_token_usage(c: &Connection, day: &str) -> rusqlite::Result<i64> {
+    let total: Option<i64> = c.query_row(
+        "select case when count(case when tin is null or typeof(tin)<>'integer' or tin<0 or tout is null or typeof(tout)<>'integer' or tout<0 then 1 end)>0 then null else coalesce(sum(tin+tout),0) end from tok where day=?",
+        [day],
+        |row| row.get(0),
+    )?;
+    total
+        .filter(|total| *total >= 0)
         .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+const INVALID_DAILY_COST_SQL: &str = concat!(
+    "state is null or typeof(state)<>'text' or state not in ('reserved','settled','uncertain') ",
+    "or usage_complete is null or typeof(usage_complete)<>'integer' or usage_complete not in (0,1) ",
+    "or (state='settled' and usage_complete<>1) ",
+    "or (state in ('reserved','uncertain') and usage_complete<>0) ",
+    "or typeof(tin)<>'integer' or tin<0 or typeof(tcw)<>'integer' or tcw<0 ",
+    "or typeof(tcr)<>'integer' or tcr<0 or typeof(tout)<>'integer' or tout<0 ",
+    "or (state='reserved' and (tin<>0 or tcw<>0 or tcr<>0 or tout<>0 or usd is not null))"
+);
+
+fn has_unsettled_daily_cost(c: &Connection, day: &str) -> rusqlite::Result<bool> {
+    let malformed_sql =
+        format!("select exists(select 1 from cost where day=? and ({INVALID_DAILY_COST_SQL}))");
+    let malformed: bool = c.query_row(&malformed_sql, [day], |row| row.get(0))?;
+    if malformed {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    c.query_row(
+        "select exists(select 1 from cost where day=? and state in ('reserved','uncertain'))",
+        [day],
+        |row| row.get(0),
+    )
 }
 
 fn repository_daily_budget(c: &Connection, repo: &str) -> rusqlite::Result<f64> {
@@ -997,8 +1104,11 @@ impl Db {
             }
         }
 
+        let unresolved_sql = format!(
+            "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
+        );
         let unresolved: bool = tx.query_row(
-            "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and state in ('reserved','uncertain'))",
+            &unresolved_sql,
             rusqlite::params![receipt.job, receipt.repo, receipt.worker, receipt.model],
             |row| row.get(0),
         )?;
@@ -1006,8 +1116,14 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
 
-        let global_budget = global_daily_budget(&tx)?;
-        if global_budget > 0.0 && cost_total(&tx, None, &receipt.day)? >= global_budget {
+        let limits = global_daily_limits(&tx)?;
+        if limits.token_limit > 0
+            && (has_unsettled_daily_cost(&tx, &receipt.day)?
+                || daily_token_usage(&tx, &receipt.day)? >= limits.token_limit)
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if limits.usd_limit > 0.0 && cost_total(&tx, None, &receipt.day)? >= limits.usd_limit {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if !receipt.repo.is_empty() {
@@ -1051,6 +1167,17 @@ impl Db {
         tokens: [i64; 4],
         usd: Option<f64>,
         complete: bool,
+    ) -> rusqlite::Result<()> {
+        self.finish_provider_usage_after_commit(receipt, tokens, usd, complete, || {})
+    }
+
+    fn finish_provider_usage_after_commit(
+        &self,
+        receipt: &ProviderUsageReceipt,
+        tokens: [i64; 4],
+        usd: Option<f64>,
+        complete: bool,
+        after_commit: impl FnOnce(),
     ) -> rusqlite::Result<()> {
         if tokens.iter().any(|count| *count < 0)
             || usd.is_some_and(|value| !value.is_finite() || value < 0.0)
@@ -1136,16 +1263,22 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
+        after_commit();
         if !provider_usage_row_matches(&c, receipt, state, complete, tokens, usd)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if let Some((expected_input, expected_output, _)) = token_totals {
-            let saved: (i64, i64) = c.query_row(
-                "select tin,tout from tok where day=? and w=?",
-                rusqlite::params![receipt.day, receipt.worker],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+            let retained: bool = c.query_row(
+                "select exists(select 1 from tok where day=? and w=? and typeof(tin)='integer' and tin>=? and typeof(tout)='integer' and tout>=?)",
+                rusqlite::params![
+                    receipt.day,
+                    receipt.worker,
+                    expected_input,
+                    expected_output
+                ],
+                |row| row.get(0),
             )?;
-            if saved != (expected_input, expected_output) {
+            if !retained {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
@@ -1156,6 +1289,16 @@ impl Db {
     pub fn try_usd(&self, r: Option<&str>) -> rusqlite::Result<f64> {
         let c = self.0.lock().unwrap();
         cost_total(&c, r, &day())
+    }
+
+    pub(crate) fn try_daily_budget_limits(&self) -> rusqlite::Result<DailyBudgetLimits> {
+        let c = self.0.lock().unwrap();
+        global_daily_limits(&c)
+    }
+
+    pub(crate) fn try_daily_token_usage(&self, day: &str) -> rusqlite::Result<i64> {
+        let c = self.0.lock().unwrap();
+        daily_token_usage(&c, day)
     }
 
     pub fn all(&self, s: &str, p: P) -> Vec<Value> {
@@ -2118,6 +2261,35 @@ impl Db {
         at: i64,
         healthy: bool,
     ) -> rusqlite::Result<bool> {
+        self.resolve_provider_probe(
+            provider,
+            ticket,
+            at,
+            if healthy {
+                ProviderProbeResolution::Healthy
+            } else {
+                ProviderProbeResolution::Unhealthy
+            },
+        )
+    }
+
+    /// Releases an unobserved probe without changing the prior cooldown.
+    pub fn release_provider_probe(
+        &self,
+        provider: &str,
+        ticket: &str,
+        at: i64,
+    ) -> rusqlite::Result<bool> {
+        self.resolve_provider_probe(provider, ticket, at, ProviderProbeResolution::Released)
+    }
+
+    fn resolve_provider_probe(
+        &self,
+        provider: &str,
+        ticket: &str,
+        at: i64,
+        resolution: ProviderProbeResolution,
+    ) -> rusqlite::Result<bool> {
         let key = format!("provider:cooldown:{provider}");
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2142,37 +2314,42 @@ impl Db {
         if !matches!(value["kind"].as_str(), Some("quota" | "network")) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let retained: bool = if healthy {
-            if tx.execute(
-                "delete from kv where k=?1 and v=?2",
-                rusqlite::params![key, raw],
-            )? != 1
-            {
-                return Err(rusqlite::Error::InvalidQuery);
+        let retained: bool = match resolution {
+            ProviderProbeResolution::Healthy => {
+                if tx.execute(
+                    "delete from kv where k=?1 and v=?2",
+                    rusqlite::params![key, raw],
+                )? != 1
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                tx.query_row(
+                    "select not exists(select 1 from kv where k=?)",
+                    [&key],
+                    |row| row.get(0),
+                )?
             }
-            tx.query_row(
-                "select not exists(select 1 from kv where k=?)",
-                [&key],
-                |row| row.get(0),
-            )?
-        } else {
-            value["until"] = json!(until.max(at.saturating_add(30_000)));
-            let object = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
-            object.remove("probe_ticket");
-            object.remove("probe_until");
-            let encoded = value.to_string();
-            if tx.execute(
-                "update kv set v=?1 where k=?2 and v=?3",
-                rusqlite::params![encoded, key, raw],
-            )? != 1
-            {
-                return Err(rusqlite::Error::InvalidQuery);
+            ProviderProbeResolution::Unhealthy | ProviderProbeResolution::Released => {
+                if matches!(resolution, ProviderProbeResolution::Unhealthy) {
+                    value["until"] = json!(until.max(at.saturating_add(30_000)));
+                }
+                let object = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
+                object.remove("probe_ticket");
+                object.remove("probe_until");
+                let encoded = value.to_string();
+                if tx.execute(
+                    "update kv set v=?1 where k=?2 and v=?3",
+                    rusqlite::params![encoded, key, raw],
+                )? != 1
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                tx.query_row(
+                    "select exists(select 1 from kv where k=?1 and v=?2)",
+                    rusqlite::params![key, encoded],
+                    |row| row.get(0),
+                )?
             }
-            tx.query_row(
-                "select exists(select 1 from kv where k=?1 and v=?2)",
-                rusqlite::params![key, encoded],
-                |row| row.get(0),
-            )?
         };
         if !retained {
             return Err(rusqlite::Error::InvalidQuery);
@@ -5167,6 +5344,108 @@ mod schedule_tests {
 #[cfg(test)]
 mod strict_db_tests {
     use super::*;
+
+    #[test]
+    fn daily_budget_settings_are_strict_and_reject_duplicate_keys() {
+        assert_eq!(
+            parse_daily_budget_limits(None).unwrap(),
+            DailyBudgetLimits {
+                token_limit: 0,
+                usd_limit: 0.0,
+            }
+        );
+        assert_eq!(
+            parse_daily_budget_limits(Some(r#"{"tokday":12,"budday":2.5}"#)).unwrap(),
+            DailyBudgetLimits {
+                token_limit: 12,
+                usd_limit: 2.5,
+            }
+        );
+        assert_eq!(
+            parse_daily_budget_limits(Some(r#"{"tokday":0,"budday":0}"#)).unwrap(),
+            DailyBudgetLimits {
+                token_limit: 0,
+                usd_limit: 0.0,
+            }
+        );
+
+        for raw in [
+            "",
+            "[]",
+            r#"{"tokday":"1"}"#,
+            r#"{"tokday":1.0}"#,
+            r#"{"tokday":-1}"#,
+            r#"{"budday":"1.0"}"#,
+            r#"{"budday":-0.1}"#,
+            r#"{"budday":1e999}"#,
+            r#"{"tokday":1,"tokday":2}"#,
+            r#"{"budday":1,"budday":2}"#,
+        ] {
+            assert!(parse_daily_budget_limits(Some(raw)).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn daily_token_usage_rejects_malformed_rows_and_negative_totals() {
+        let db = Db::mem();
+        let today = "2026-12-04";
+        db.run(
+            "insert into tok(day,w,tin,tout) values(?,?,2,3)",
+            pa![today, "guard"],
+        );
+        assert_eq!(daily_token_usage(&db.0.lock().unwrap(), today).unwrap(), 5);
+
+        for (worker, input, output) in [
+            (
+                "null-input",
+                rusqlite::types::Value::Null,
+                rusqlite::types::Value::Integer(0),
+            ),
+            (
+                "text-output",
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Text("invalid".into()),
+            ),
+            (
+                "negative-input",
+                rusqlite::types::Value::Integer(-1),
+                rusqlite::types::Value::Integer(0),
+            ),
+        ] {
+            db.0.lock()
+                .unwrap()
+                .execute(
+                    "insert into tok(day,w,tin,tout) values(?,?,?,?)",
+                    rusqlite::params![today, worker, input, output],
+                )
+                .unwrap();
+            assert!(daily_token_usage(&db.0.lock().unwrap(), today).is_err());
+            db.run("delete from tok where day=? and w=?", pa![today, worker]);
+            assert_eq!(daily_token_usage(&db.0.lock().unwrap(), today).unwrap(), 5);
+        }
+
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "insert into tok(day,w,tin,tout) values(?,?,?,?)",
+                rusqlite::params![today, "overflow-first", i64::MAX, 0],
+            )
+            .unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "insert into tok(day,w,tin,tout) values(?,?,?,?)",
+                rusqlite::params![today, "overflow-second", 1, 0],
+            )
+            .unwrap();
+        assert!(daily_token_usage(&db.0.lock().unwrap(), today).is_err());
+        db.run(
+            "delete from tok where day=? and w in ('overflow-first','overflow-second')",
+            pa![today],
+        );
+        assert_eq!(daily_token_usage(&db.0.lock().unwrap(), today).unwrap(), 5);
+    }
+
     #[test]
     fn legacy_migration_preserves_permissions_and_is_idempotent() {
         let mut c = Connection::open_in_memory().unwrap();
@@ -5647,7 +5926,7 @@ mod strict_db_tests {
     fn provider_usage_migration_preserves_legacy_cost_rows_and_is_idempotent() {
         let mut c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "create table cost(id integer primary key,t int,day text,job int,repo text,w text,md text,sub int,tin int,tcw int,tcr int,tout int,usd real);
+            "create table cost(id integer primary key,t int,day text,job int,repo text default '',w text,md text,sub int default 0,tin int default 0,tcw int default 0,tcr int default 0,tout int default 0,usd real);
              insert into cost(id,t,day,repo,w,md,sub,tin,tout,usd) values(7,10,'2026-12-03','o/r','guard','anthropic:model',0,2,3,0.25);
              pragma user_version=13;",
         )
@@ -5660,9 +5939,9 @@ mod strict_db_tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, 15);
-        let legacy: (Option<String>, String, i64, i64, f64) = c
+        let legacy: (Option<String>, String, i64, i64, i64, i64, i64, f64) = c
             .query_row(
-                "select attempt,state,usage_complete,tin,usd from cost where id=7",
+                "select attempt,state,usage_complete,tin,tcw,tcr,tout,usd from cost where id=7",
                 [],
                 |row| {
                     Ok((
@@ -5671,11 +5950,14 @@ mod strict_db_tests {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
             .unwrap();
-        assert_eq!(legacy, (None, "settled".into(), 1, 2, 0.25));
+        assert_eq!(legacy, (None, "settled".into(), 1, 2, 0, 0, 3, 0.25));
     }
 
     #[test]
@@ -5836,6 +6118,481 @@ mod strict_db_tests {
             .unwrap(),
             6
         );
+    }
+
+    #[test]
+    fn token_limit_serializes_reservations_and_reopens_only_below_the_boundary() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 2, "budday": 0}));
+
+        let first = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .unwrap();
+        assert!(db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "watcher".into(),
+                "codex:model".into(),
+                false,
+            )
+            .is_err());
+        assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+
+        db.finish_provider_usage(&first, [1, 0, 0, 0], Some(0.0), true)
+            .unwrap();
+        let second = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "watcher".into(),
+                "codex:model".into(),
+                false,
+            )
+            .unwrap();
+        db.finish_provider_usage(&second, [1, 0, 0, 0], Some(0.0), true)
+            .unwrap();
+
+        assert!(db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "fixer".into(),
+                "opencode:model".into(),
+                false,
+            )
+            .is_err());
+        assert_eq!(
+            db.n("select count(*) from cost where state='settled'", pa![]),
+            2
+        );
+        assert_eq!(
+            db.n("select count(*) from cost where state='reserved'", pa![]),
+            0
+        );
+    }
+
+    #[test]
+    fn previous_day_usage_does_not_consume_current_token_budget() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 1, "budday": 0}));
+        let today = day();
+        let yesterday = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d")
+            .unwrap()
+            .pred_opt()
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "insert into tok(day,w,tin,tout) values(?,?,100,0)",
+                rusqlite::params![yesterday, "legacy"],
+            )
+            .unwrap();
+        assert_eq!(db.try_daily_token_usage(&yesterday).unwrap(), 100);
+
+        let receipt = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .unwrap();
+
+        assert!(receipt.day > yesterday);
+        assert_eq!(db.try_daily_token_usage(&receipt.day).unwrap(), 0);
+    }
+
+    #[test]
+    fn valid_legacy_cost_row_does_not_block_token_reservation() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 10, "budday": 0}));
+        let day = day();
+        db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "insert into cost(t,day,repo,w,md,sub,tin,tcw,tcr,tout,usd) values(?,?,?,?,?,0,1,2,3,4,0.25)",
+                rusqlite::params![now(), day, "", "legacy", "anthropic:model"],
+            )
+            .unwrap();
+
+        let receipt = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "watcher".into(),
+                "codex:model".into(),
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            db.n(
+                "select count(*) from cost where attempt=? and state='reserved' and usage_complete=0",
+                pa![receipt.attempt],
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn uncertain_token_limited_receipt_stays_blocking_and_zero_is_unlimited() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 10, "budday": 0}));
+        let uncertain = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .unwrap();
+        db.finish_provider_usage(&uncertain, [1, 0, 0, 0], None, false)
+            .unwrap();
+        assert_eq!(
+            db.n(
+                "select count(*) from cost where state='uncertain' and usage_complete=0 and tin=1 and usd is null",
+                pa![],
+            ),
+            1
+        );
+        assert!(db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "watcher".into(),
+                "codex:model".into(),
+                false,
+            )
+            .is_err());
+
+        db.ks("set", &json!({"tokday": 0, "budday": 0}));
+        let first = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "watcher".into(),
+                "codex:model".into(),
+                false,
+            )
+            .unwrap();
+        let second = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "fixer".into(),
+                "opencode:model".into(),
+                false,
+            )
+            .unwrap();
+        assert_ne!(first.attempt, second.attempt);
+    }
+
+    #[test]
+    fn malformed_token_budget_rejects_reservation_without_a_receipt() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": "1", "budday": 0}));
+        assert!(db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .is_err());
+        assert_eq!(db.n("select count(*) from cost", pa![]), 0);
+    }
+
+    #[test]
+    fn malformed_daily_cost_state_rejects_token_reservation() {
+        for (state, usage_complete, ignore_constraints) in
+            [("settled", 0, false), ("unknown", 0, true)]
+        {
+            let db = Db::mem();
+            db.ks("set", &json!({"tokday": 10, "budday": 0}));
+            let day = day();
+            let connection = db.0.lock().unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=on")
+                    .unwrap();
+            }
+            connection
+                .execute(
+                    "insert into cost(day,repo,w,md,sub,state,usage_complete) values(?,?,?,?,?,?,?)",
+                    rusqlite::params![day, "", "legacy", "anthropic:model", 1, state, usage_complete],
+                )
+                .unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=off")
+                    .unwrap();
+            }
+            drop(connection);
+
+            assert!(db
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model".into(),
+                    false,
+                )
+                .is_err());
+            assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_daily_cost_tokens_reject_limited_reservation() {
+        let day = day();
+        for malformed_tokens in [
+            [
+                rusqlite::types::Value::Integer(-1),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+            ],
+            [
+                rusqlite::types::Value::Null,
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+            ],
+            [
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Text("invalid".into()),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+            ],
+        ] {
+            let db = Db::mem();
+            db.ks("set", &json!({"tokday": 10, "budday": 0}));
+            db.0.lock()
+                .unwrap()
+                .execute(
+                    "insert into cost(day,repo,w,md,sub,state,usage_complete,tin,tcw,tcr,tout) values(?,?,?,?,?,'settled',1,?,?,?,?)",
+                    rusqlite::params![
+                        day,
+                        "",
+                        "legacy",
+                        "anthropic:model",
+                        1,
+                        &malformed_tokens[0],
+                        &malformed_tokens[1],
+                        &malformed_tokens[2],
+                        &malformed_tokens[3]
+                    ],
+                )
+                .unwrap();
+
+            assert!(db
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model".into(),
+                    false,
+                )
+                .is_err());
+            assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_prior_cost_state_blocks_duplicate_reservation_when_unlimited() {
+        for (state, usage_complete, ignore_constraints) in
+            [("unknown", 0, true), ("settled", 0, false)]
+        {
+            let db = Db::mem();
+            db.ks("set", &json!({"tokday": 0, "budday": 0}));
+            let connection = db.0.lock().unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=on")
+                    .unwrap();
+            }
+            connection
+                .execute(
+                    "insert into cost(day,repo,w,md,sub,state,usage_complete) values('2000-01-01',?,?,?,?,?,?)",
+                    rusqlite::params![
+                        "",
+                        "guard",
+                        "anthropic:model",
+                        1,
+                        state,
+                        usage_complete
+                    ],
+                )
+                .unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=off")
+                    .unwrap();
+            }
+            drop(connection);
+
+            assert!(db
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model".into(),
+                    false,
+                )
+                .is_err());
+            assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_prior_cost_token_count_blocks_duplicate_when_unlimited() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 0, "budday": 0}));
+        db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "insert into cost(day,repo,w,md,sub,state,usage_complete,tin,tcw,tcr,tout) values('2000-01-01',?,?,?,1,'settled',1,1,null,0,0)",
+                rusqlite::params!["", "guard", "anthropic:model"],
+            )
+            .unwrap();
+
+        assert!(db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .is_err());
+        assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+    }
+
+    #[test]
+    fn token_limit_reservation_is_serialized_across_database_connections() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-provider-token-budget-{}",
+            hex::encode(rand::random::<[u8; 8]>()),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("office.db");
+        let first = Db::open(&path).unwrap();
+        first.ks("set", &json!({"tokday": 1, "budday": 0}));
+        let second = Db::open(&path).unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(3));
+        let workers = [("guard", first), ("watcher", second)].map(|(worker, db)| {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                db.reserve_provider_usage(
+                    None,
+                    String::new(),
+                    worker.to_string(),
+                    format!("anthropic:{worker}"),
+                    false,
+                )
+            })
+        });
+        gate.wait();
+        let results = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(rusqlite::Error::InvalidQuery)))
+                .count(),
+            1
+        );
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            db.n("select count(*) from cost where state='reserved'", pa![]),
+            1
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_provider_finalization_accepts_later_token_totals() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-provider-token-finalize-{}",
+            hex::encode(rand::random::<[u8; 8]>()),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("office.db");
+        {
+            let first = Db::open(&path).unwrap();
+            first.ks("set", &json!({"tokday": 0, "budday": 0}));
+            let second = Db::open(&path).unwrap();
+            let first_receipt = first
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model-a".into(),
+                    false,
+                )
+                .unwrap();
+            let second_receipt = second
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model-b".into(),
+                    false,
+                )
+                .unwrap();
+
+            first
+                .finish_provider_usage_after_commit(
+                    &first_receipt,
+                    [1, 0, 0, 1],
+                    None,
+                    true,
+                    || {
+                        second
+                            .finish_provider_usage(&second_receipt, [2, 0, 0, 2], None, true)
+                            .unwrap();
+                    },
+                )
+                .unwrap();
+
+            let c = first.0.lock().unwrap();
+            let totals: (i64, i64) = c
+                .query_row(
+                    "select tin,tout from tok where day=? and w='guard'",
+                    [&first_receipt.day],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(totals, (3, 3));
+            let settled: i64 = c
+                .query_row(
+                    "select count(*) from cost where state='settled' and usage_complete=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(settled, 2);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6216,6 +6973,9 @@ mod provider_cooldown_tests {
             assert!(db
                 .finish_provider_probe("codex", &ticket, ready + 1, false)
                 .is_err());
+            assert!(db
+                .release_provider_probe("codex", &ticket, ready + 1)
+                .is_err());
             assert_eq!(db.kg(key), original);
             db.run("drop trigger cooldown_fault", vec![]);
         }
@@ -6247,6 +7007,42 @@ mod provider_cooldown_tests {
             .finish_provider_probe("codex", &ticket, next + 1, true)
             .unwrap());
         assert!(db.kg(key).is_null());
+    }
+
+    #[test]
+    fn release_probe_preserves_cooldown_and_allows_a_new_probe() {
+        let db = Db::mem();
+        let at = 100_000;
+        let key = "provider:cooldown:codex";
+        db.provider_failure("codex", "network", at).unwrap();
+        let original = db.kg(key);
+        let ready = at + 30_000;
+        let ProviderAdmission::Probe(ticket) = db.provider_admission("codex", ready, 1000).unwrap()
+        else {
+            panic!("expected recovery probe");
+        };
+
+        assert!(db
+            .release_provider_probe("codex", &ticket, ready + 1)
+            .unwrap());
+        let released = db.kg(key);
+        for field in ["kind", "at", "count", "until"] {
+            assert_eq!(released[field], original[field], "{field}");
+        }
+        assert!(released["probe_ticket"].is_null());
+        assert!(released["probe_until"].is_null());
+        assert!(!db
+            .release_provider_probe("codex", &ticket, ready + 2)
+            .unwrap());
+
+        let ProviderAdmission::Probe(next_ticket) =
+            db.provider_admission("codex", ready + 2, 1000).unwrap()
+        else {
+            panic!("released probe lease should allow a new probe");
+        };
+        assert!(db
+            .release_provider_probe("codex", &next_ticket, ready + 3)
+            .unwrap());
     }
 
     #[test]

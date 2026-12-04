@@ -1,7 +1,7 @@
 """F06: run real Watcher/Guard calls via isolated fake subscription CLIs."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -108,6 +108,103 @@ def isolated_failure_fixture(root, env, stage):
     return target, stage_env
 
 
+def token_budget_acceptance(binary, root, env, primary, alternate):
+    budget_root, budget_env = isolated_failure_fixture(root, env, "token-budget")
+    settings = json.loads(query(budget_root, "select v from kv where k='set'")[0][0])
+    local_date = datetime.now().astimezone().date()
+    budget_days = [
+        local_date.isoformat(),
+        (local_date + timedelta(days=1)).isoformat(),
+    ]
+    with closing(db_connection(budget_root)) as db, db:
+        db.execute("delete from kv where k in (?,?)",
+                   (f"provider:cooldown:{primary}", f"provider:cooldown:{alternate}"))
+        settings["tokday"] = 1
+        settings["budday"] = 0
+        db.execute("update kv set v=? where k='set'", (json.dumps(settings),))
+        db.executemany(
+            "insert into tok(day,w,tin,tout) values(?,?,1,0)",
+            [(day, "budget-fixture") for day in budget_days],
+        )
+
+    cost_before = query(budget_root, "select count(*) from cost")[0][0]
+
+    def assert_paused_without_effects(stage, diagnostic):
+        run_stage(
+            binary,
+            budget_root,
+            budget_env,
+            stage,
+            lambda: any(
+                diagnostic in row[0]
+                for row in query(budget_root, "select m from ev where w='scout'")
+            ) or bool(list(budget_root.glob(f"{stage}-call-*"))),
+        )
+        assert pending(budget_root)
+        assert any(
+            diagnostic in row[0]
+            for row in query(budget_root, "select m from ev where w='scout'")
+        )
+        assert not list(budget_root.glob(f"{stage}-call-*"))
+        assert query(budget_root, "select count(*) from cost") == [(cost_before,)]
+        assert query(budget_root, "select count(*) from jobs") == [(0,)]
+        assert query(budget_root, "select count(*) from cm") == [(0,)]
+        assert query(budget_root, "select count(*) from watcher_outbox") == [(0,)]
+        assert query(budget_root, "select analysis_ticket from watcher_retry") == [(None,)]
+        assert not list(budget_root.glob(f"{stage}-post-*"))
+
+    assert_paused_without_effects("token-budget-exhausted", "daily token limit reached")
+    settings["tokday"] = "1"
+    with closing(db_connection(budget_root)) as db, db:
+        db.execute("update kv set v=? where k='set'", (json.dumps(settings),))
+    assert_paused_without_effects(
+        "token-budget-malformed", "budget configuration invalid"
+    )
+
+    settings["tokday"] = 64
+    with closing(db_connection(budget_root)) as db, db:
+        db.execute("update kv set v=? where k='set'", (json.dumps(settings),))
+    run_stage(
+        binary,
+        budget_root,
+        budget_env,
+        "token-budget-repaired",
+        lambda: query(budget_root, "select state from watcher_inbox") == [("done",)],
+    )
+    calls = list(budget_root.glob("token-budget-repaired-call-*"))
+    assert len(calls) == 2, calls
+    assert query(
+        budget_root,
+        "select w,state,usage_complete from cost order by id",
+    ) == [("guard", "settled", 1), ("watcher", "settled", 1)]
+    assert query(
+        budget_root,
+        "select w,tin+tcw+tcr+tout from cost order by id",
+    ) == [("guard", 15), ("watcher", 15)]
+    repaired_settings = json.loads(
+        query(budget_root, "select v from kv where k='set'")[0][0]
+    )
+    assert repaired_settings["tokday"] == 64
+    seeded_days = query(
+        budget_root,
+        "select day,tin+tout from tok where w='budget-fixture' order by day",
+    )
+    assert seeded_days == [(day, 1) for day in sorted(budget_days)], seeded_days
+    usage_by_day = query(
+        budget_root,
+        "select day,sum(tin+tout) from tok "
+        "where w in ('budget-fixture','guard','watcher') group by day order by day",
+    )
+    daily_totals = [total for _, total in usage_by_day]
+    assert len(usage_by_day) == 2, usage_by_day
+    assert sum(daily_totals) == 32, usage_by_day
+    assert all(0 < total <= 64 for total in daily_totals), usage_by_day
+    print(
+        f"F04 token budget: exhausted and malformed settings blocked dispatch; repaired settings recovered {primary}",
+        flush=True,
+    )
+
+
 def scenario(source_binary, primary, alternate, free_first=False):
     with acceptance_directory(prefix="apollo-provider-") as directory:
         root = Path(directory)
@@ -168,6 +265,8 @@ def scenario(source_binary, primary, alternate, free_first=False):
             db.execute("update kv set v=? where k='set'", (json.dumps(settings),))
             db.execute("insert into kv(k,v) values(?,?)", (f"provider:cooldown:{alternate}", cooldown))
         no_dispatch("both-blocked")
+        if not free_first:
+            token_budget_acceptance(binary, root, env, primary, alternate)
         if free_first:
             assert event(root, "free-first attempts exhausted")
             assert query(root, "select count(*) from kv where k like 'adaptive:support:%'") == [(0,)]

@@ -506,26 +506,35 @@ pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
             )))
         }
     };
+    let mut dispatched = false;
     let result = match provider {
-        "cc" => cc(a, o).await,
-        "codex" => codex(a, o).await,
-        _ => api(a, o).await,
+        "cc" => cc(a, o, &mut dispatched).await,
+        "codex" => codex(a, o, &mut dispatched).await,
+        _ => api(a, o, &mut dispatched).await,
     };
     // Only actual provider-call failures update cooldowns. A preflight refusal
     // must never extend the deadline on every retry.
-    let kind = match &result {
-        Err(X::Lim(_)) => Some("quota"),
-        Err(X::Net(_)) => Some("network"),
-        _ => None,
+    let kind = if dispatched {
+        match &result {
+            Err(X::Lim(_)) => Some("quota"),
+            Err(X::Net(_)) => Some("network"),
+            _ => None,
+        }
+    } else {
+        None
     };
     if let Some(kind) = kind {
         if let Err(error) = a.record_provider_failure(provider, kind, crate::db::now()) {
             eprintln!("provider cooldown persistence failed: {error}");
         }
     } else if let Some(ticket) = probe {
-        if let Err(error) =
-            a.db.finish_provider_probe(provider, &ticket, crate::db::now(), result.is_ok())
-        {
+        let at = crate::db::now();
+        let resolution = if dispatched {
+            a.db.finish_provider_probe(provider, &ticket, at, result.is_ok())
+        } else {
+            a.db.release_provider_probe(provider, &ticket, at)
+        };
+        if let Err(error) = resolution {
             eprintln!("provider recovery persistence failed: {error}");
         }
     }
@@ -606,13 +615,10 @@ fn claude_result(
     Ok((txt, js))
 }
 
-async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
+async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let e0 = a.dd.join("empty");
-    let _ = std::fs::create_dir_all(&e0);
     let rd = a.dd.join("run");
-    let _ = std::fs::create_dir_all(&rd);
     let sf = rd.join(format!("sys-{}.md", hex::encode(rand::random::<[u8; 8]>())));
-    let _ = std::fs::write(&sf, &o.sys);
     let sfs = sf.display().to_string();
     let md = crate::prov::parse(&o.md).1;
     let mut av: Vec<String> = vec![
@@ -641,23 +647,6 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
     av.extend(["--effort".into(), "low".into()]);
     let mut tk = String::new();
     let mut mf = None;
-    if let Some(rn) = &o.rn {
-        let (t, tf) = reg(a, rn);
-        tk = t;
-        let f = a.dd.join("run").join(format!("{tk}.json"));
-        let _ = std::fs::write(&f, json!({"mcpServers": {"office": {"type": "stdio", "command": a.me.display().to_string(), "args": ["mcp", a.port.to_string(), format!("@{}", tf.display())]}}}).to_string());
-        av.extend([
-            "--mcp-config".into(),
-            f.display().to_string(),
-            "--tools".into(),
-            "".into(),
-            "--allowedTools".into(),
-            "mcp__office".into(),
-        ]);
-        mf = Some((f, tf));
-    } else {
-        av.extend(["--tools".into(), "".into()]);
-    }
     a.st(o.w, "work", o.job, "");
     let txt = Mutex::new(String::new());
     let err = Mutex::new(String::new());
@@ -743,15 +732,30 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
     match cctok(a).await {
         Ok(Some(t)) => env.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), t)),
         Ok(None) => {}
-        Err(e) => {
-            if !tk.is_empty() {
-                a.runs.lock().unwrap().remove(&tk);
-            }
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     }
     let receipt = reserve_cost(a, &o)?;
-    let r = run(
+    let _ = std::fs::create_dir_all(&e0);
+    let _ = std::fs::create_dir_all(&rd);
+    let _ = std::fs::write(&sf, &o.sys);
+    if let Some(rn) = &o.rn {
+        let (t, tf) = reg(a, rn);
+        tk = t;
+        let f = a.dd.join("run").join(format!("{tk}.json"));
+        let _ = std::fs::write(&f, json!({"mcpServers": {"office": {"type": "stdio", "command": a.me.display().to_string(), "args": ["mcp", a.port.to_string(), format!("@{}", tf.display())]}}}).to_string());
+        av.extend([
+            "--mcp-config".into(),
+            f.display().to_string(),
+            "--tools".into(),
+            "".into(),
+            "--allowedTools".into(),
+            "mcp__office".into(),
+        ]);
+        mf = Some((f, tf));
+    } else {
+        av.extend(["--tools".into(), "".into()]);
+    }
+    let (r, spawned) = crate::sh::run_with_spawn(
         &tool("claude"),
         &av,
         Rq {
@@ -767,6 +771,7 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
         },
     )
     .await;
+    *dispatched = spawned;
     if !tk.is_empty() {
         a.runs.lock().unwrap().remove(&tk);
     }
@@ -784,12 +789,16 @@ async fn cc(a: &Ax, o: Ask) -> R<(String, Value)> {
         crate::sh::last(&r.e, 500)
     );
     let result = claude_result(txt, &er, terminal.into_inner().unwrap(), r.c);
-    if !usage.complete {
-        if let Err(error) = &result {
-            record_provider_failure_after_uncertain_usage(a, "cc", error);
+    if spawned {
+        if !usage.complete {
+            if let Err(error) = &result {
+                record_provider_failure_after_uncertain_usage(a, "cc", error);
+            }
         }
+        record_cost(a, &receipt, usage, reported_usd)?;
+    } else {
+        record_cost(a, &receipt, observed_usage(Some([0; 4])), None)?;
     }
-    record_cost(a, &receipt, usage, reported_usd)?;
     result
 }
 
@@ -821,12 +830,11 @@ fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> 
     Ok((txt, js))
 }
 
-async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
+async fn codex(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let md = crate::prov::parse(&o.md).1;
     let rd =
         a.dd.join("run")
             .join(format!("cx-{}", hex::encode(rand::random::<[u8; 8]>())));
-    let _ = std::fs::create_dir_all(&rd);
     let mut av: Vec<String> = [
         "exec",
         "--json",
@@ -865,37 +873,12 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
     let lf = rd.join("last.txt");
     av.extend(["-o".into(), lf.display().to_string()]);
     let mut tk = String::new();
-    if let Some(rn) = &o.rn {
-        let (t, tf) = reg(a, rn);
-        tk = t;
-        av.extend([
-            "-c".into(),
-            format!(
-                "mcp_servers.office.command={}",
-                json!(a.me.display().to_string())
-            ),
-        ]);
-        av.extend([
-            "-c".into(),
-            format!(
-                "mcp_servers.office.args={}",
-                json!(["mcp", a.port.to_string(), format!("@{}", tf.display())])
-            ),
-        ]);
-        for c in [
-            "mcp_servers.office.tool_timeout_sec=3600",
-            "mcp_servers.office.default_tools_approval_mode=\"approve\"",
-        ] {
-            av.extend(["-c".into(), c.into()]);
-        }
-    }
     if !md.is_empty() {
         av.extend(["-m".into(), md]);
     }
     if let Some(e) = o.ef {
         av.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]);
     }
-    av.push("-".into());
     a.st(o.w, "work", o.job, "");
     let txt = Mutex::new(String::new());
     let err = Mutex::new(String::new());
@@ -951,7 +934,33 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
         }
     };
     let receipt = reserve_cost(a, &o)?;
-    let r = run(
+    let _ = std::fs::create_dir_all(&rd);
+    if let Some(rn) = &o.rn {
+        let (t, tf) = reg(a, rn);
+        tk = t;
+        av.extend([
+            "-c".into(),
+            format!(
+                "mcp_servers.office.command={}",
+                json!(a.me.display().to_string())
+            ),
+        ]);
+        av.extend([
+            "-c".into(),
+            format!(
+                "mcp_servers.office.args={}",
+                json!(["mcp", a.port.to_string(), format!("@{}", tf.display())])
+            ),
+        ]);
+        for c in [
+            "mcp_servers.office.tool_timeout_sec=3600",
+            "mcp_servers.office.default_tools_approval_mode=\"approve\"",
+        ] {
+            av.extend(["-c".into(), c.into()]);
+        }
+    }
+    av.push("-".into());
+    let (r, spawned) = crate::sh::run_with_spawn(
         &tool("codex"),
         &av,
         Rq {
@@ -964,6 +973,7 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
         },
     )
     .await;
+    *dispatched = spawned;
     if !tk.is_empty() {
         a.runs.lock().unwrap().remove(&tk);
     }
@@ -979,16 +989,27 @@ async fn codex(a: &Ax, o: Ask) -> R<(String, Value)> {
         crate::sh::last(&r.e, 500)
     );
     let result = codex_result(txt, &er, terminal.into_inner().unwrap(), r.c);
-    if !usage.complete {
-        if let Err(error) = &result {
-            record_provider_failure_after_uncertain_usage(a, "codex", error);
+    if spawned {
+        if !usage.complete {
+            if let Err(error) = &result {
+                record_provider_failure_after_uncertain_usage(a, "codex", error);
+            }
         }
+        record_cost(a, &receipt, usage, None)?;
+    } else {
+        record_cost(a, &receipt, observed_usage(Some([0; 4])), None)?;
     }
-    record_cost(a, &receipt, usage, None)?;
     result
 }
 
-async fn post(a: &Ax, u: &str, h: &[(&'static str, String)], b: &Value, t: Duration) -> R<Value> {
+async fn post(
+    a: &Ax,
+    u: &str,
+    h: &[(&'static str, String)],
+    b: &Value,
+    t: Duration,
+    dispatched: &mut bool,
+) -> R<Value> {
     #[cfg(unix)]
     let bridge_client = if u == "unix://apollo-opencode/chat/completions" {
         // A private local socket avoids exposing an inference server over TCP.
@@ -1027,6 +1048,7 @@ async fn post(a: &Ax, u: &str, h: &[(&'static str, String)], b: &Value, t: Durat
             q = q.header(*k, v);
         }
     }
+    *dispatched = true;
     let r = q.send().await.map_err(|e| {
         if e.is_timeout() {
             X::E(format!("request timed out after {} s", t.as_secs()))
@@ -1071,7 +1093,12 @@ struct AccountedPost<'a> {
     timeout: Duration,
 }
 
-async fn post_accounted(a: &Ax, request: &Ask, post_request: AccountedPost<'_>) -> R<Value> {
+async fn post_accounted(
+    a: &Ax,
+    request: &Ask,
+    post_request: AccountedPost<'_>,
+    dispatched: &mut bool,
+) -> R<Value> {
     let receipt = reserve_cost(a, request)?;
     match post(
         a,
@@ -1079,6 +1106,7 @@ async fn post_accounted(a: &Ax, request: &Ask, post_request: AccountedPost<'_>) 
         post_request.headers,
         post_request.body,
         post_request.timeout,
+        dispatched,
     )
     .await
     {
@@ -1136,7 +1164,7 @@ fn compact_tool_history(messages: &mut [Value]) {
     }
 }
 
-async fn api(a: &Ax, o: Ask) -> R<(String, Value)> {
+async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let (id, md) = crate::prov::parse(&o.md);
     let fmt = crate::prov::pv(id).map(|p| p.fmt).unwrap_or("openai");
     let h = crate::prov::hdr(a, id).map_err(X::E)?;
@@ -1237,6 +1265,7 @@ async fn api(a: &Ax, o: Ask) -> R<(String, Value)> {
                         body: &b,
                         timeout: left(),
                     },
+                    dispatched,
                 )
                 .await?;
                 let ct = r["content"].as_array().cloned().unwrap_or_default();
@@ -1310,6 +1339,7 @@ async fn api(a: &Ax, o: Ask) -> R<(String, Value)> {
                         body: &b,
                         timeout: left(),
                     },
+                    dispatched,
                 )
                 .await?;
                 let m = if ol { r["message"].clone() } else { r["choices"][0]["message"].clone() };
@@ -1581,6 +1611,200 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         ask1(&app, request).await.unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 3);
         assert!(!app.codex_background_occupied());
+        temp_dir.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_budget_race_releases_unobserved_probe_but_post_dispatch_defer_extends_cooldown()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _cli_lock = CLI_TEST_LOCK.lock().await;
+        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
+        let directory = std::env::temp_dir().join(format!(
+            "apollo-token-probe-race-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let temp_dir = crate::test_support::TempDirGuard::new(directory.clone());
+        let executable = directory.join("codex");
+        let marker = directory.join("provider-calls");
+        std::fs::write(
+            &executable,
+            r##"#!/bin/sh
+set -eu
+printf 'called\n' >> "$APOLLO_CODEX_ADMISSION_MARKER"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"ok\":true}"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _codex_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", executable.as_os_str());
+        let _marker_env = crate::test_support::EnvVarGuard::set(
+            "APOLLO_CODEX_ADMISSION_MARKER",
+            marker.as_os_str(),
+        );
+
+        let db = crate::db::Db::mem();
+        db.ks(
+            "set",
+            &json!({"tokday":20,"budday":0,"codex_hunt_reserve_percent":0}),
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            directory.clone(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = crate::db::now();
+        *app.codex_usage.lock().unwrap() = json!({
+            "status":"ok",
+            "updated_at":at,
+            "five_hour":{"remaining":60.0,"resets_at":at/1000+3600}
+        });
+        let key = "provider:cooldown:codex";
+        let cooldown = json!({
+            "kind":"network",
+            "at":at-120_000,
+            "count":1,
+            "until":at-60_000,
+            "fixture_metadata":"preserve"
+        });
+        app.db.ks(key, &cooldown);
+        let blocker = app
+            .db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:fixture".into(),
+                false,
+            )
+            .unwrap();
+        let request = Ask::new(
+            "watcher",
+            "codex:".into(),
+            "fixture".into(),
+            "fixture".into(),
+        );
+
+        assert!(owner_admission(&app, None, None).is_ok());
+        assert!(matches!(
+            ask1(&app, request.clone()).await,
+            Err(X::Defer(reason)) if reason.contains("provider usage ledger unavailable")
+        ));
+        assert!(!marker.exists(), "reservation refusal must precede the CLI");
+        assert_eq!(app.db.kg(key), cooldown);
+        let leaked_provider_temp = match std::fs::read_dir(directory.join("run")) {
+            Ok(mut entries) => entries.any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cx-")
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("could not inspect provider temp directory: {error}"),
+        };
+        assert!(
+            !leaked_provider_temp,
+            "reservation refusal must not leave Codex scratch files"
+        );
+        assert_eq!(
+            app.db
+                .try_n("select count(*) from cost where state='reserved'", vec![])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            app.db
+                .try_n("select count(*) from cost where w='watcher'", vec![])
+                .unwrap(),
+            0
+        );
+
+        app.db
+            .finish_provider_usage(&blocker, [1, 0, 0, 0], None, true)
+            .unwrap();
+        let (_, output) = ask1(&app, request.clone()).await.unwrap();
+        assert_eq!(output["ok"], true);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        assert!(app.db.kg(key).is_null());
+
+        app.db.ks(
+            "set",
+            &json!({"tokday":100,"budday":0,"codex_hunt_reserve_percent":0}),
+        );
+        app.db.ks(key, &cooldown);
+        let missing_executable = directory.join("missing-codex");
+        {
+            let _missing_codex_env = crate::test_support::EnvVarGuard::set(
+                "APOLLO_OFFICE_CODEX",
+                missing_executable.as_os_str(),
+            );
+            assert!(matches!(ask1(&app, request.clone()).await, Err(X::E(_))));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        assert_eq!(app.db.kg(key), cooldown);
+        assert_eq!(
+            app.db
+                .try_n("select count(*) from cost where state='reserved'", vec![])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            app.db
+                .try_n("select count(*) from cost where w='watcher' and state='settled' and usage_complete=1 and tin=0 and tcw=0 and tcr=0 and tout=0", vec![])
+                .unwrap(),
+            1
+        );
+        let leaked_codex_temp = match std::fs::read_dir(directory.join("run")) {
+            Ok(mut entries) => entries.any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cx-")
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("could not inspect provider temp directory: {error}"),
+        };
+        assert!(
+            !leaked_codex_temp,
+            "failed spawn must not leave Codex scratch files"
+        );
+
+        let post_dispatch_probe_at = crate::db::now();
+        app.db.ks(key, &cooldown);
+        assert_ne!(
+            app.db.run(
+                "create trigger ignore_provider_finalization before update on cost when old.state='reserved' begin select raise(ignore); end",
+                vec![],
+            ),
+            -1
+        );
+        assert!(matches!(
+            ask1(&app, request).await,
+            Err(X::Defer(reason)) if reason.contains("provider usage ledger unavailable")
+        ));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 2);
+        let post_dispatch_cooldown = app.db.kg(key);
+        assert!(
+            post_dispatch_cooldown["until"].as_i64().unwrap() > post_dispatch_probe_at + 20_000
+        );
+        assert!(post_dispatch_cooldown["probe_ticket"].is_null());
+        assert_eq!(
+            app.db
+                .try_n("select count(*) from cost where state='reserved'", vec![])
+                .unwrap(),
+            1
+        );
+        app.db
+            .run("drop trigger ignore_provider_finalization", vec![]);
         temp_dir.cleanup().unwrap();
     }
 
