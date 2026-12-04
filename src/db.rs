@@ -149,7 +149,7 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 pub(crate) type CiMarkerRow = (String, String, String);
 
@@ -359,6 +359,55 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
                where name='jobs';",
         )?;
     }
+    // Keep an approved Vet decision separate from the public job payload. If
+    // the final state transition cannot commit, the daemon can resume the
+    // stored decision without spending another provider attempt.
+    tx.execute_batch(
+        "create table if not exists vet_ready_intents(
+           job integer primary key references jobs(id) on delete cascade,
+           repo text not null check(length(trim(repo))>0),
+           kind text not null check(kind='fix'),
+           num integer not null check(typeof(num)='integer' and num>=0),
+           pr integer check(pr is null or (typeof(pr)='integer' and pr>0)),
+           source_title text not null,
+           source_url text not null,
+           source_why text not null,
+           source_d text not null check(json_valid(source_d) and json_type(source_d)='object'),
+           source_prio real not null check(typeof(source_prio) in ('integer','real')),
+           source_t0 integer not null check(typeof(source_t0)='integer'),
+           source_t1 integer not null check(typeof(source_t1)='integer'),
+           title text not null check(length(trim(title))>0),
+           why text not null,
+           data text not null check(json_valid(data) and json_type(data)='object'),
+           prio real not null check(typeof(prio) in ('integer','real')),
+           flow_target text not null check(length(trim(flow_target))>0),
+           message text not null check(length(trim(message))>0),
+           created_at integer not null check(typeof(created_at)='integer')
+         );",
+    )?;
+    tx.execute_batch(
+        "create table if not exists vet_ready_intent_quarantine(
+           id integer primary key,
+           job integer not null check(typeof(job)='integer' and job>0),
+           reason text not null check(length(trim(reason))>0),
+           payload text not null check(json_valid(payload) and json_type(payload)='object'),
+           record_key text not null check(json_valid(record_key) and json_type(record_key)='array'),
+           quarantined_at integer not null check(typeof(quarantined_at)='integer')
+         );
+         create index if not exists vet_ready_intent_quarantine_job
+           on vet_ready_intent_quarantine(job,id);",
+    )?;
+    tx.execute_batch(
+        "create trigger if not exists vet_ready_intent_status_cleanup
+           after update of st on jobs when new.st<>'vet'
+           begin delete from vet_ready_intents where job=new.id; end;
+         create trigger if not exists vet_ready_intent_job_cleanup
+           after delete on jobs
+           begin
+             delete from vet_ready_intents where job=old.id;
+             delete from vet_ready_intent_quarantine where job=old.id;
+           end;",
+    )?;
     // A terminal/deleted tracked PR cannot retain executable review receipts.
     // Keep identifiers for audit; never write comment acknowledgements here.
     tx.execute_batch("
@@ -2199,6 +2248,68 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) fn try_update_agent_hold(&self, worker: &str, on: bool) -> rusqlite::Result<()> {
+        if !crate::app::WS.contains(&worker) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row("select v from kv where k='hold'", [], |row| row.get(0))
+            .optional()?;
+        let mut holds = match raw {
+            Some(raw) => {
+                let value: Value = serde_json::from_str(&raw).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                if !crate::app::valid_agent_hold_settings(&value) {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                value
+            }
+            None => json!({}),
+        };
+        holds[worker] = json!(on);
+        let value = holds.to_string();
+        let changed = tx.execute(
+            "insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
+            [value.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let stored: String =
+            tx.query_row("select v from kv where k='hold'", [], |row| row.get(0))?;
+        if stored != value {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
+    pub(crate) fn try_reset_control_settings(&self) -> rusqlite::Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("delete from kv where k in ('set','hold','man')", [])?;
+        let remaining: i64 = tx.query_row(
+            "select count(*) from kv where k in ('set','hold','man')",
+            [],
+            |row| row.get(0),
+        )?;
+        if remaining != 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
     pub fn ks(&self, k: &str, v: &Value) {
         self.run(
             "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
@@ -3779,8 +3890,14 @@ impl Db {
             .filter(|v| !v.trim().is_empty())
             .ok_or(rusqlite::Error::InvalidQuery)?;
         let t = now();
-        let encoded =
-            json!({"title":title,"body":body,"after":number,"source_comments":ids}).to_string();
+        let encoded = json!({
+            "title": title,
+            "body": body,
+            "after": number,
+            "source_comments": ids,
+            "ext": {"src": format!("merged PR {repo} comments")}
+        })
+        .to_string();
         if tx.execute("insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1) values(?,0,'fix',?,?,'vet',?,?,-1.0,?,?)",
             rusqlite::params![repo,title,url,why,encoded,t,t])? != 1 {
             return Err(rusqlite::Error::InvalidQuery);
@@ -3955,7 +4072,66 @@ impl Job {
         self.d["hunt"].is_object()
     }
     pub fn ext(&self) -> bool {
-        self.d["ext"].is_object()
+        self.d["ext"].is_object() || self.legacy_merged_report()
+    }
+    pub fn ext_source(&self) -> String {
+        self.d["ext"]["src"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.legacy_merged_report()
+                    .then(|| format!("merged PR {} comments", self.repo))
+            })
+            .unwrap_or_else(|| "an external tool".into())
+    }
+    pub fn valid_external_report(&self) -> bool {
+        if self.num != 0 || self.pr.is_some() || self.repo.trim().is_empty() {
+            return false;
+        }
+        let Some(data) = self.d.as_object() else {
+            return false;
+        };
+        if data.contains_key("hunt") {
+            return false;
+        }
+        let has_merged_markers = data.contains_key("after") || data.contains_key("source_comments");
+        let merged_source = format!("merged PR {} comments", self.repo);
+        if data.contains_key("ext") {
+            self.d["ext"].is_object()
+                && self.d["title"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && self.d["body"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && self.d["ext"]["src"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && (!has_merged_markers
+                    || (self.legacy_merged_report()
+                        && self.d["ext"]["src"].as_str() == Some(merged_source.as_str())))
+        } else {
+            has_merged_markers && self.legacy_merged_report()
+        }
+    }
+    pub fn legacy_merged_report(&self) -> bool {
+        self.num == 0
+            && self.d["after"].as_i64().is_some_and(|number| number > 0)
+            && self.d["source_comments"].as_array().is_some_and(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(|id| {
+                        id.as_str()
+                            .is_some_and(|value| !value.trim().is_empty() && value.len() <= 128)
+                    })
+            })
+            && self.d["title"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && self.d["body"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
     }
     pub fn feat(&self) -> bool {
         self.d["feat"].as_bool().unwrap_or(false)
@@ -3977,7 +4153,7 @@ impl Job {
         if self.hunt() {
             "Bug found by our own testing (there is no GitHub issue; do not reference one)".into()
         } else if self.ext() {
-            format!("Bug report sent to us directly from {} (there is no GitHub issue; do not reference one)", self.d["ext"]["src"].as_str().unwrap_or("an external tool"))
+            format!("Bug report sent to us directly from {} (there is no GitHub issue; do not reference one)", self.ext_source())
         } else if self.opt() {
             format!(
                 "Behaviour-preserving optimization request, issue #{}",
@@ -5483,7 +5659,7 @@ mod strict_db_tests {
         let version: i64 = c
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let legacy: (Option<String>, String, i64, i64, f64) = c
             .query_row(
                 "select attempt,state,usage_complete,tin,usd from cost where id=7",
@@ -5500,6 +5676,101 @@ mod strict_db_tests {
             )
             .unwrap();
         assert_eq!(legacy, (None, "settled".into(), 1, 2, 0.25));
+    }
+
+    #[test]
+    fn vet_ready_intent_migration_from_v14_is_versioned_idempotent() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c.execute_batch(
+            "insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1)
+               values(1,'o/r',1,'fix','Issue','url','vet','','{}',0,1,1);
+             drop trigger vet_ready_intent_status_cleanup;
+             drop trigger vet_ready_intent_job_cleanup;
+             drop index vet_ready_intent_quarantine_job;
+             drop table vet_ready_intent_quarantine;
+             drop table vet_ready_intents;
+             pragma user_version=14;",
+        )
+        .unwrap();
+
+        init(&mut c).unwrap();
+        init(&mut c).unwrap();
+
+        let version: i64 = c
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 15);
+        let table_count: i64 = c
+            .query_row(
+                "select count(*) from sqlite_master where type='table' and name='vet_ready_intents'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 1);
+        let quarantine_table_count: i64 = c
+            .query_row(
+                "select count(*) from sqlite_master where type='table' and name='vet_ready_intent_quarantine'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(quarantine_table_count, 1);
+        let preserved_job: String = c
+            .query_row("select title from jobs where id=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(preserved_job, "Issue");
+        let malformed = c.execute(
+            "insert into vet_ready_intents(
+               job,repo,kind,num,source_title,source_url,source_why,source_d,
+               source_prio,source_t0,source_t1,title,why,data,prio,flow_target,message,created_at
+             ) values(1,'o/r','fix',1,'Issue','url','','{}',0,1,1,'Issue','ok','[]',0,'o/r','approved',1)",
+            [],
+        );
+        assert!(malformed.is_err());
+        assert_eq!(
+            c.query_row("select count(*) from vet_ready_intents", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        c.execute(
+            "insert into vet_ready_intents(
+               job,repo,kind,num,source_title,source_url,source_why,source_d,
+               source_prio,source_t0,source_t1,title,why,data,prio,flow_target,message,created_at
+             ) values(1,'o/r','fix',1,'Issue','url','','{}',0,1,1,'Issue','ok','{}',0,'o/r','approved',1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "insert into vet_ready_intent_quarantine(job,reason,payload,record_key,quarantined_at)
+             values(1,'fixture','{}','[]',1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            c.query_row("select count(*) from vet_ready_intents", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        c.execute("delete from jobs where id=1", []).unwrap();
+        assert_eq!(
+            c.query_row("select count(*) from vet_ready_intents", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            c.query_row(
+                "select count(*) from vet_ready_intent_quarantine",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]

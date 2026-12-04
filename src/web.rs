@@ -24,6 +24,8 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from watcher_retry;
          delete from watcher_outbox;
          delete from github_issues;
+         delete from vet_ready_intent_quarantine;
+         delete from vet_ready_intents;
          delete from jobs;
          delete from ev;
          delete from prs;
@@ -41,6 +43,44 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from kv;
          insert into kv(k,v) values('man','true');",
     )?;
+    let rows_remain: bool = tx.query_row(
+        "select exists(
+           select 1 from job_dependencies
+           union all select 1 from job_schedule
+           union all select 1 from watcher_inbox
+           union all select 1 from watcher_retry
+           union all select 1 from watcher_outbox
+           union all select 1 from github_issues
+           union all select 1 from vet_ready_intent_quarantine
+           union all select 1 from vet_ready_intents
+           union all select 1 from jobs
+           union all select 1 from ev
+           union all select 1 from prs
+           union all select 1 from cost
+           union all select 1 from fix_attempts
+           union all select 1 from coderabbit_requests
+           union all select 1 from coderabbit_findings
+           union all select 1 from coderabbit_cycles
+           union all select 1 from tok
+           union all select 1 from seen
+           union all select 1 from cm
+           union all select 1 from rp
+           union all select 1 from hs
+           union all select 1 from lnk
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let kv_rows: Vec<(String, String)> = {
+        let mut statement = tx.prepare("select k,v from kv order by k")?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    if rows_remain || kv_rows != [("man".to_string(), "true".to_string())] {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -51,15 +91,149 @@ fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
+        "create temp table history_cleanup_jobs as
+           select id from jobs where st in ('done','drop') and not exists(
+             select 1 from job_dependencies dep join jobs dependent on dependent.id=dep.job
+             where dep.prerequisite=jobs.id and (dependent.st is null or dependent.st not in ('done','drop')));
+         create temp table history_cleanup_schedules as
+           select s.job from job_schedule s
+           where not exists(select 1 from jobs j where j.id=s.job)
+             or s.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_dependencies as
+           select dep.job,dep.prerequisite from job_dependencies dep
+           where not exists(select 1 from jobs j where j.id=dep.job)
+             or dep.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_quarantine as
+           select q.id from vet_ready_intent_quarantine q
+           where not exists(select 1 from jobs j where j.id=q.job)
+             or q.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_vet_intents as
+           select i.job from vet_ready_intents i
+           where not exists(select 1 from jobs j where j.id=i.job and j.st='vet');
+         create temp table history_cleanup_attempts as
+           select f.id from fix_attempts f
+           where not exists(select 1 from jobs j where j.id=f.job)
+             or f.job in (select id from history_cleanup_jobs);
+         create temp table history_cleanup_exposures as
+           select k.rowid as rowid,k.k from kv k where k.k glob 'lesson_exposure:*' and (
+             not exists(
+               select 1 from fix_attempts f
+               where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started))
+             or exists(
+               select 1 from fix_attempts f join history_cleanup_jobs j on j.id=f.job
+               where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started))
+             or exists(
+               select 1 from fix_attempts f join history_cleanup_attempts t on t.id=f.id
+               where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started)));
+         create temp table history_cleanup_events as
+           select e.id from ev e where e.j is null
+             or not exists(select 1 from jobs j where j.id=e.j)
+             or e.j in (select id from history_cleanup_jobs);",
+    )?;
+    tx.execute_batch(
+        "create temp table history_cleanup_counts as
+         select
+           (select count(*) from jobs) as jobs,
+           (select count(*) from job_schedule) as schedules,
+           (select count(*) from job_dependencies) as dependencies,
+           (select count(*) from vet_ready_intent_quarantine) as quarantine,
+           (select count(*) from vet_ready_intents) as vet_intents,
+           (select count(*) from fix_attempts) as attempts,
+           (select count(*) from kv) as kv_rows,
+           (select count(*) from ev) as events;",
+    )?;
+    tx.execute_batch(
         "delete from jobs where st in ('done','drop') and not exists(
            select 1 from job_dependencies dep join jobs dependent on dependent.id=dep.job
-           where dep.prerequisite=jobs.id and dependent.st not in ('done','drop'));
+           where dep.prerequisite=jobs.id and (dependent.st is null or dependent.st not in ('done','drop')));
          delete from job_schedule where job not in (select id from jobs);
          delete from job_dependencies where job not in (select id from jobs);
+         delete from vet_ready_intent_quarantine where job not in (select id from jobs);
+         delete from vet_ready_intents where job not in (select id from jobs where st='vet');
          delete from fix_attempts where job not in (select id from jobs);
          delete from kv where k glob 'lesson_exposure:*' and not exists(
            select 1 from fix_attempts f where kv.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started));
          delete from ev where j is null or j not in (select id from jobs);",
+    )?;
+    let cleanup_targets_remain: bool = tx.query_row(
+        "select exists(
+           select 1 from jobs j
+           where j.st in ('done','drop') and not exists(
+             select 1 from job_dependencies dep join jobs dependent on dependent.id=dep.job
+             where dep.prerequisite=j.id and (dependent.st is null or dependent.st not in ('done','drop')))
+           union all
+           select 1 from job_schedule s where not exists(select 1 from jobs j where j.id=s.job)
+           union all
+           select 1 from job_dependencies dep where not exists(select 1 from jobs j where j.id=dep.job)
+           union all
+           select 1 from vet_ready_intent_quarantine q
+           where not exists(select 1 from jobs j where j.id=q.job)
+           union all
+           select 1 from vet_ready_intents i
+           where not exists(select 1 from jobs j where j.id=i.job and j.st='vet')
+           union all
+           select 1 from fix_attempts f where not exists(select 1 from jobs j where j.id=f.job)
+           union all
+           select 1 from kv k where k.k glob 'lesson_exposure:*' and not exists(
+             select 1 from fix_attempts f
+             where k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started))
+           union all
+           select 1 from ev e where e.j is null or not exists(select 1 from jobs j where j.id=e.j)
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let captured_targets_remain: bool = tx.query_row(
+        "select exists(
+           select 1 from temp.history_cleanup_jobs t join jobs j on j.id=t.id
+           union all
+           select 1 from temp.history_cleanup_schedules t join job_schedule s on s.job=t.job
+           union all
+           select 1 from temp.history_cleanup_dependencies t
+             join job_dependencies dep on dep.job=t.job and dep.prerequisite=t.prerequisite
+           union all
+           select 1 from temp.history_cleanup_quarantine t
+             join vet_ready_intent_quarantine q on q.id=t.id
+           union all
+           select 1 from temp.history_cleanup_vet_intents t join vet_ready_intents i on i.job=t.job
+           union all
+           select 1 from temp.history_cleanup_attempts t join fix_attempts f on f.id=t.id
+           union all
+           select 1 from temp.history_cleanup_exposures t join kv k on k.rowid=t.rowid
+           union all
+           select 1 from temp.history_cleanup_events t join ev e on e.id=t.id
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let cleanup_counts_mismatch: bool = tx.query_row(
+        "select exists(
+           select 1 from temp.history_cleanup_counts c
+           where (select count(*) from jobs) + (select count(*) from temp.history_cleanup_jobs) <> c.jobs
+             or (select count(*) from job_schedule) + (select count(*) from temp.history_cleanup_schedules) <> c.schedules
+             or (select count(*) from job_dependencies) + (select count(*) from temp.history_cleanup_dependencies) <> c.dependencies
+             or (select count(*) from vet_ready_intent_quarantine) + (select count(*) from temp.history_cleanup_quarantine) <> c.quarantine
+             or (select count(*) from vet_ready_intents) + (select count(*) from temp.history_cleanup_vet_intents) <> c.vet_intents
+             or (select count(*) from fix_attempts) + (select count(*) from temp.history_cleanup_attempts) <> c.attempts
+             or (select count(*) from kv) + (select count(*) from temp.history_cleanup_exposures) <> c.kv_rows
+             or (select count(*) from ev) + (select count(*) from temp.history_cleanup_events) <> c.events
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if cleanup_targets_remain || captured_targets_remain || cleanup_counts_mismatch {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.execute_batch(
+        "drop table temp.history_cleanup_jobs;
+         drop table temp.history_cleanup_counts;
+         drop table temp.history_cleanup_schedules;
+         drop table temp.history_cleanup_dependencies;
+         drop table temp.history_cleanup_quarantine;
+         drop table temp.history_cleanup_vet_intents;
+         drop table temp.history_cleanup_attempts;
+         drop table temp.history_cleanup_exposures;
+         drop table temp.history_cleanup_events;",
     )?;
     tx.commit()?;
     crate::app::chg();
@@ -326,10 +500,19 @@ fn work_class(job: &Value) -> &'static str {
         "rebase" => "branch_update",
         "fix" if job["d"]["opt"] == true => "optimization",
         "fix" if job["d"]["feat"] == true => "feature",
-        "fix" if job["d"]["ext"]["src"].is_string() => "reported_bug",
+        "fix" if crate::db::Job::of(job.clone()).valid_external_report() => "reported_bug",
         "fix" if job["num"].as_i64().unwrap_or(0) == 0 => "discovered_bug",
         "fix" => "issue_bug",
         _ => "other",
+    }
+}
+
+fn external_job_source(job: &Value) -> Value {
+    let job = crate::db::Job::of(job.clone());
+    if job.valid_external_report() {
+        json!(job.ext_source())
+    } else {
+        Value::Null
     }
 }
 
@@ -616,7 +799,59 @@ fn pr_steward_state(a: &Ax) -> Value {
     })
 }
 
-const WORK_CLASS_SQL: &str = "case when kind='hunt' then 'discovered_bug' when kind='mergecheck' then 'pr_recheck' when kind='review' then 'pr_review' when kind='rebase' then 'branch_update' when kind='fix' and coalesce(json_extract(d,'$.opt'),0)=1 then 'optimization' when kind='fix' and coalesce(json_extract(d,'$.feat'),0)=1 then 'feature' when kind='fix' and json_type(d,'$.ext.src') is not null then 'reported_bug' when kind='fix' and num=0 then 'discovered_bug' when kind='fix' then 'issue_bug' else 'other' end";
+const WORK_CLASS_SQL: &str = r#"case
+  when kind='hunt' then 'discovered_bug'
+  when kind='mergecheck' then 'pr_recheck'
+  when kind='review' then 'pr_review'
+  when kind='rebase' then 'branch_update'
+  when kind='fix' then case when typeof(d)='text' and json_valid(d) then case
+    when json_type(d,'$.opt')='true' then 'optimization'
+    when json_type(d,'$.feat')='true' then 'feature'
+    when num=0 and pr is null and typeof(repo)='text'
+      and length(trim(repo,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d)='object'
+      and json_type(d,'$.title')='text'
+      and length(trim(json_extract(d,'$.title'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.body')='text'
+      and length(trim(json_extract(d,'$.body'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.hunt') is null
+      and json_type(d,'$.ext')='object'
+      and json_type(d,'$.ext.src')='text'
+      and length(trim(json_extract(d,'$.ext.src'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and ((json_type(d,'$.after') is null and json_type(d,'$.source_comments') is null)
+        or (json_type(d,'$.after')='integer'
+          and typeof(json_extract(d,'$.after'))='integer'
+          and json_extract(d,'$.after')>0
+          and json_type(d,'$.source_comments')='array'
+          and json_array_length(d,'$.source_comments')>0
+          and json_extract(d,'$.ext.src')='merged PR ' || repo || ' comments'
+          and not exists(select 1 from json_each(d,'$.source_comments')
+            where type<>'text'
+              or length(trim(value,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))=0
+              or length(cast(value as blob))>128))) then 'reported_bug'
+    when num=0 and pr is null and typeof(repo)='text'
+      and length(trim(repo,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d)='object'
+      and json_type(d,'$.title')='text'
+      and length(trim(json_extract(d,'$.title'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.body')='text'
+      and length(trim(json_extract(d,'$.body'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.hunt') is null and json_type(d,'$.ext') is null
+      and json_type(d,'$.after')='integer'
+      and typeof(json_extract(d,'$.after'))='integer'
+      and json_extract(d,'$.after')>0
+      and json_type(d,'$.source_comments')='array'
+      and json_array_length(d,'$.source_comments')>0
+      and not exists(select 1 from json_each(d,'$.source_comments')
+        where type<>'text'
+          or length(trim(value,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))=0
+          or length(cast(value as blob))>128)
+      then 'reported_bug'
+    when num=0 then 'discovered_bug'
+    else 'issue_bug' end
+    when num=0 then 'discovered_bug'
+    else 'issue_bug' end
+  else 'other' end"#;
 
 fn state(a: &Ax) -> Value {
     let d = crate::db::day();
@@ -2101,7 +2336,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             let id: i64 = qv("id").parse().unwrap_or(0);
             match a.db.one("select * from jobs where id=?", pa![id]) {
                 Some(j) => js(
-                    json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(&j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": j["d"]["adaptive_route"], "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": j["d"]["ext"]["src"], "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
+                    json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(&j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": j["d"]["adaptive_route"], "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(&j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
                 ),
                 None => er(StatusCode::NOT_FOUND, "no such job"),
             }
@@ -2163,12 +2398,12 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     }
                 }
                 "pause" => {
-                    let on = b["on"].as_bool().unwrap_or(false);
+                    let Some(on) = b["on"].as_bool() else {
+                        return er(StatusCode::BAD_REQUEST, "pause requires a boolean");
+                    };
                     let _transition = a.update_transition.lock().unwrap();
-                    if a.db.run(
-                        "insert into kv(k,v) values('man',?) on conflict(k) do update set v=excluded.v",
-                        pa![json!(on).to_string()],
-                    ) < 0 {
+                    if let Err(error) = a.db.try_ks("man", &json!(on)) {
+                        eprintln!("office pause: {error}");
                         return er(StatusCode::CONFLICT, "office pause was not saved");
                     }
                     a.lv.lock().unwrap().o.man = on;
@@ -2191,12 +2426,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         return er(StatusCode::BAD_REQUEST, "unknown agent");
                     }
                     let _transition = a.update_transition.lock().unwrap();
-                    let mut h = json!({});
-                    h[w] = json!(on);
-                    if a.db.run(
-                        "insert into kv(k,v) values('hold',?) on conflict(k) do update set v=json_patch(kv.v,excluded.v)",
-                        pa![h.to_string()],
-                    ) < 0 {
+                    if let Err(error) = a.db.try_update_agent_hold(w, on) {
+                        eprintln!("agent hold {w}: {error}");
                         return er(StatusCode::CONFLICT, "agent hold was not saved");
                     }
                     if let Some(x) = a.lv.lock().unwrap().w.get_mut(w) {
@@ -2610,10 +2841,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
                             return er(StatusCode::CONFLICT, "update is in progress");
                         }
-                        if a.db
-                            .run("delete from kv where k in ('set','hold','man')", pa![])
-                            < 0
-                        {
+                        if let Err(error) = a.db.try_reset_control_settings() {
+                            eprintln!("settings reset: {error}");
                             return er(StatusCode::CONFLICT, "settings were not reset");
                         }
                         let mut l = a.lv.lock().unwrap();
@@ -2647,6 +2876,9 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         );
                     }
                     *a.vk.lock().unwrap() = None;
+                    for worker in a.lv.lock().unwrap().w.values_mut() {
+                        worker.hold = false;
+                    }
                     a.say("scout", "all data deleted, the office is paused", None);
                 }
                 _ => return er(StatusCode::BAD_REQUEST, "unknown op"),
@@ -2940,6 +3172,133 @@ mod t {
     use super::*;
 
     #[test]
+    fn legacy_merged_followups_keep_reported_bug_provenance() {
+        let legacy = json!({
+            "id": 1,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {
+                "title": "follow-up",
+                "body": "verified request",
+                "after": 17,
+                "source_comments": ["review-comment-1"]
+            }
+        });
+        assert_eq!(work_class(&legacy), "reported_bug");
+        assert_eq!(
+            external_job_source(&legacy),
+            json!("merged PR o/r comments")
+        );
+
+        let current = json!({
+            "id": 2,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {
+                "title": "follow-up",
+                "body": "verified request",
+                "after": 17,
+                "source_comments": ["review-comment-1"],
+                "ext": {"src": "merged PR o/r comments"}
+            }
+        });
+        assert_eq!(work_class(&current), "reported_bug");
+        assert_eq!(
+            external_job_source(&current),
+            json!("merged PR o/r comments")
+        );
+
+        let malformed = json!({
+            "id": 3,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {"title":"follow-up", "body":"verified", "ext":{}}
+        });
+        assert_eq!(work_class(&malformed), "discovered_bug");
+        assert_eq!(external_job_source(&malformed), Value::Null);
+
+        let padded_source = json!({
+            "id": 4,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {
+                "title": "follow-up",
+                "body": "verified request",
+                "after": 17,
+                "source_comments": ["review-comment-1"],
+                "ext": {"src": " merged PR o/r comments "}
+            }
+        });
+        assert_eq!(work_class(&padded_source), "discovered_bug");
+        assert_eq!(external_job_source(&padded_source), Value::Null);
+
+        let db = crate::db::Db::mem();
+        for (job, expected) in [
+            (&legacy, "reported_bug"),
+            (&current, "reported_bug"),
+            (&malformed, "discovered_bug"),
+            (&padded_source, "discovered_bug"),
+        ] {
+            db.run(
+                "insert into jobs(repo,num,kind,st,d) values('o/r',0,'fix','vet',?)",
+                pa![job["d"].to_string()],
+            );
+            let work_class = db.one(
+                &format!("select {WORK_CLASS_SQL} as class from jobs order by id desc limit 1"),
+                pa![],
+            );
+            assert_eq!(work_class.unwrap()["class"], expected);
+        }
+    }
+
+    #[test]
+    fn work_class_sql_matches_rust_for_typed_flags_and_invalid_data() {
+        let db = crate::db::Db::mem();
+        let cases = [
+            ("numeric opt", 1_i64, json!({"opt": 1}), "issue_bug"),
+            ("numeric feat", 1_i64, json!({"feat": 1}), "issue_bug"),
+            ("boolean opt", 1_i64, json!({"opt": true}), "optimization"),
+            ("boolean feat", 1_i64, json!({"feat": true}), "feature"),
+            ("array data", 0_i64, json!([]), "discovered_bug"),
+        ];
+
+        for (label, number, data, expected) in cases {
+            let id = db.run(
+                "insert into jobs(repo,num,kind,st,d) values('o/r',?,'fix','vet',?)",
+                pa![number, data.to_string()],
+            );
+            let job = db.one("select * from jobs where id=?", pa![id]).unwrap();
+            let detail_class = work_class(&job);
+            let list_class = db.one(
+                &format!("select {WORK_CLASS_SQL} as class from jobs where id=?"),
+                pa![id],
+            );
+            assert_eq!(detail_class, expected, "Rust detail class for {label}");
+            assert_eq!(
+                list_class.unwrap()["class"],
+                expected,
+                "list/history SQL class for {label}"
+            );
+        }
+
+        let id = db.run(
+            "insert into jobs(repo,num,kind,st,d) values('o/r',0,'fix','vet',?)",
+            pa!["not-json"],
+        );
+        let job = db.one("select * from jobs where id=?", pa![id]).unwrap();
+        assert_eq!(work_class(&job), "discovered_bug");
+        let list_class = db.one(
+            &format!("select {WORK_CLASS_SQL} as class from jobs where id=?"),
+            pa![id],
+        );
+        assert_eq!(list_class.unwrap()["class"], "discovered_bug");
+    }
+
+    #[test]
     fn steward_state_reports_full_totals_even_when_pr_preview_is_limited() {
         let db = crate::db::Db::mem();
         db.run(
@@ -3062,6 +3421,268 @@ mod t {
         assert_eq!(db.n("select count(*) from jobs", pa![]), 0);
         assert_eq!(db.n("select count(*) from job_dependencies", pa![]), 0);
         assert_eq!(db.n("select count(*) from job_schedule", pa![]), 0);
+    }
+
+    #[tokio::test]
+    async fn history_cleanup_rolls_back_if_orphan_quarantine_delete_is_ignored() {
+        let db = crate::db::Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+             insert into vet_ready_intent_quarantine(job,reason,payload,record_key,quarantined_at)
+               values(999,'fixture','{}','[]',1);
+             create trigger ignore_history_quarantine before delete on vet_ready_intent_quarantine
+               when old.job=999 begin select raise(ignore); end;",
+            )
+            .unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let request = || {
+            api(
+                &a,
+                &Method::POST,
+                "/api/danger",
+                "",
+                json!({"op":"history"}),
+            )
+        };
+
+        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(a.db.n("select count(*) from jobs where id=1", pa![]), 1);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from vet_ready_intent_quarantine where job=999",
+                pa![]
+            ),
+            1
+        );
+        assert_eq!(
+            a.db.n(
+                "select count(*) from ev where m like 'job history cleared%'",
+                pa![]
+            ),
+            0
+        );
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_history_quarantine")
+            .unwrap();
+        assert_eq!(request().await.status(), StatusCode::OK);
+        assert_eq!(a.db.n("select count(*) from jobs where id=1", pa![]), 0);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from vet_ready_intent_quarantine where job=999",
+                pa![]
+            ),
+            0
+        );
+        assert_eq!(
+            a.db.n(
+                "select count(*) from ev where m like 'job history cleared%'",
+                pa![]
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn history_cleanup_rolls_back_and_recovers_for_ignored_delete_targets() {
+        let cases = [
+            (
+                "eligible jobs",
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);",
+                "create trigger ignore_history before delete on jobs when old.id=1 begin select raise(ignore); end;",
+                "select count(*) from jobs where id=1",
+            ),
+            (
+                "orphan schedules",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into job_schedule(job) values(999);"#,
+                r#"create trigger ignore_history before delete on job_schedule
+                   when old.job=999 begin select raise(ignore); end;"#,
+                "select count(*) from job_schedule where job=999",
+            ),
+            (
+                "orphan dependencies",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into job_dependencies(job,prerequisite) values(999,1);"#,
+                r#"create trigger ignore_history before delete on job_dependencies
+                   when old.job=999 begin select raise(ignore); end;"#,
+                "select count(*) from job_dependencies where job=999",
+            ),
+            (
+                "quarantine records",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into vet_ready_intent_quarantine(job,reason,payload,record_key,quarantined_at)
+                   values(999,'fixture','{}','[]',1);"#,
+                r#"create trigger ignore_history before delete on vet_ready_intent_quarantine
+                   when old.job=999 begin select raise(ignore); end;"#,
+                "select count(*) from vet_ready_intent_quarantine where job=999",
+            ),
+            (
+                "Vet intents",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','ready',1);
+                   insert into vet_ready_intents(
+                     job,repo,kind,num,source_title,source_url,source_why,source_d,source_prio,
+                     source_t0,source_t1,title,why,data,prio,flow_target,message,created_at
+                   ) values(
+                     1,'o/r','fix',1,'source','https://example.test/1','','{}',0,1,1,
+                     'title','','{}',0,'flow','message',1
+                   );"#,
+                r#"create trigger ignore_history before delete on vet_ready_intents
+                   when old.job=1 begin select raise(ignore); end;"#,
+                "select count(*) from vet_ready_intents where job=1",
+            ),
+            (
+                "fix attempts",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into fix_attempts(id,job,attempt,model,started)
+                   values(99,999,1,'fixture',1);"#,
+                r#"create trigger ignore_history before delete on fix_attempts
+                   when old.id=99 begin select raise(ignore); end;"#,
+                "select count(*) from fix_attempts where id=99",
+            ),
+            (
+                "lesson exposures",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into kv(k,v) values('lesson_exposure:99:999:1','{}');"#,
+                r#"create trigger ignore_history before delete on kv
+                   when old.k='lesson_exposure:99:999:1' begin select raise(ignore); end;"#,
+                "select count(*) from kv where k='lesson_exposure:99:999:1'",
+            ),
+            (
+                "events",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into ev(id,t,w,m,j) values(99,1,'fixture','fixture',null);"#,
+                r#"create trigger ignore_history before delete on ev
+                   when old.id=99 begin select raise(ignore); end;"#,
+                "select count(*) from ev where id=99",
+            ),
+        ];
+
+        for (name, setup_sql, trigger_sql, remaining_sql) in cases {
+            let db = crate::db::Db::mem();
+            {
+                let c = db.0.lock().unwrap();
+                c.execute_batch(setup_sql).unwrap();
+                c.execute_batch(trigger_sql).unwrap();
+            }
+            assert!(clear_job_history(&db).is_err(), "{name}");
+            assert_eq!(db.n(remaining_sql, pa![]), 1, "{name}");
+            db.0.lock()
+                .unwrap()
+                .execute_batch("drop trigger ignore_history")
+                .unwrap();
+            clear_job_history(&db).unwrap();
+            assert_eq!(db.n(remaining_sql, pa![]), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn history_cleanup_rejects_triggers_that_recreate_deleted_targets() {
+        let cases = [
+            (
+                "terminal job",
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);",
+                r#"create trigger restore_history_job after delete on jobs when old.id=1
+                   begin insert into jobs(id,repo,st,pr) values(old.id,old.repo,'ready',old.pr); end;"#,
+                "select count(*) from jobs where id=1 and st='done'",
+                "select count(*) from jobs where id=1",
+            ),
+            (
+                "orphan schedule",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+                   insert into job_schedule(job) values(999);"#,
+                r#"create trigger restore_history_schedule after delete on job_schedule when old.job=999
+                   begin
+                     insert into jobs(id,repo,st,pr) values(old.job,'o/r','ready',null);
+                     insert into job_schedule(job) values(old.job);
+                   end;"#,
+                "select count(*) from job_schedule where job=999",
+                "select count(*) from job_schedule where job=999",
+            ),
+            (
+                "attempt moved to active job",
+                r#"insert into jobs(id,repo,st,pr) values(1,'o/r','done',1),(2,'o/r','ready',2);
+                   insert into fix_attempts(id,job,attempt,model,started)
+                   values(99,1,1,'fixture',1);"#,
+                r#"create trigger move_history_attempt after delete on jobs when old.id=1
+                   begin update fix_attempts set job=2 where id=99; end;"#,
+                "select count(*) from fix_attempts where id=99 and job=1",
+                "select count(*) from fix_attempts where id=99",
+            ),
+            (
+                "exposure reattributed by trigger",
+                r#"insert into jobs(id,repo,st,pr) values(2,'o/r','ready',2);
+                   insert into fix_attempts(id,job,attempt,model,started)
+                   values(99,999,1,'fixture',1),(100,2,1,'fixture',1);
+                   insert into kv(k,v) values('lesson_exposure:99:999:1','{}');"#,
+                r#"create trigger move_history_exposure after delete on fix_attempts when old.id=99
+                   begin
+                     update kv set rowid=rowid+10000,k='lesson_exposure:100:2:1'
+                     where k='lesson_exposure:99:999:1';
+                   end;"#,
+                "select count(*) from kv where k='lesson_exposure:99:999:1'",
+                "select count(*) from kv where k in ('lesson_exposure:99:999:1','lesson_exposure:100:2:1')",
+            ),
+        ];
+
+        for (name, setup_sql, trigger_sql, rollback_sql, remaining_sql) in cases {
+            let db = crate::db::Db::mem();
+            {
+                let c = db.0.lock().unwrap();
+                c.execute_batch(setup_sql).unwrap();
+                c.execute_batch(trigger_sql).unwrap();
+            }
+            assert!(clear_job_history(&db).is_err(), "{name}");
+            assert_eq!(db.n(rollback_sql, pa![]), 1, "{name} rollback");
+            if name == "orphan schedule" {
+                assert_eq!(db.n("select count(*) from jobs where id=999", pa![]), 0);
+            }
+            if name == "exposure reattributed by trigger" {
+                assert_eq!(
+                    db.n(
+                        "select count(*) from kv where k='lesson_exposure:100:2:1'",
+                        pa![]
+                    ),
+                    0
+                );
+            }
+            db.0.lock()
+                .unwrap()
+                .execute_batch(
+                    "drop trigger if exists restore_history_job;
+                     drop trigger if exists restore_history_schedule;
+                     drop trigger if exists move_history_attempt;
+                     drop trigger if exists move_history_exposure;",
+                )
+                .unwrap();
+            clear_job_history(&db).unwrap();
+            assert_eq!(db.n(remaining_sql, pa![]), 0, "{name} recovery");
+        }
+    }
+
+    #[test]
+    fn history_cleanup_preserves_jobs_with_unknown_dependent_state() {
+        let db = crate::db::Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1),(2,'o/r',null,2);
+             insert into job_dependencies(job,prerequisite) values(2,1);",
+            )
+            .unwrap();
+
+        clear_job_history(&db).unwrap();
+
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 2);
     }
 
     #[test]
@@ -3335,6 +3956,18 @@ mod t {
             request("unknown", true).await.status(),
             StatusCode::BAD_REQUEST
         );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update kv set v=' {\"hunter\":\"true\"}' where k='hold'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(request("fixer", true).await.status(), StatusCode::CONFLICT);
+        assert!(!a.lv.lock().unwrap().w["fixer"].hold);
+        assert_eq!(a.db.try_kg("hold").unwrap(), Some(json!({"hunter":"true"})));
+        a.db.try_ks("hold", &json!({"hunter":true})).unwrap();
         a.db.0.lock().unwrap().execute_batch(
             "create trigger fail_hold before update on kv when old.k='hold' begin select raise(abort,'injected'); end;",
         ).unwrap();
@@ -3346,12 +3979,99 @@ mod t {
             .unwrap()
             .execute_batch("drop trigger fail_hold")
             .unwrap();
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_hold before update on kv when old.k='hold' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(request("fixer", true).await.status(), StatusCode::CONFLICT);
+        assert!(!a.lv.lock().unwrap().w["fixer"].hold);
+        assert_eq!(a.db.kg("hold"), json!({"hunter":true}));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_hold")
+            .unwrap();
         assert_eq!(request("fixer", true).await.status(), StatusCode::OK);
         assert!(a.lv.lock().unwrap().w["fixer"].hold);
         assert_eq!(a.db.kg("hold"), json!({"hunter":true,"fixer":true}));
         assert_eq!(request("fixer", false).await.status(), StatusCode::OK);
         assert!(!a.lv.lock().unwrap().w["fixer"].hold);
         assert_eq!(a.db.kg("hold"), json!({"hunter":true,"fixer":false}));
+
+        let empty_db = crate::db::Db::mem();
+        let empty_app = std::sync::Arc::new(crate::app::App::new(
+            empty_db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let insert_request = || {
+            api(
+                &empty_app,
+                &Method::POST,
+                "/api/act",
+                "",
+                json!({"a":"hold","w":"vet","on":true}),
+            )
+        };
+        empty_app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_hold_insert before insert on kv when new.k='hold' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(insert_request().await.status(), StatusCode::CONFLICT);
+        assert!(!empty_app.lv.lock().unwrap().w["vet"].hold);
+        assert_eq!(empty_app.db.try_kg("hold").unwrap(), None);
+        empty_app
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_hold_insert")
+            .unwrap();
+        assert_eq!(insert_request().await.status(), StatusCode::OK);
+        assert!(empty_app.lv.lock().unwrap().w["vet"].hold);
+        assert_eq!(empty_app.db.kg("hold"), json!({"vet":true}));
+    }
+
+    #[tokio::test]
+    async fn office_pause_changes_live_state_only_after_verified_persistence() {
+        let db = crate::db::Db::mem();
+        db.ks("man", &json!(false));
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let request = |on: Value| {
+            api(
+                &a,
+                &Method::POST,
+                "/api/act",
+                "",
+                json!({"a":"pause","on":on}),
+            )
+        };
+        assert_eq!(
+            request(json!("true")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!a.lv.lock().unwrap().o.man);
+        assert_eq!(a.db.kg("man"), json!(false));
+
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_pause before update on kv when old.k='man' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(request(json!(true)).await.status(), StatusCode::CONFLICT);
+        assert!(!a.lv.lock().unwrap().o.man);
+        assert_eq!(a.db.kg("man"), json!(false));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_pause")
+            .unwrap();
+
+        assert_eq!(request(json!(true)).await.status(), StatusCode::OK);
+        assert!(a.lv.lock().unwrap().o.man);
+        assert_eq!(a.db.kg("man"), json!(true));
     }
 
     #[tokio::test]
@@ -3421,6 +4141,24 @@ mod t {
             .unwrap()
             .execute_batch("drop trigger fail_reset")
             .unwrap();
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_reset before delete on kv when old.k='hold' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert!(a.lv.lock().unwrap().o.man);
+        assert!(a.lv.lock().unwrap().w["fixer"].hold);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from kv where k in ('set','hold','man')",
+                pa![]
+            ),
+            3
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_reset")
+            .unwrap();
         assert_eq!(request().await.status(), StatusCode::OK);
         assert!(!a.lv.lock().unwrap().o.man);
         assert!(!a.lv.lock().unwrap().w.values().any(|w| w.hold));
@@ -3436,6 +4174,7 @@ mod t {
     #[tokio::test]
     async fn wipe_requires_pause_and_idle_workers() {
         let db = crate::db::Db::mem();
+        db.ks("hold", &json!({"fixer":true}));
         db.run("insert into rp(full) values('o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -3453,7 +4192,15 @@ mod t {
             )
         };
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
-        a.lv.lock().unwrap().o.man = true;
+        assert!(a.lv.lock().unwrap().w["fixer"].hold);
+        let pause = api(
+            &a,
+            &Method::POST,
+            "/api/act",
+            "",
+            json!({"a":"pause","on":true}),
+        );
+        assert_eq!(pause.await.status(), StatusCode::OK);
         a.act.lock().unwrap().insert("o/r local".into());
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
@@ -3461,6 +4208,20 @@ mod t {
         assert_eq!(request().await.status(), StatusCode::OK);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 0);
         assert_eq!(a.db.kg("man"), json!(true));
+        assert_eq!(a.db.try_kg("hold").unwrap(), None);
+        assert!(a.lv.lock().unwrap().o.man);
+        assert!(!a.lv.lock().unwrap().w.values().any(|worker| worker.hold));
+
+        let resume = api(
+            &a,
+            &Method::POST,
+            "/api/act",
+            "",
+            json!({"a":"pause","on":false}),
+        );
+        assert_eq!(resume.await.status(), StatusCode::OK);
+        assert!(!a.lv.lock().unwrap().o.man);
+        assert!(!a.hold("fixer"));
     }
 
     #[test]
@@ -3469,24 +4230,52 @@ mod t {
         db.0.lock().unwrap().execute_batch(
             "insert into rp(full) values('o/r');
              insert into jobs(id,repo,kind,pr,d) values(7,'o/r','review',1,'{\"coderabbit_source\":\"coderabbit\"}');
+             insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1)
+               values(8,'o/r',1,'fix','Issue','url','vet','','{}',0,1,1);
+             insert into vet_ready_intents(
+               job,repo,kind,num,source_title,source_url,source_why,source_d,
+               source_prio,source_t0,source_t1,title,why,data,prio,flow_target,message,created_at
+             ) values(8,'o/r','fix',1,'Issue','url','','{}',0,1,1,'Issue','approved','{}',0,'o/r','approved',1);
+             insert into vet_ready_intent_quarantine(job,reason,payload,record_key,quarantined_at)
+               values(8,'fixture','{}','[]',1);
              insert into coderabbit_requests(repo,number,head,status,requested_at,activation) values('o/r',1,'old','sent',1,1);
              insert into coderabbit_findings(repo,number,comment_id,review_id,head,state,severity,body_hash,activation,job,created_at,updated_at) values('o/r',1,1,1,'old','queued','high','hash',1,7,1,1);
              insert into job_schedule(job) values(7);
              insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('old','o/r',1,'owner','old','pending',1,1);
+             insert into kv(k,v) values('man','true'),('hold','{\"fixer\":true}'),('set','{}');
              create trigger fail_wipe before delete on coderabbit_requests begin select raise(abort,'injected'); end;",
         ).unwrap();
         assert!(wipe_office_data(&db).is_err());
-        assert_eq!(db.n("select count(*) from jobs", pa![]), 1);
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 2);
         assert_eq!(db.n("select count(*) from watcher_outbox", pa![]), 1);
         assert_eq!(db.n("select count(*) from coderabbit_cycles", pa![]), 1);
+        assert_eq!(db.n("select count(*) from vet_ready_intents", pa![]), 1);
+        assert_eq!(
+            db.n("select count(*) from vet_ready_intent_quarantine", pa![]),
+            1
+        );
         db.0.lock()
             .unwrap()
             .execute_batch("drop trigger fail_wipe")
+            .unwrap();
+        db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_wipe before delete on coderabbit_requests begin select raise(ignore); end;",
+        ).unwrap();
+        assert!(wipe_office_data(&db).is_err());
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 2);
+        assert_eq!(db.n("select count(*) from coderabbit_requests", pa![]), 1);
+        assert_eq!(db.kg("hold"), json!({"fixer":true}));
+        assert_eq!(db.kg("man"), json!(true));
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_wipe")
             .unwrap();
         wipe_office_data(&db).unwrap();
         db.run("insert into rp(full) values('o/r')", pa![]);
         for table in [
             "jobs",
+            "vet_ready_intents",
+            "vet_ready_intent_quarantine",
             "job_schedule",
             "watcher_outbox",
             "coderabbit_requests",
@@ -3496,6 +4285,7 @@ mod t {
             assert_eq!(db.n(&format!("select count(*) from {table}"), pa![]), 0);
         }
         assert_eq!(db.kg("man"), json!(true));
+        assert_eq!(db.n("select count(*) from kv", pa![]), 1);
     }
 
     #[tokio::test]
@@ -3658,7 +4448,11 @@ mod t {
             (
                 "fix",
                 0,
-                json!({"ext":{"src":"error-tracker"}}),
+                json!({
+                    "title":"reported bug",
+                    "body":"reproducible",
+                    "ext":{"src":"error-tracker"}
+                }),
                 "reported_bug",
             ),
             ("hunt", 0, json!({}), "discovered_bug"),

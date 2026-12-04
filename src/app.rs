@@ -217,23 +217,63 @@ pub fn dset() -> Value {
     })
 }
 
+pub(crate) fn valid_agent_hold_settings(value: &Value) -> bool {
+    value.as_object().is_some_and(|settings| {
+        WS.iter()
+            .all(|worker| settings.get(*worker).map(Value::is_boolean).unwrap_or(true))
+    })
+}
+
+fn load_agent_holds(db: &Db) -> (Value, bool) {
+    let holds = match db.try_kg("hold") {
+        Ok(Some(holds)) => holds,
+        Ok(None) => json!({}),
+        Err(error) => {
+            eprintln!("agent holds could not be loaded: {error}");
+            return (json!({}), false);
+        }
+    };
+    let valid = valid_agent_hold_settings(&holds);
+    if !valid {
+        eprintln!("agent hold settings are invalid; holding all workers until repaired");
+    }
+    (holds, valid)
+}
+
+fn load_manual_pause(db: &Db) -> bool {
+    match db.try_kg("man") {
+        Ok(None) => false,
+        Ok(Some(value)) => match value.as_bool() {
+            Some(paused) => paused,
+            None => {
+                eprintln!("office pause setting is invalid; keeping the office paused");
+                true
+            }
+        },
+        Err(error) => {
+            eprintln!("office pause could not be loaded: {error}");
+            true
+        }
+    }
+}
+
 impl App {
     /// Constructs application state with a process-wide update/work admission gate.
     pub fn new(db: Db, dd: PathBuf, port: u16, me: PathBuf) -> App {
         let mut lv = Lv::default();
-        let ho = db.kg("hold");
+        let (ho, holds_valid) = load_agent_holds(&db);
         for w in WS {
             lv.w.insert(
                 w.to_string(),
                 Wk {
                     st: "idle".into(),
-                    hold: ho[*w].as_bool().unwrap_or(false),
+                    hold: !holds_valid || ho[*w].as_bool().unwrap_or(false),
                     t: now(),
                     ..Default::default()
                 },
             );
         }
-        lv.o.man = db.kg("man").as_bool().unwrap_or(false);
+        lv.o.man = load_manual_pause(&db);
         lv.o.rl = "allowed".into();
         App {
             db,
@@ -700,6 +740,32 @@ pub async fn sl(ms: u64) {
 #[cfg(test)]
 mod provider_limit_tests {
     use super::*;
+
+    #[test]
+    fn invalid_persisted_control_settings_fail_closed_at_startup() {
+        let db = Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into kv(k,v) values('hold','{\"fixer\":\"true\"}'),('man','\"paused\"');",
+            )
+            .unwrap();
+        let a = App::new(db, std::env::temp_dir(), 1, "x".into());
+        assert!(WS.iter().all(|worker| a.hold(worker)));
+        assert!(a.lv.lock().unwrap().o.man);
+
+        let unreadable_db = Db::mem();
+        unreadable_db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table kv")
+            .unwrap();
+        let unreadable = App::new(unreadable_db, std::env::temp_dir(), 1, "x".into());
+        assert!(WS.iter().all(|worker| unreadable.hold(worker)));
+        assert!(unreadable.lv.lock().unwrap().o.man);
+    }
+
     #[test]
     fn claude_limit_does_not_pause_other_free_first_routes_or_remove_owner_limits() {
         let db = Db::mem();
