@@ -151,11 +151,7 @@ def github():
         return out(detail)
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
         return out([])
-    recovery_fixture = (
-        fixture.get("plan_identity_drift")
-        or fixture.get("stale_common_cause_base")
-        or fixture.get("drop_recovery_case")
-    )
+    recovery_fixture = fixture.get("auto_recovery_fixture")
     if args == ["api", "repos/o/r/issues/10003"] and recovery_fixture:
         record("recovery-issue")
         return out({"number": 10003, "state": "open"})
@@ -517,6 +513,15 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 or drop_recovery_case):
             fixture["reject_mutations"] = True
             block_provider_dispatch(root, env)
+        seed_auto_recovery = bool(
+            plan_identity_drift or fixture.get("stale_common_cause_base")
+            or (common_cause_group and (
+                plan_branch_late_drift or plan_branch_final_unavailable
+            ))
+            or drop_recovery_case
+        )
+        if seed_auto_recovery:
+            fixture["auto_recovery_fixture"] = True
         (root / "fixture.json").write_text(json.dumps(fixture))
         (root / "stage").write_text("init")
         subprocess.run([str(binary), "--data", str(root / "data"), "status"],
@@ -543,10 +548,6 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 }
                 db.execute("update prs set d=? where repo='o/r' and num=1",
                            (json.dumps(tracked_snapshot),))
-            seed_auto_recovery = bool(
-                plan_identity_drift or fixture.get("stale_common_cause_base")
-                or drop_recovery_case
-            )
             if seed_auto_recovery:
                 db.execute("update rp set ci='fixture-ci',auto_recover_drops=1 where full='o/r'")
                 recovery_now = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -847,9 +848,12 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 assert read_value(root, "steward:merge_attempt:o/r#1") is None
                 assert read_value(root, "steward:update:o/r#1") is None
                 with closing(db_connection(root)) as db:
-                    assert db.execute(
+                    actual_jobs = db.execute(
                         "select num,st,d from jobs order by id"
-                    ).fetchall() == [(10003, "drop", "{}")]
+                    ).fetchall()
+                    assert actual_jobs == [(10003, "drop", "{}")], (
+                        f"{stage}: unexpected automatic recovery state: {actual_jobs!r}"
+                    )
                     assert db.execute(
                         "select count(*) from cost where state in ('reserved','uncertain')"
                     ).fetchone() == (0,)
