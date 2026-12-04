@@ -42,7 +42,7 @@ def fake_gh():
     if args[:2] == ["api", "user"]:
         print(json.dumps({"login": "tester", "id": 1, "name": "Fixture"}))
         return 0
-    if args[:2] == ["issue", "view"] and args[2] in {"1", "3"} and args[3:5] == ["-R", "o/r"]:
+    if args[:2] == ["issue", "view"] and args[2] in {"1", "3", "5", "6"} and args[3:5] == ["-R", "o/r"]:
         number = int(args[2])
         print(json.dumps({
             "number": number,
@@ -64,6 +64,8 @@ def fake_gh():
         if endpoint in (
             "repos/o/r/issues/1/timeline?per_page=100",
             "repos/o/r/issues/3/timeline?per_page=100",
+            "repos/o/r/issues/5/timeline?per_page=100",
+            "repos/o/r/issues/6/timeline?per_page=100",
             "repos/o/r/pulls?state=all&sort=created&direction=asc&per_page=100",
         ):
             print("[]")
@@ -92,18 +94,31 @@ def fake_provider():
         result = {"c0": {"inj": False, "why": "fixture"}}
     elif prompt.startswith("You are Vet"):
         role = "vet"
-        if "Fixture issue" not in message:
+        expected_issue = {"malformed-recovery": 3, "stale-source": 5, "stale-fresh": 6}.get(stage, 1)
+        if f"#{expected_issue} Fixture issue" not in message:
             return 98
+        why = {
+            "stale-source": "stale snapshot approval must not be used",
+            "stale-fresh": "freshly rechecked after source change",
+            "malformed-recovery": "freshly rechecked defect",
+        }.get(stage, "confirmed fixture defect")
+        hint = {
+            "stale-source": "old issue identity",
+            "stale-fresh": "rechecked after fresh snapshot",
+            "malformed-recovery": "rechecked after intent quarantine",
+        }.get(stage, "verify with the isolated regression")
         result = {
             "ok": True,
             "opt": False,
             "cx": "simple",
-            "why": "freshly rechecked defect" if stage == "malformed-recovery" else "confirmed fixture defect",
-            "hint": "rechecked after intent quarantine" if stage == "malformed-recovery" else "verify with the isolated regression",
+            "why": why,
+            "hint": hint,
         }
     else:
         return 99
     (root / f"{stage}-{role}-{uuid.uuid4().hex}").touch()
+    if role == "vet" and stage in {"stale-source", "stale-fresh"}:
+        (root / f"{stage}-prompt").write_text(message)
     terminal = {
         "type": "result",
         "subtype": "success",
@@ -117,13 +132,14 @@ def fake_provider():
         },
     }
     print(json.dumps(terminal), flush=True)
-    if role == "vet" and stage == "negative":
-        (root / "provider-returned-negative-vet").touch()
+    if role == "vet" and stage in {"negative", "stale-source"}:
+        (root / f"provider-returned-{stage}-vet").touch()
         deadline = time.monotonic() + 45
-        while time.monotonic() < deadline and not (root / "negative-release-vet").exists():
+        release = root / f"{stage}-release-vet"
+        while time.monotonic() < deadline and not release.exists():
             time.sleep(0.05)
-        if not (root / "negative-release-vet").exists():
-            print("fixture: Vet release was not received", file=sys.stderr)
+        if not release.exists():
+            print(f"fixture: Vet release was not received for {stage}", file=sys.stderr)
             return 1
     return 0
 
@@ -404,6 +420,109 @@ def scenario(source_binary):
             flows = [flow for flow in positive_state["fl"] if flow.get("a") == "vet" and flow.get("b") == "repro"]
             assert len(flows) == 2, flows
             print("Vet process acceptance: malformed intent was quarantined before fresh approval", flush=True)
+
+        stale_at = int(time.time() * 1000)
+        with closing(db_connection(root)) as db, db:
+            db.execute(
+                "insert into hs(id,ln,on_) values('local',4,1) "
+                "on conflict(id) do update set ln=4,on_=1"
+            )
+            db.execute(
+                "insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1) "
+                "values(5,'o/r',5,'fix','Fixture issue','https://github.com/o/r/issues/5','vet','',?,0,?,?)",
+                ("{}", stale_at, stale_at),
+            )
+        (root / "stage").write_text("stale-source")
+        with running(binary, root, env, port=port) as process:
+            wait_for(
+                root,
+                process,
+                lambda: (root / "provider-returned-stale-source-vet").exists(),
+                "stale-source-provider",
+            )
+            assert "#5 Fixture issue" in (root / "stale-source-prompt").read_text()
+            changed_at = max(int(time.time() * 1000), stale_at + 1)
+            with closing(db_connection(root)) as db, db:
+                hold_row = db.execute("select v from kv where k='hold'").fetchone()
+                assert hold_row is not None
+                holds = json.loads(hold_row[0])
+                holds["vet"] = True
+                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
+                changed = db.execute(
+                    "update jobs set num=6,title='Fresh fixture identity',"
+                    "url='https://github.com/o/r/issues/6',why='changed during provider I/O',t1=? "
+                    "where id=5 and st='vet' and num=5",
+                    (changed_at,),
+                )
+                assert changed.rowcount == 1
+            (root / "stale-source-release-vet").touch()
+            wait_for(
+                root,
+                process,
+                lambda: bool(query(
+                    root,
+                    "select m from ev where w='vet' and j=5 and m like '%could not be confirmed%'",
+                )),
+                "stale-source-rejection",
+            )
+            assert query(root, "select st,num,title,url,why,d,prio,t0,t1 from jobs where id=5") == [
+                (
+                    "vet",
+                    6,
+                    "Fresh fixture identity",
+                    "https://github.com/o/r/issues/6",
+                    "changed during provider I/O",
+                    "{}",
+                    0.0,
+                    stale_at,
+                    changed_at,
+                )
+            ]
+            assert query(root, "select count(*) from vet_ready_intents where job=5") == [(0,)]
+            assert query(root, "select m from ev where w='vet' and j=5 and m like '%approved%'") == []
+            assert query(root, "select count(*) from cost where job=5 and w in ('repro','fixer')") == [(0,)]
+            assert len(list(root.glob("stale-source-guard-*"))) == 1
+            assert len(list(root.glob("stale-source-vet-*"))) == 1
+            assert len(list(root.glob("stale-source-provider-invoked-*"))) == 2
+            assert not list(root.glob("stale-source-github-mutation-*"))
+            stale_state = state(root, port)
+            assert not any(
+                flow.get("a") == "vet"
+                and flow.get("b") == "repro"
+                and flow.get("k") in {"o/r#5", "o/r#6"}
+                for flow in stale_state["fl"]
+            )
+            print("Vet process acceptance: stale provider result did not approve the changed job", flush=True)
+
+            (root / "stage").write_text("stale-fresh")
+            with closing(db_connection(root)) as db, db:
+                hold_row = db.execute("select v from kv where k='hold'").fetchone()
+                assert hold_row is not None
+                holds = json.loads(hold_row[0])
+                holds["vet"] = False
+                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
+            wait_for_approval(root, process, "ready", job_id=5)
+            fresh_job = query(root, "select st,num,title,url,why,d from jobs where id=5")[0]
+            assert fresh_job[:5] == (
+                "ready",
+                6,
+                "Fixture issue",
+                "https://github.com/o/r/issues/6",
+                "freshly rechecked after source change",
+            )
+            fresh_data = json.loads(fresh_job[5])
+            assert fresh_data["hint"] == "rechecked after fresh snapshot"
+            assert "#6 Fixture issue" in (root / "stale-fresh-prompt").read_text()
+            assert len(query(root, "select m from ev where w='vet' and j=5 and m like '%approved%'")) == 1
+            assert query(root, "select count(*) from vet_ready_intents where job=5") == [(0,)]
+            assert query(root, "select count(*) from cost where job=5 and w='vet' and state='settled'") == [(2,)]
+            assert query(root, "select count(*) from cost where job=5 and w in ('repro','fixer')") == [(0,)]
+            fresh_state = state(root, port)
+            assert len([
+                flow for flow in fresh_state["fl"]
+                if flow.get("a") == "vet" and flow.get("b") == "repro" and flow.get("k") == "o/r#6"
+            ]) == 1
+            print("Vet process acceptance: a fresh observation approved the changed job", flush=True)
 
 
 if __name__ == "__main__":

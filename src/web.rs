@@ -634,9 +634,9 @@ const WORK_CLASS_SQL: &str = r#"case
   when kind='mergecheck' then 'pr_recheck'
   when kind='review' then 'pr_review'
   when kind='rebase' then 'branch_update'
-  when kind='fix' then case when json_valid(d) then case
-    when coalesce(json_extract(d,'$.opt'),0)=1 then 'optimization'
-    when coalesce(json_extract(d,'$.feat'),0)=1 then 'feature'
+  when kind='fix' then case when typeof(d)='text' and json_valid(d) then case
+    when json_type(d,'$.opt')='true' then 'optimization'
+    when json_type(d,'$.feat')='true' then 'feature'
     when num=0 and pr is null and typeof(repo)='text'
       and length(trim(repo,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
       and json_type(d)='object'
@@ -678,7 +678,9 @@ const WORK_CLASS_SQL: &str = r#"case
           or length(cast(value as blob))>128)
       then 'reported_bug'
     when num=0 then 'discovered_bug'
-    else 'issue_bug' end else 'issue_bug' end
+    else 'issue_bug' end
+    when num=0 then 'discovered_bug'
+    else 'issue_bug' end
   else 'other' end"#;
 
 fn state(a: &Ax) -> Value {
@@ -3084,6 +3086,49 @@ mod t {
             );
             assert_eq!(work_class.unwrap()["class"], expected);
         }
+    }
+
+    #[test]
+    fn work_class_sql_matches_rust_for_typed_flags_and_invalid_data() {
+        let db = crate::db::Db::mem();
+        let cases = [
+            ("numeric opt", 1_i64, json!({"opt": 1}), "issue_bug"),
+            ("numeric feat", 1_i64, json!({"feat": 1}), "issue_bug"),
+            ("boolean opt", 1_i64, json!({"opt": true}), "optimization"),
+            ("boolean feat", 1_i64, json!({"feat": true}), "feature"),
+            ("array data", 0_i64, json!([]), "discovered_bug"),
+        ];
+
+        for (label, number, data, expected) in cases {
+            let id = db.run(
+                "insert into jobs(repo,num,kind,st,d) values('o/r',?,'fix','vet',?)",
+                pa![number, data.to_string()],
+            );
+            let job = db.one("select * from jobs where id=?", pa![id]).unwrap();
+            let detail_class = work_class(&job);
+            let list_class = db.one(
+                &format!("select {WORK_CLASS_SQL} as class from jobs where id=?"),
+                pa![id],
+            );
+            assert_eq!(detail_class, expected, "Rust detail class for {label}");
+            assert_eq!(
+                list_class.unwrap()["class"],
+                expected,
+                "list/history SQL class for {label}"
+            );
+        }
+
+        let id = db.run(
+            "insert into jobs(repo,num,kind,st,d) values('o/r',0,'fix','vet',?)",
+            pa!["not-json"],
+        );
+        let job = db.one("select * from jobs where id=?", pa![id]).unwrap();
+        assert_eq!(work_class(&job), "discovered_bug");
+        let list_class = db.one(
+            &format!("select {WORK_CLASS_SQL} as class from jobs where id=?"),
+            pa![id],
+        );
+        assert_eq!(list_class.unwrap()["class"], "discovered_bug");
     }
 
     #[test]
