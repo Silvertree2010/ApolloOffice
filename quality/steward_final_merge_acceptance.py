@@ -374,12 +374,22 @@ def block_provider_dispatch(root, env):
     for role in ("CLAUDE", "CODEX", "OPENCODE"):
         dispatch_marker = root / f"{role.lower()}-dispatch"
         provider = root / f"fake-{role.lower()}"
-        provider.write_text(
-            f"#!{sys.executable}\n"
-            "from pathlib import Path\n"
-            f"Path({str(dispatch_marker)!r}).touch()\n"
-            "raise SystemExit(1)\n"
+        source = [f"#!{sys.executable}", "import sys", "from pathlib import Path"]
+        if role == "CODEX":
+            # The daemon also runs this read-only quota command in the background.
+            source.extend(
+                [
+                    "if sys.argv[1:] == ['app-server']:",
+                    "    raise SystemExit(99)",
+                ]
+            )
+        source.extend(
+            [
+                f"Path({str(dispatch_marker)!r}).touch()",
+                "raise SystemExit(1)",
+            ]
         )
+        provider.write_text("\n".join(source) + "\n")
         provider.chmod(0o700)
         env[f"APOLLO_OFFICE_{role}"] = str(provider)
 
