@@ -5868,7 +5868,7 @@ mod strict_db_tests {
     fn provider_usage_migration_preserves_legacy_cost_rows_and_is_idempotent() {
         let mut c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "create table cost(id integer primary key,t int,day text,job int,repo text,w text,md text,sub int,tin int,tcw int,tcr int,tout int,usd real);
+            "create table cost(id integer primary key,t int,day text,job int,repo text default '',w text,md text,sub int default 0,tin int default 0,tcw int default 0,tcr int default 0,tout int default 0,usd real);
              insert into cost(id,t,day,repo,w,md,sub,tin,tout,usd) values(7,10,'2026-12-03','o/r','guard','anthropic:model',0,2,3,0.25);
              pragma user_version=13;",
         )
@@ -5881,9 +5881,9 @@ mod strict_db_tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, 15);
-        let legacy: (Option<String>, String, i64, i64, f64) = c
+        let legacy: (Option<String>, String, i64, i64, i64, i64, i64, f64) = c
             .query_row(
-                "select attempt,state,usage_complete,tin,usd from cost where id=7",
+                "select attempt,state,usage_complete,tin,tcw,tcr,tout,usd from cost where id=7",
                 [],
                 |row| {
                     Ok((
@@ -5892,11 +5892,14 @@ mod strict_db_tests {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
             .unwrap();
-        assert_eq!(legacy, (None, "settled".into(), 1, 2, 0.25));
+        assert_eq!(legacy, (None, "settled".into(), 1, 2, 0, 0, 3, 0.25));
     }
 
     #[test]
@@ -6118,6 +6121,40 @@ mod strict_db_tests {
     }
 
     #[test]
+    fn previous_day_usage_does_not_consume_current_token_budget() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 1, "budday": 0}));
+        let today = day();
+        let yesterday = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d")
+            .unwrap()
+            .pred_opt()
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "insert into tok(day,w,tin,tout) values(?,?,100,0)",
+                rusqlite::params![yesterday, "legacy"],
+            )
+            .unwrap();
+        assert_eq!(db.try_daily_token_usage(&yesterday).unwrap(), 100);
+
+        let receipt = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .unwrap();
+
+        assert!(receipt.day > yesterday);
+        assert_eq!(db.try_daily_token_usage(&receipt.day).unwrap(), 0);
+    }
+
+    #[test]
     fn valid_legacy_cost_row_does_not_block_token_reservation() {
         let db = Db::mem();
         db.ks("set", &json!({"tokday": 10, "budday": 0}));
@@ -6271,6 +6308,12 @@ mod strict_db_tests {
                 rusqlite::types::Value::Integer(0),
             ],
             [
+                rusqlite::types::Value::Null,
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+            ],
+            [
                 rusqlite::types::Value::Integer(0),
                 rusqlite::types::Value::Text("invalid".into()),
                 rusqlite::types::Value::Integer(0),
@@ -6354,6 +6397,31 @@ mod strict_db_tests {
                 .is_err());
             assert_eq!(db.n("select count(*) from cost", pa![]), 1);
         }
+    }
+
+    #[test]
+    fn malformed_prior_cost_token_count_blocks_duplicate_when_unlimited() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 0, "budday": 0}));
+        db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "insert into cost(day,repo,w,md,sub,state,usage_complete,tin,tcw,tcr,tout) values('2000-01-01',?,?,?,1,'settled',1,1,null,0,0)",
+                rusqlite::params!["", "guard", "anthropic:model"],
+            )
+            .unwrap();
+
+        assert!(db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+            .is_err());
+        assert_eq!(db.n("select count(*) from cost", pa![]), 1);
     }
 
     #[test]
