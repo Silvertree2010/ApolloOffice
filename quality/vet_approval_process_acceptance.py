@@ -268,7 +268,11 @@ def scenario(source_binary):
         with closing(db_connection(root)) as db, db:
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(holds),))
             db.execute("insert into kv(k,v) values('set',?)", (json.dumps(settings),))
-            db.execute("update hs set on_=0")
+            # Vet admission needs queue capacity; downstream workers remain held.
+            db.execute(
+                "insert into hs(id,ln,on_) values('local',4,1) "
+                "on conflict(id) do update set ln=4,on_=1"
+            )
             db.execute("insert into rp(full,on_,hunt,iss) values('o/r',1,0,1)")
             job_id = db.execute(
                 "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1) "
