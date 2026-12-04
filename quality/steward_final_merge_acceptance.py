@@ -18,6 +18,11 @@ from watcher_process_acceptance import (
     running,
 )
 
+TRACKED_REBASE_VIEW_FIELDS = (
+    "number,state,mergeable,title,url,isDraft,headRefOid,baseRefOid,baseRefName,"
+    "updatedAt,headRepositoryOwner,headRepository,headRefName"
+)
+
 
 def github():
     root = Path(os.environ["STEWARD_FIXTURE"])
@@ -131,8 +136,9 @@ def github():
         if fixture.get("new_pr_during_revalidation") and previous >= 2:
             rows.append(fixture["new_pr_rest"])
         return out(rows)
-    if args[:5] == ["pr", "view", "1", "-R", "o/r"] and fixture.get("tracked_rebase_route"):
-        record("tracked-rebase-detail")
+    if (args == ["pr", "view", "1", "-R", "o/r", "--json", TRACKED_REBASE_VIEW_FIELDS]
+            and fixture.get("tracked_rebase_route")):
+        record("tracked-rebase-route-detail")
         return out(fixture["tracked_rebase_detail"])
     if args[:4] == ["pr", "list", "-R", "o/r"] and fixture.get("parallel_candidate"):
         return out([fixture["detail"], fixture["peer_detail"]])
@@ -363,6 +369,8 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "default_branch": "main",
                     "base": "main",
                     "test_cmd": "fixture-test",
+                    "seen": True,
+                    "comment_seen_at": timestamp,
                 }
                 db.execute("update prs set d=? where repo='o/r' and num=1",
                            (json.dumps(tracked_snapshot),))
@@ -421,7 +429,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             assert not list(root.glob(f"{stage}-mutation-*"))
             assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
             if tracked_rebase_route:
-                assert not list(root.glob(f"{stage}-tracked-rebase-detail-*"))
+                assert not list(root.glob(f"{stage}-tracked-rebase-route-detail-*"))
             with closing(db_connection(root)) as db:
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
@@ -442,7 +450,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 return (
                     bool(candidates)
                     and candidates[0].get("base_revalidation", {}).get("status") == "verified"
-                    and bool(list(root.glob(f"{stage}-tracked-rebase-detail-*")))
+                    and bool(list(root.glob(f"{stage}-tracked-rebase-route-detail-*")))
                     and jobs == [(1, "rebase", "ready")]
                 )
 
@@ -453,7 +461,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 assert db.execute(
                     "select num,kind,st from jobs order by id"
                 ).fetchall() == [(1, "rebase", "ready")]
-            assert list(root.glob(f"{stage}-tracked-rebase-detail-*"))
+            assert list(root.glob(f"{stage}-tracked-rebase-route-detail-*"))
             assert not list(root.glob(f"{stage}-mutation-*"))
             assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
             assert not (root / "merged").exists()
