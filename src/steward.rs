@@ -420,22 +420,32 @@ fn cause_statement_fingerprint(pr: &Value) -> Option<String> {
     }
     let body = pr["body"].as_str().filter(|body| body.len() <= 32 * 1024)?;
     let mut cause_count = 0;
-    let mut in_fence: Option<char> = None;
+    let mut in_fence: Option<(char, usize)> = None;
     let mut cause_lines = Vec::new();
     let mut collecting = false;
     let mut ended_by_fix = false;
 
     for line in body.lines() {
         let trimmed = line.trim();
-        if let Some(marker) = in_fence {
-            if trimmed.starts_with(&format!("{marker}{marker}{marker}")) {
+        if let Some((marker, opening_len)) = in_fence {
+            let closing_len = trimmed
+                .chars()
+                .take_while(|character| *character == marker)
+                .count();
+            if closing_len >= opening_len && trimmed[closing_len..].trim().is_empty() {
                 in_fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = trimmed.chars().next();
-            continue;
+        if let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
+            let opening_len = trimmed
+                .chars()
+                .take_while(|character| *character == marker)
+                .count();
+            if opening_len >= 3 {
+                in_fence = Some((marker, opening_len));
+                continue;
+            }
         }
         if let Some(heading) = trimmed
             .strip_prefix("## ")
@@ -2047,6 +2057,7 @@ mod tests {
             "302",
             "A MISSING ownership check lets a foreign workspace write\ncredentials."
         ));
+        assert!(cause_statement_fingerprint(&first).is_some());
 
         let plan = change_plan(&[first.clone(), second.clone()]);
         assert_eq!(plan["suggested_groups"].as_array().unwrap().len(), 1);
@@ -2102,7 +2113,7 @@ mod tests {
             );
         }
 
-        let mut failed_tests = second;
+        let mut failed_tests = second.clone();
         failed_tests["statusCheckRollup"] = json!([
             {"name":"test-suite","conclusion":"FAILURE"}
         ]);
@@ -2113,7 +2124,7 @@ mod tests {
                 .is_empty()
         );
 
-        let mut feature = first;
+        let mut feature = first.clone();
         feature["body"] =
             json!("Closes #301\n\n## Why\nSame statement.\n\n## Change\nFeature body.");
         let mut other_feature = sample(33, "src/third.rs", "303");
@@ -2123,6 +2134,31 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+
+        let fenced_body = format!(
+            "Closes #301\n\n````markdown\n```\n## Cause\n{cause}\n## Fix\nReject writes outside the workspace.\n```\n````"
+        );
+        let mut fenced_first = first.clone();
+        fenced_first["body"] = json!(&fenced_body);
+        assert!(cause_statement_fingerprint(&fenced_first).is_none());
+
+        let valid_after_fence = format!(
+            "````markdown\n## Cause\nnot a cause section\n`````\n\n{}",
+            body("301", cause)
+        );
+        fenced_first["body"] = json!(valid_after_fence);
+        assert!(cause_statement_fingerprint(&fenced_first).is_some());
+
+        let mut fenced_second = second.clone();
+        fenced_second["body"] = json!(format!(
+            "Closes #302\n\n````markdown\n```\n## Cause\n{cause}\n## Fix\nReject writes outside the workspace.\n```\n````"
+        ));
+        assert!(
+            change_plan(&[fenced_first, fenced_second])["suggested_groups"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

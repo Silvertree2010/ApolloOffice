@@ -131,6 +131,9 @@ def github():
         if fixture.get("new_pr_during_revalidation") and previous >= 2:
             rows.append(fixture["new_pr_rest"])
         return out(rows)
+    if args[:5] == ["pr", "view", "1", "-R", "o/r"] and fixture.get("tracked_rebase_route"):
+        record("tracked-rebase-detail")
+        return out(fixture["tracked_rebase_detail"])
     if args[:4] == ["pr", "list", "-R", "o/r"] and fixture.get("parallel_candidate"):
         return out([fixture["detail"], fixture["peer_detail"]])
     if args == ["api", f"repos/o/r/git/commits/{HEAD}"]:
@@ -238,7 +241,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
              parallel_candidate=False, stale_plan_base=False,
              drift_during_revalidation=False, common_cause_group=False,
              new_pr_during_revalidation=False, plan_branch_unavailable=False,
-             plan_branch_malformed=False):
+             plan_branch_malformed=False, tracked_rebase_route=False):
     with acceptance_directory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -269,6 +272,8 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
         fixture = {"rest": rest, "detail": detail, "local_mode": local_mode}
         if parallel_candidate or common_cause_group:
             detail["body"] = "Fixes #10001"
+            if tracked_rebase_route:
+                detail["mergeStateStatus"] = "DIRTY"
             if common_cause_group:
                 detail["body"] = (
                     "Fixes #10001\n\n## Cause\n"
@@ -308,6 +313,23 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                            plan_branch_unavailable=plan_branch_unavailable,
                            plan_branch_malformed=plan_branch_malformed,
                            peer_rest=peer_rest, peer_detail=peer_detail)
+            if tracked_rebase_route:
+                fixture["tracked_rebase_route"] = True
+                fixture["tracked_rebase_detail"] = {
+                    "number": 1,
+                    "state": "OPEN",
+                    "mergeable": "CONFLICTING",
+                    "headRefOid": HEAD,
+                    "baseRefOid": BASE,
+                    "baseRefName": "main",
+                    "updatedAt": timestamp,
+                    "isDraft": False,
+                    "headRepositoryOwner": {"login": "tester"},
+                    "headRepository": {"name": "r"},
+                    "headRefName": "fix",
+                    "title": "Fixture conflict",
+                    "url": "https://github.com/o/r/pull/1",
+                }
             if new_pr_during_revalidation:
                 fixture["new_pr_during_revalidation"] = True
                 fixture["new_pr_rest"] = {
@@ -326,10 +348,24 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                        env=env, cwd=root, check=True, capture_output=True, timeout=20)
         with closing(db_connection(root)) as db, db:
             roles = ("scout", "guard", "vet", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
-            db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
+            holds = dict.fromkeys(roles, True)
+            # Keep providers idle, but explicitly allow the synchronous
+            # Steward conflict route exercised by this fixture.
+            holds["watcher"] = False
+            db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(holds),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
+            if tracked_rebase_route:
+                tracked_snapshot = {
+                    "watcher_head": HEAD,
+                    "watcher_base_sha": BASE,
+                    "default_branch": "main",
+                    "base": "main",
+                    "test_cmd": "fixture-test",
+                }
+                db.execute("update prs set d=? where repo='o/r' and num=1",
+                           (json.dumps(tracked_snapshot),))
             if local_mode:
                 # Explicit fixture opt-in only, not a production policy change.
                 db.execute("update rp set local_merge=1,ci='fixture-ci' where full='o/r'")
@@ -384,10 +420,44 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             assert not (root / "merged").exists()
             assert not list(root.glob(f"{stage}-mutation-*"))
             assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
+            if tracked_rebase_route:
+                assert not list(root.glob(f"{stage}-tracked-rebase-detail-*"))
             with closing(db_connection(root)) as db:
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
             print("F10: changed parallel-plan base blocked before merge reservation or PUT", flush=True)
+            return
+
+        if tracked_rebase_route:
+            stage = "plan-route-stable-control"
+            (root / "stage").write_text(stage)
+
+            def stable_route_admitted():
+                report = read_value(root, "steward:o/r") or {}
+                candidates = report.get("change_plan", {}).get("parallel_candidates", [])
+                with closing(db_connection(root)) as db:
+                    jobs = db.execute(
+                        "select num,kind,st from jobs order by id"
+                    ).fetchall()
+                return (
+                    bool(candidates)
+                    and candidates[0].get("base_revalidation", {}).get("status") == "verified"
+                    and bool(list(root.glob(f"{stage}-tracked-rebase-detail-*")))
+                    and jobs == [(1, "rebase", "ready")]
+                )
+
+            with running(binary, root, env) as process:
+                wait_for(root, process, stable_route_admitted,
+                         "stable parallel plan downstream route control")
+            with closing(db_connection(root)) as db:
+                assert db.execute(
+                    "select num,kind,st from jobs order by id"
+                ).fetchall() == [(1, "rebase", "ready")]
+            assert list(root.glob(f"{stage}-tracked-rebase-detail-*"))
+            assert not list(root.glob(f"{stage}-mutation-*"))
+            assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
+            assert not (root / "merged").exists()
+            print("F10: verified plan allowed the existing tracked-rebase route", flush=True)
             return
 
         if local_mode:
@@ -671,6 +741,10 @@ if __name__ == "__main__":
             pool.submit(scenario, binary, parallel_candidate=True),
             pool.submit(scenario, binary, common_cause_group=True),
             pool.submit(scenario, binary, parallel_candidate=True, stale_plan_base=True),
+            pool.submit(scenario, binary, parallel_candidate=True, stale_plan_base=True,
+                        tracked_rebase_route=True),
+            pool.submit(scenario, binary, parallel_candidate=True,
+                        tracked_rebase_route=True),
             pool.submit(scenario, binary, parallel_candidate=True, drift_during_revalidation=True),
             pool.submit(scenario, binary, parallel_candidate=True, new_pr_during_revalidation=True),
             pool.submit(scenario, binary, parallel_candidate=True, plan_branch_unavailable=True),
