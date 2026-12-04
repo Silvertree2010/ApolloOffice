@@ -440,7 +440,7 @@ pub fn ready(a: &Ax) -> bool {
     staged_file_matches(&staged(a), &checksum).unwrap_or(false)
 }
 
-/// Reports whether no admitted job or merge is still running.
+/// Reports whether no admitted job, merge, or machine setup is still running.
 pub fn idle(a: &Ax) -> bool {
     // Release each mutex before checking the SQLite state: workers may lock
     // these structures in a different order.
@@ -457,6 +457,12 @@ pub fn idle(a: &Ax) -> bool {
         return false;
     }
     if !a.cache_maintenance.lock().unwrap().is_empty() {
+        return false;
+    }
+    if !a.host_setup.lock().unwrap().is_empty() {
+        return false;
+    }
+    if !a.host_ing.lock().unwrap().is_empty() {
         return false;
     }
     // A queued 'submit' row may be retried after a machine error. Only
@@ -827,6 +833,28 @@ mod t {
         assert!(!reserve_install(&a, true));
         a.cache_maintenance.lock().unwrap().clear();
         assert!(idle(&a));
+        a.host_setup.lock().unwrap().insert("worker".into());
+        assert!(!idle(&a));
+        assert!(!reserve_install(&a, true));
+        a.host_setup.lock().unwrap().remove("worker");
+        a.host_ing.lock().unwrap().insert(
+            "worker".into(),
+            crate::sh::Ho {
+                id: "worker".into(),
+                ssh: String::new(),
+                dk: true,
+                ln: 1,
+                ci: 1,
+                gb: 50,
+                on: true,
+                no: Vec::new(),
+                cpu: 0,
+            },
+        );
+        assert!(!idle(&a));
+        assert!(!reserve_install(&a, true));
+        a.host_ing.lock().unwrap().clear();
+        assert!(idle(&a));
         a.db.0
             .lock()
             .unwrap()
@@ -847,6 +875,7 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-drain-test/apollo-office"),
         ));
+        a.db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         a.db.run(
             "insert or ignore into rp(full,ci) values('sample/repo','true'),('other/repo','true')",
             crate::pa![],
@@ -881,6 +910,7 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-cancel-test/apollo-office"),
         ));
+        a.db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         assert!(request_drain(&a));
         cancel_watcher_drain(&a);
         assert!(!a.drain.load(std::sync::atomic::Ordering::SeqCst));

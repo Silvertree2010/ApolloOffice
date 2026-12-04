@@ -2519,6 +2519,7 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn kd(&self, k: &str) {
         self.run("delete from kv where k=?", crate::pa![k.to_string()]);
     }

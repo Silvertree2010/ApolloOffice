@@ -74,6 +74,7 @@ mod t {
         let a = std::sync::Arc::new(crate::app::App::new(
             crate::db::Db::mem(), path.clone(), 1, "x".into(),
         ));
+        a.db.run("insert into hs(id,on_) values('local',1)", pa![]);
         a.db.run("insert into rp(full,ci) values('o/r','true'),('o/other','true')", pa![]);
         a.db.run("insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready'),(2,'o/other','fix','ready')", pa![]);
         let marker = json!({"sha":"a".repeat(40),"t":1});
@@ -3052,6 +3053,122 @@ mod t {
         std::mem::drop(reservation);
         assert!(admit(&a, "o/r", "alias-b", id));
         assert!(IdleCacheGuard::claim(&a, "alias-a").is_none());
+    }
+
+    #[test]
+    fn host_snapshot_reservation_rejects_a_changed_docker_target() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('worker','first@example',1,1,1)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::path::PathBuf::from("/tmp/apollo-host-snapshot-test"),
+            1,
+            "apollo-office".into(),
+        ));
+        let first = crate::sh::ho(&a, "worker").unwrap();
+        a.host_ens
+            .lock()
+            .unwrap()
+            .insert(first.id.clone(), first.clone());
+        assert!(docker_host_ensured(&a, &first));
+        let reservation = IdleCacheGuard::claim_configured(&a, &first).unwrap();
+        std::mem::drop(reservation);
+
+        a.db.run(
+            "update hs set ssh='second@example' where id='worker'",
+            pa![],
+        );
+        assert!(IdleCacheGuard::claim_configured(&a, &first).is_none());
+        assert!(!docker_host_ensured(&a, &first));
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+
+        let second = crate::sh::ho(&a, "worker").unwrap();
+        assert!(!docker_host_ensured(&a, &second));
+        a.host_ens
+            .lock()
+            .unwrap()
+            .insert(second.id.clone(), second.clone());
+        assert!(docker_host_ensured(&a, &second));
+        assert!(IdleCacheGuard::claim_configured(&a, &second).is_some());
+    }
+
+    #[test]
+    fn docker_readiness_is_not_published_without_exact_persistence() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('docker','',1,1,1)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::path::PathBuf::from("/tmp/apollo-host-readiness-test"),
+            1,
+            "apollo-office".into(),
+        ));
+        let expected = crate::sh::ho(&a, "docker").unwrap();
+
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_docker_readiness before insert on kv when new.k='up:docker'
+             begin select raise(ignore); end;",
+        ).unwrap();
+        assert!(!record_docker_host_ensured(&a, &expected));
+        assert!(!docker_host_ensured(&a, &expected));
+        assert!(a.host_ens.lock().unwrap().is_empty());
+        a.db.0.lock().unwrap().execute_batch("drop trigger ignore_docker_readiness").unwrap();
+
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_docker_readiness after insert on kv when new.k='up:docker'
+             begin update kv set v='false' where k='up:docker'; end;",
+        ).unwrap();
+        assert!(!record_docker_host_ensured(&a, &expected));
+        assert!(!docker_host_ensured(&a, &expected));
+        assert!(a.host_ens.lock().unwrap().is_empty());
+        a.db.0.lock().unwrap().execute_batch("drop trigger mutate_docker_readiness").unwrap();
+
+        assert!(record_docker_host_ensured(&a, &expected));
+        assert!(docker_host_ensured(&a, &expected));
+        assert_eq!(a.db.try_kg("up:docker").unwrap(), Some(json!(true)));
+    }
+
+    #[test]
+    fn final_admission_rejects_hosts_during_setup_and_after_removal_or_disable() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('worker','',1,0,1)",
+            pa![],
+        );
+        db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+        let job = db.jnew("o/r", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+
+        a.db.ks("host_setup:worker", &json!({"pending": true}));
+        assert!(!admit(&a, "o/r", "worker", job));
+        assert!(a.act.lock().unwrap().is_empty());
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
+        a.db.kd("host_setup:worker");
+
+        a.host_setup.lock().unwrap().insert("worker".into());
+        assert!(!admit(&a, "o/r", "worker", job));
+        assert!(a.act.lock().unwrap().is_empty());
+        assert!(a.lk.lock().unwrap().is_empty());
+        a.host_setup.lock().unwrap().remove("worker");
+
+        a.db.run("update hs set on_=0 where id='worker'", pa![]);
+        assert!(!admit(&a, "o/r", "worker", job));
+        assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
+        a.db.run("delete from hs where id='worker'", pa![]);
+        assert!(!admit(&a, "o/r", "worker", job));
+        assert!(a.act.lock().unwrap().is_empty());
+        assert!(a.lk.lock().unwrap().is_empty());
     }
 
     #[test]
