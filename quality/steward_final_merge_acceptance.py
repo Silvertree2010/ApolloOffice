@@ -823,8 +823,17 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 assert not list(root.glob(f"{stage}-recovery-post-issue-inventory-*"))
                 assert not list(root.glob(f"{stage}-mutation-*"))
                 assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
-                for role in ("claude", "codex", "opencode"):
-                    assert not (root / f"{role}-dispatch").exists()
+                dispatched_roles = [
+                    role
+                    for role in ("claude", "codex", "opencode")
+                    if (root / f"{role}-dispatch").exists()
+                ]
+                assert not dispatched_roles, (
+                    f"{stage}: unexpected provider dispatch; roles={dispatched_roles}, "
+                    f"late_drift={plan_branch_late_drift}, "
+                    f"final_unavailable={plan_branch_final_unavailable}, "
+                    f"tracked_rebase_route={tracked_rebase_route}"
+                )
                 assert read_value(root, "steward:merge_attempt:o/r#1") is None
                 assert read_value(root, "steward:update:o/r#1") is None
                 with closing(db_connection(root)) as db:
