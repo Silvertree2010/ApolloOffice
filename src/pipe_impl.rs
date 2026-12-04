@@ -7123,6 +7123,21 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     {
         return false;
     }
+    if a.host_setup.lock().unwrap().contains(host) {
+        return false;
+    }
+    let Some(host_config) = ho(a, host).filter(|config| config.on) else {
+        return false;
+    };
+    if !matches!(
+        a.db.try_n(
+            "select exists(select 1 from kv where k=?)",
+            pa![format!("host_setup:{host}")]
+        ),
+        Ok(0)
+    ) {
+        return false;
+    }
     if !matches!(
         a.db.try_n("select count(*) from rp where full=?", pa![repo.to_string()]),
         Ok(1)
@@ -7154,15 +7169,20 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
         return false;
     }
     let hunter_limit = if is_hunt { hn(a) } else { 0 };
-    if docker_cache_target(a, host)
+    if docker_cache_target_for(&host_config)
         .is_some_and(|target| a.cache_maintenance.lock().unwrap().contains(&target))
     {
         return false;
     }
-    let capacity = ho(a,host).map(|h| crate::resources::host_capacity(a,host,h.ln).0);
+    let capacity = crate::resources::host_capacity(a, host, host_config.ln).0;
     let mut active = a.act.lock().unwrap();
     let mut locked = a.lk.lock().unwrap();
-    if capacity.is_some_and(|cap| active.iter().filter(|entry| entry.split_once(' ').is_some_and(|(_,h)| h==host)).count() as i64 >= cap) {
+    if active
+        .iter()
+        .filter(|entry| entry.split_once(' ').is_some_and(|(_, h)| h == host))
+        .count() as i64
+        >= capacity
+    {
         return false;
     }
     let claim = format!("{repo} {host}");
@@ -7582,19 +7602,68 @@ async fn lane(a: Ax, h: String, k: i64) {
     a.lanes.lock().unwrap().remove(&key);
 }
 
-static ENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-static ING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// Diagnostic snapshot of the build-container readiness per host:
 /// returns (ensured, preparing) host ids so the UI can distinguish a host
 /// that is ready from one still running `ensure` (the "preparing the build
 /// container" step) instead of leaving it looking silently idle.
-pub fn ensure_state() -> (Vec<String>, Vec<String>) {
-    let ens = ENS.lock().unwrap().iter().cloned().collect();
-    let ing = ING.lock().unwrap().iter().cloned().collect();
+pub fn ensure_state(a: &Ax) -> (Vec<String>, Vec<String>) {
+    let ens = a.host_ens.lock().unwrap().clone();
+    let ing = a.host_ing.lock().unwrap().clone();
+    let ens = ens
+        .into_iter()
+        .filter_map(|(id, expected)| {
+            crate::sh::ho(a, &id)
+                .filter(|current| current == &expected)
+                .map(|_| id)
+        })
+        .collect();
+    let ing = ing
+        .into_iter()
+        .filter_map(|(id, expected)| {
+            crate::sh::ho(a, &id)
+                .filter(|current| current == &expected)
+                .map(|_| id)
+        })
+        .collect();
     (ens, ing)
+}
+
+fn docker_host_ensured(a: &Ax, expected: &crate::sh::Ho) -> bool {
+    crate::sh::ho(a, &expected.id).as_ref() == Some(expected)
+        && a.host_ens
+        .lock()
+        .unwrap()
+        .get(&expected.id)
+        .is_some_and(|configured| configured == expected)
+}
+
+fn record_docker_host_ensured(a: &Ax, expected: &crate::sh::Ho) -> bool {
+    let _transition = a.update_transition.lock().unwrap();
+    if !expected.dk
+        || crate::sh::ho(a, &expected.id).as_ref() != Some(expected)
+        || a.host_setup.lock().unwrap().contains(&expected.id)
+        || !matches!(
+            a.db.try_n(
+                "select exists(select 1 from kv where k=?)",
+                pa![format!("host_setup:{}", expected.id)]
+            ),
+            Ok(0)
+        )
+    {
+        return false;
+    }
+    let key = format!("up:{}", expected.id);
+    if a.db.try_ks(&key, &json!(true)).is_err()
+        || !matches!(a.db.try_kg(&key), Ok(Some(Value::Bool(true))))
+        || crate::sh::ho(a, &expected.id).as_ref() != Some(expected)
+    {
+        return false;
+    }
+    a.host_ens
+        .lock()
+        .unwrap()
+        .insert(expected.id.clone(), expected.clone());
+    true
 }
 
 // A cancellation can arrive after a worker persists its retry but before
@@ -7674,19 +7743,44 @@ pub async fn lanes(a: Ax) {
             if !x.on {
                 continue;
             }
-            if x.dk && !ENS.lock().unwrap().contains(&x.id) {
-                if ING.lock().unwrap().insert(x.id.clone()) {
-                    let (a2, id) = (a.clone(), x.id.clone());
+            if x.dk && !docker_host_ensured(&a, &x) {
+                let preparing = {
+                    let _transition = a.update_transition.lock().unwrap();
+                    let current = ho(&a, &x.id);
+                    let pending = a.db.try_n(
+                        "select exists(select 1 from kv where k=?)",
+                        pa![format!("host_setup:{}", x.id)],
+                    );
+                    if current.as_ref() != Some(&x)
+                        || a.host_setup.lock().unwrap().contains(&x.id)
+                        || !matches!(pending, Ok(0))
+                    {
+                        false
+                    } else {
+                        let mut in_progress = a.host_ing.lock().unwrap();
+                        if in_progress.contains_key(&x.id) {
+                            false
+                        } else {
+                            in_progress.insert(x.id.clone(), x.clone());
+                            true
+                        }
+                    }
+                };
+                if preparing {
+                    let (a2, expected) = (a.clone(), x.clone());
                     tokio::spawn(async move {
+                        let id = expected.id.clone();
                         a2.say("ci", &format!("[{id}] preparing the build container"), None);
-                        match crate::sh::ensure(&a2, &id).await {
+                        match crate::sh::ensure_configured(&a2, &expected).await {
                             Ok(()) => {
-                                a2.db.ks(&format!("up:{id}"), &json!(true));
-                                ENS.lock().unwrap().insert(id.clone());
+                                record_docker_host_ensured(&a2, &expected);
                             }
                             Err(m) => a2.say("ci", &format!("[{id}] machine not ready: {m}"), None),
                         }
-                        ING.lock().unwrap().remove(&id);
+                        let mut in_progress = a2.host_ing.lock().unwrap();
+                        if in_progress.get(&id) == Some(&expected) {
+                            in_progress.remove(&id);
+                        }
                     });
                 }
                 continue;
@@ -7744,6 +7838,10 @@ async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
 /// pointing at the same local or SSH Docker target must share one reservation.
 fn docker_cache_target(a: &Ax, host: &str) -> Option<String> {
     let configured = crate::sh::ho(a, host)?;
+    docker_cache_target_for(&configured)
+}
+
+fn docker_cache_target_for(configured: &crate::sh::Ho) -> Option<String> {
     if !configured.dk {
         return None;
     }
@@ -7765,10 +7863,62 @@ impl IdleCacheGuard {
     pub(crate) fn claim(a: &Ax, host: &str) -> Option<Self> {
         // The same lock serializes admission and cache-cleanup reservation.
         let _transition = a.update_transition.lock().unwrap();
-        if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+        if a.drain.load(std::sync::atomic::Ordering::SeqCst)
+            || a.host_setup.lock().unwrap().contains(host)
+            || !matches!(
+                a.db.try_n(
+                    "select exists(select 1 from kv where k=?)",
+                    pa![format!("host_setup:{host}")]
+                ),
+                Ok(0)
+            )
+        {
             return None;
         }
         let target = docker_cache_target(a, host)?;
+        Self::claim_target(a, target)
+    }
+
+    pub(crate) fn claim_configured(a: &Ax, expected: &crate::sh::Ho) -> Option<Self> {
+        Self::claim_configured_inner(a, expected, false)
+    }
+
+    pub(crate) fn claim_configured_for_setup(
+        a: &Ax,
+        expected: &crate::sh::Ho,
+    ) -> Option<Self> {
+        Self::claim_configured_inner(a, expected, true)
+    }
+
+    fn claim_configured_inner(
+        a: &Ax,
+        expected: &crate::sh::Ho,
+        setup_authorized: bool,
+    ) -> Option<Self> {
+        let _transition = a.update_transition.lock().unwrap();
+        if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let setup_active = a.host_setup.lock().unwrap().contains(&expected.id);
+        let pending = a.db.try_n(
+            "select exists(select 1 from kv where k=?)",
+            pa![format!("host_setup:{}", expected.id)],
+        );
+        let expected_pending = if setup_authorized { 1 } else { 0 };
+        if setup_active != setup_authorized
+            || !matches!(pending, Ok(value) if value == expected_pending)
+        {
+            return None;
+        }
+        let configured = crate::sh::ho(a, &expected.id)?;
+        if configured != *expected {
+            return None;
+        }
+        let target = docker_cache_target_for(&configured)?;
+        Self::claim_target(a, target)
+    }
+
+    fn claim_target(a: &Ax, target: String) -> Option<Self> {
         let active_hosts: Vec<String> = a
             .act
             .lock()

@@ -486,10 +486,413 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
     Ok(())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HostRecord {
+    id: String,
+    ssh: String,
+    dk: i64,
+    ln: i64,
+    ci: i64,
+    gb: i64,
+    raw: i64,
+    on: i64,
+    t0: i64,
+    no: String,
+    cpu: i64,
+}
+
+impl HostRecord {
+    fn setup_receipt(&self) -> String {
+        json!({
+            "id": self.id,
+            "ssh": self.ssh,
+            "dk": self.dk,
+            "ln": self.ln,
+            "ci": self.ci,
+            "gb": self.gb,
+            "raw": self.raw,
+            "on": self.on,
+            "t0": self.t0,
+            "no": self.no,
+            "cpu": self.cpu,
+        })
+        .to_string()
+    }
+
+    fn worker_config(&self) -> crate::sh::Ho {
+        crate::sh::Ho {
+            id: self.id.clone(),
+            ssh: self.ssh.clone(),
+            dk: self.dk == 1,
+            ln: self.ln.clamp(1, 8),
+            ci: self.ci.clamp(1, 8),
+            gb: self.gb.max(5),
+            on: self.on == 1,
+            no: self
+                .no
+                .split([',', ' '])
+                .map(|value| value.trim().to_lowercase())
+                .filter(|value| !value.is_empty())
+                .collect(),
+            cpu: self.cpu.max(0),
+        }
+    }
+}
+
+fn host_record(
+    connection: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<HostRecord>> {
+    use rusqlite::OptionalExtension;
+
+    connection
+        .query_row(
+            "select id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu from hs
+             where id=? and typeof(id)='text' and typeof(ssh)='text'
+             and typeof(dk)='integer' and typeof(ln)='integer' and typeof(ci)='integer'
+             and typeof(gb)='integer' and typeof(raw)='integer' and typeof(on_)='integer'
+             and typeof(t0)='integer' and typeof(no)='text' and typeof(cpu)='integer'",
+            [id],
+            |row| {
+                Ok(HostRecord {
+                    id: row.get(0)?,
+                    ssh: row.get(1)?,
+                    dk: row.get(2)?,
+                    ln: row.get(3)?,
+                    ci: row.get(4)?,
+                    gb: row.get(5)?,
+                    raw: row.get(6)?,
+                    on: row.get(7)?,
+                    t0: row.get(8)?,
+                    no: row.get(9)?,
+                    cpu: row.get(10)?,
+                })
+            },
+        )
+        .optional()
+}
+
+fn host_readiness_exists(connection: &rusqlite::Connection, id: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "select exists(select 1 from kv where k=?)",
+        [format!("up:{id}")],
+        |row| row.get(0),
+    )
+}
+
+fn host_readiness_matches(
+    connection: &rusqlite::Connection,
+    id: &str,
+    expected_ready: bool,
+) -> rusqlite::Result<bool> {
+    if !expected_ready {
+        return Ok(!host_readiness_exists(connection, id)?);
+    }
+    use rusqlite::OptionalExtension;
+
+    let value: Option<String> = connection
+        .query_row(
+            "select v from kv where k=? and typeof(v)='text'",
+            [format!("up:{id}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("true"))
+}
+
+fn host_setup_key(id: &str) -> String {
+    format!("host_setup:{id}")
+}
+
+fn host_setup_exists(connection: &rusqlite::Connection, id: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "select exists(select 1 from kv where k=?)",
+        [host_setup_key(id)],
+        |row| row.get(0),
+    )
+}
+
+fn host_setup_value(
+    connection: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+
+    connection
+        .query_row(
+            "select v from kv where k=? and typeof(v)='text'",
+            [host_setup_key(id)],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+fn write_host_setup(
+    transaction: &rusqlite::Transaction<'_>,
+    expected: &HostRecord,
+) -> rusqlite::Result<()> {
+    let key = host_setup_key(&expected.id);
+    let value = expected.setup_receipt();
+    let changed = transaction.execute(
+        "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+        rusqlite::params![key, value],
+    )?;
+    if changed != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let stored: String = transaction.query_row(
+        "select v from kv where k=? and typeof(v)='text'",
+        [host_setup_key(&expected.id)],
+        |row| row.get(0),
+    )?;
+    if stored != expected.setup_receipt() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn clear_host_setup(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+    expected: Option<&str>,
+) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+
+    let key = host_setup_key(id);
+    let current: Option<String> = transaction
+        .query_row(
+            "select v from kv where k=? and typeof(v)='text'",
+            [&key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if expected.is_some_and(|expected| current.as_deref() != Some(expected)) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let existed: bool =
+        transaction.query_row("select exists(select 1 from kv where k=?)", [&key], |row| {
+            row.get(0)
+        })?;
+    let changed = transaction.execute("delete from kv where k=?", [&key])?;
+    let expected_changes = if existed { 1 } else { 0 };
+    if changed != expected_changes || host_setup_exists(transaction, id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn write_host_readiness(transaction: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    let key = format!("up:{id}");
+    let value = json!(true).to_string();
+    let changed = transaction.execute(
+        "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+        rusqlite::params![key, value],
+    )?;
+    if changed != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let stored: String = transaction.query_row(
+        "select v from kv where k=? and typeof(v)='text'",
+        [format!("up:{id}")],
+        |row| row.get(0),
+    )?;
+    if stored != "true" {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn preserve_host_setup_pending(db: &crate::db::Db, expected: &HostRecord) -> rusqlite::Result<()> {
+    let mut connection = db.0.lock().unwrap();
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !host_setup_exists(&transaction, &expected.id)? {
+        write_host_setup(&transaction, expected)?;
+    }
+    transaction.commit()?;
+    if !host_setup_exists(&connection, &expected.id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn clear_host_readiness(transaction: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    let key = format!("up:{id}");
+    let existed = host_readiness_exists(transaction, id)?;
+    let changed = transaction.execute("delete from kv where k=?", [key.as_str()])?;
+    let expected_changes = if existed { 1 } else { 0 };
+    if changed != expected_changes || host_readiness_exists(transaction, id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn save_host_config(db: &crate::db::Db, requested: HostRecord) -> rusqlite::Result<HostRecord> {
+    use rusqlite::OptionalExtension;
+
+    let mut connection = db.0.lock().unwrap();
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let prior_t0: Option<i64> = transaction
+        .query_row("select t0 from hs where id=?", [&requested.id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let expected = HostRecord {
+        t0: prior_t0.unwrap_or(requested.t0),
+        ..requested.clone()
+    };
+    let changed = transaction.execute(
+        "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu) values(?,?,?,?,?,?,?,?,?,?,?)
+         on conflict(id) do update set ssh=excluded.ssh, dk=excluded.dk, ln=excluded.ln,
+         ci=excluded.ci, gb=excluded.gb, raw=excluded.raw, on_=excluded.on_,
+         no=excluded.no, cpu=excluded.cpu",
+        rusqlite::params![
+            requested.id,
+            requested.ssh,
+            requested.dk,
+            requested.ln,
+            requested.ci,
+            requested.gb,
+            requested.raw,
+            requested.on,
+            requested.t0,
+            requested.no,
+            requested.cpu
+        ],
+    )?;
+    if changed != 1 || host_record(&transaction, &expected.id)? != Some(expected.clone()) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    clear_host_readiness(&transaction, &expected.id)?;
+    write_host_setup(&transaction, &expected)?;
+    transaction.commit()?;
+
+    let setup_value = expected.setup_receipt();
+    if host_record(&connection, &expected.id)? != Some(expected.clone())
+        || host_readiness_exists(&connection, &expected.id)?
+        || host_setup_value(&connection, &expected.id)?.as_deref() != Some(&setup_value)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    crate::app::chg();
+    Ok(expected)
+}
+
+fn complete_host_setup(db: &crate::db::Db, expected: &HostRecord) -> rusqlite::Result<()> {
+    let mut connection = db.0.lock().unwrap();
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if host_record(&transaction, &expected.id)? != Some(expected.clone()) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let setup_value: String = transaction.query_row(
+        "select v from kv where k=? and typeof(v)='text'",
+        [host_setup_key(&expected.id)],
+        |row| row.get(0),
+    )?;
+    if setup_value != expected.setup_receipt() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if expected.dk == 1 {
+        write_host_readiness(&transaction, &expected.id)?;
+    }
+    clear_host_setup(&transaction, &expected.id, Some(&setup_value))?;
+    if host_record(&transaction, &expected.id)? != Some(expected.clone())
+        || host_setup_exists(&transaction, &expected.id)?
+        || !host_readiness_matches(&transaction, &expected.id, expected.dk == 1)?
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    transaction.commit()?;
+
+    let verified = host_record(&connection, &expected.id)? == Some(expected.clone())
+        && !host_setup_exists(&connection, &expected.id)?
+        && host_readiness_matches(&connection, &expected.id, expected.dk == 1)?;
+    if !verified {
+        drop(connection);
+        preserve_host_setup_pending(db, expected)?;
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    crate::app::chg();
+    Ok(())
+}
+
+fn remove_host_config(db: &crate::db::Db, id: &str) -> rusqlite::Result<()> {
+    let mut connection = db.0.lock().unwrap();
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let existed: bool =
+        transaction.query_row("select exists(select 1 from hs where id=?)", [id], |row| {
+            row.get(0)
+        })?;
+    let changed = transaction.execute("delete from hs where id=?", [id])?;
+    let expected_changes = if existed { 1 } else { 0 };
+    if changed != expected_changes {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let remains: bool =
+        transaction.query_row("select exists(select 1 from hs where id=?)", [id], |row| {
+            row.get(0)
+        })?;
+    if remains {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    clear_host_readiness(&transaction, id)?;
+    clear_host_setup(&transaction, id, None)?;
+    transaction.commit()?;
+
+    let remains: bool =
+        connection.query_row("select exists(select 1 from hs where id=?)", [id], |row| {
+            row.get(0)
+        })?;
+    if remains || host_readiness_exists(&connection, id)? || host_setup_exists(&connection, id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    crate::app::chg();
+    Ok(())
+}
+
 // Serialize repository policy changes with worker admission and removal.
 fn with_update_transition<T>(a: &Ax, operation: impl FnOnce() -> T) -> T {
     let _transition = a.update_transition.lock().unwrap();
     operation()
+}
+
+struct HostSetupGuard {
+    a: Ax,
+    id: String,
+    release_on_drop: bool,
+}
+
+impl HostSetupGuard {
+    fn claim(a: &Ax, id: &str) -> Option<Self> {
+        if !a.host_setup.lock().unwrap().insert(id.to_string()) {
+            return None;
+        }
+        Some(Self {
+            a: a.clone(),
+            id: id.to_string(),
+            release_on_drop: true,
+        })
+    }
+
+    fn retain_after_unconfirmed_recovery(&mut self) {
+        self.release_on_drop = false;
+        self.a
+            .host_setup_uncertain
+            .lock()
+            .unwrap()
+            .insert(self.id.clone());
+    }
+}
+
+impl Drop for HostSetupGuard {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            self.a.host_setup.lock().unwrap().remove(&self.id);
+        }
+    }
 }
 
 fn work_class(job: &Value) -> &'static str {
@@ -950,7 +1353,7 @@ fn state(a: &Ax) -> Value {
     // Diagnostics: a host may be ready or still running `ensure`; a repository
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
-    let (ens_ids, ing_ids) = crate::pipe::ensure_state();
+    let (ens_ids, ing_ids) = crate::pipe::ensure_state(a);
     let hosts_diag: Vec<Value> =
         a.db.all(
             "select id, dk, on_ from hs order by id='local' desc, id",
@@ -959,13 +1362,26 @@ fn state(a: &Ax) -> Value {
         .into_iter()
         .map(|h| {
             let id = h["id"].as_str().unwrap_or("").to_string();
+            let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
+            let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
+            let setup_pending = !setup_active
+                && !setup_uncertain
+                && !matches!(
+                    a.db.try_n(
+                        "select exists(select 1 from kv where k=?)",
+                        pa![host_setup_key(&id)],
+                    ),
+                    Ok(0)
+                );
             let up = a.db.kg(&format!("up:{id}")) == json!(true) || ens_ids.contains(&id);
             json!({
                 "id": id,
                 "dk": h["dk"].as_i64().unwrap_or(0) == 1,
                 "on": h["on_"].as_i64().unwrap_or(0) == 1,
                 "up": up,
-                "preparing": ing_ids.contains(&id),
+                "preparing": setup_active || ing_ids.contains(&id),
+                "setup_pending": setup_pending,
+                "setup_uncertain": setup_uncertain,
             })
         })
         .collect();
@@ -1109,7 +1525,29 @@ fn cfg(a: &Ax) -> Value {
                 r
             })
             .collect();
-    json!({"repos": rs, "hosts": a.db.all("select * from hs order by id='local' desc, id", pa![]), "set": a.set(), "data": a.dd.display().to_string(), "auto": crate::sys::autostart_on(&a.dd), "prov": crate::prov::status(a), "google": crate::goog::linked(a)["email"], "upd": crate::upd::info(a), "asset": crate::upd::asset(), "api": {"on": a.db.kg("api")["h"].is_string(), "t0": a.db.kg("api")["t0"], "last": a.db.kg("api")["last"], "port": a.port}, "hook": {"on": a.db.kg("hook")["h"].is_string(), "t0": a.db.kg("hook")["t0"]}})
+    let hosts: Vec<Value> =
+        a.db.all("select * from hs order by id='local' desc, id", pa![])
+            .into_iter()
+            .map(|mut host| {
+                let id = host["id"].as_str().unwrap_or("").to_string();
+                let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
+                let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
+                host["setup_pending"] = json!(
+                    !setup_active
+                        && !setup_uncertain
+                        && !matches!(
+                            a.db.try_n(
+                                "select exists(select 1 from kv where k=?)",
+                                pa![host_setup_key(&id)],
+                            ),
+                            Ok(0)
+                        )
+                );
+                host["setup_uncertain"] = json!(setup_uncertain);
+                host
+            })
+            .collect();
+    json!({"repos": rs, "hosts": hosts, "set": a.set(), "data": a.dd.display().to_string(), "auto": crate::sys::autostart_on(&a.dd), "prov": crate::prov::status(a), "google": crate::goog::linked(a)["email"], "upd": crate::upd::info(a), "asset": crate::upd::asset(), "api": {"on": a.db.kg("api")["h"].is_string(), "t0": a.db.kg("api")["t0"], "last": a.db.kg("api")["last"], "port": a.port}, "hook": {"on": a.db.kg("hook")["h"].is_string(), "t0": a.db.kg("hook")["t0"]}})
 }
 
 fn rst(a: &Ax, r: &str) -> Value {
@@ -1433,7 +1871,8 @@ fn import(a: &Ax, b: &Value) -> Result<String, String> {
 
 fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize)> {
     let _transition = a.update_transition.lock().unwrap();
-    if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+    if a.drain.load(std::sync::atomic::Ordering::SeqCst) || !a.host_setup.lock().unwrap().is_empty()
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut c = a.db.0.lock().unwrap();
@@ -2543,7 +2982,20 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         return er(StatusCode::BAD_REQUEST, "without Docker the workers run repository code directly on this machine; confirm that first");
                     }
                     let no = crate::sh::head(b["no"].as_str().unwrap_or("").trim(), 2000);
-                    {
+                    let requested = HostRecord {
+                        id: id.clone(),
+                        ssh,
+                        dk: dk as i64,
+                        ln: b["ln"].as_i64().unwrap_or(1).clamp(1, 8),
+                        ci: b["ci"].as_i64().unwrap_or(1).clamp(1, 8),
+                        gb: b["gb"].as_i64().unwrap_or(50).clamp(5, 10000),
+                        raw: (!dk) as i64,
+                        on: b["on"].as_bool().unwrap_or(true) as i64,
+                        t0: now(),
+                        no,
+                        cpu: b["cpu"].as_i64().unwrap_or(0).clamp(0, 256),
+                    };
+                    let (host, mut setup_guard) = {
                         let _transition = a.update_transition.lock().unwrap();
                         if a.drain.load(std::sync::atomic::Ordering::SeqCst)
                             || !a.act.lock().unwrap().is_empty()
@@ -2551,15 +3003,57 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         {
                             return er(StatusCode::CONFLICT,"wait until active workers and maintenance finish before changing machines");
                         }
-                        if a.db.run("insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu) values(?,?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set ssh=excluded.ssh, dk=excluded.dk, ln=excluded.ln, ci=excluded.ci, gb=excluded.gb, raw=excluded.raw, on_=excluded.on_, no=excluded.no, cpu=excluded.cpu", pa![id.clone(), ssh, dk as i64, b["ln"].as_i64().unwrap_or(1).clamp(1, 8), b["ci"].as_i64().unwrap_or(1).clamp(1, 8), b["gb"].as_i64().unwrap_or(50).clamp(5, 10000), (!dk) as i64, b["on"].as_bool().unwrap_or(true) as i64, now(), no, b["cpu"].as_i64().unwrap_or(0).clamp(0, 256)]) < 0 { return er(StatusCode::INTERNAL_SERVER_ERROR,"could not save machine"); }
-                        a.db.kd(&format!("up:{id}"));
-                    }
-                    match crate::sh::ensure(a, &id).await {
-                        Ok(()) => {
-                            if dk {
-                                a.db.ks(&format!("up:{id}"), &json!(true));
+                        let Some(setup_guard) = HostSetupGuard::claim(a, &id) else {
+                            return er(
+                                StatusCode::CONFLICT,
+                                "machine setup is already in progress",
+                            );
+                        };
+                        match save_host_config(&a.db, requested) {
+                            Ok(host) => {
+                                a.host_ens.lock().unwrap().remove(&id);
+                                (host, setup_guard)
                             }
-                            a.lv.lock().unwrap().o.net.insert(id.clone(), true);
+                            Err(error) => {
+                                eprintln!("host configuration persistence failed: {error}");
+                                return er(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "could not save machine",
+                                );
+                            }
+                        }
+                    };
+                    a.lv.lock().unwrap().o.net.remove(&id);
+                    match crate::sh::ensure_configured_for_setup(a, &host.worker_config()).await {
+                        Ok(()) => {
+                            let finalized = {
+                                let _transition = a.update_transition.lock().unwrap();
+                                complete_host_setup(&a.db, &host).map(|()| {
+                                    if host.dk == 1 {
+                                        a.host_ens
+                                            .lock()
+                                            .unwrap()
+                                            .insert(host.id.clone(), host.worker_config());
+                                    }
+                                })
+                            };
+                            if let Err(error) = finalized {
+                                eprintln!("host readiness persistence failed: {error}");
+                                if !matches!(
+                                    a.db.try_n(
+                                        "select exists(select 1 from kv where k=?)",
+                                        pa![host_setup_key(&host.id)],
+                                    ),
+                                    Ok(1)
+                                ) {
+                                    setup_guard.retain_after_unconfirmed_recovery();
+                                }
+                                return er(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "machine readiness could not be confirmed; verify before retrying",
+                                );
+                            }
+                            a.lv.lock().unwrap().o.net.insert(host.id.clone(), true);
                             js(json!({"ok": true, "cfg": cfg(a)}))
                         }
                         Err(m) => js(json!({"ok": false, "m": m, "cfg": cfg(a)})),
@@ -2571,16 +3065,20 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         if a.drain.load(std::sync::atomic::Ordering::SeqCst)
                             || !a.act.lock().unwrap().is_empty()
                             || !a.cache_maintenance.lock().unwrap().is_empty()
+                            || a.host_setup.lock().unwrap().contains(&id)
                         {
                             return er(StatusCode::CONFLICT,"wait until active workers and maintenance finish before removing machines");
                         }
-                        if a.db.run("delete from hs where id=?", pa![id.clone()]) < 0 {
+                        if let Err(error) = remove_host_config(&a.db, &id) {
+                            eprintln!("host configuration removal failed: {error}");
                             return er(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "could not remove machine",
                             );
                         }
+                        a.host_ens.lock().unwrap().remove(&id);
                     }
+                    a.lv.lock().unwrap().o.net.remove(&id);
                     js(cfg(a))
                 }
                 _ => er(StatusCode::BAD_REQUEST, "unknown op"),
@@ -2863,6 +3361,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         || !crate::upd::manually_paused(a)
                         || !crate::upd::idle(a)
                         || !a.cache_maintenance.lock().unwrap().is_empty()
+                        || !a.host_setup.lock().unwrap().is_empty()
                     {
                         return er(
                             StatusCode::CONFLICT,
@@ -2875,6 +3374,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                             "data deletion failed; office remains paused",
                         );
                     }
+                    a.host_ens.lock().unwrap().clear();
+                    a.host_ing.lock().unwrap().clear();
                     *a.vk.lock().unwrap() = None;
                     for worker in a.lv.lock().unwrap().w.values_mut() {
                         worker.hold = false;
@@ -3170,6 +3671,438 @@ pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
 #[cfg(test)]
 mod t {
     use super::*;
+
+    #[cfg(unix)]
+    fn host_setup_pending(a: &Ax, id: &str) -> bool {
+        a.db.n(
+            "select exists(select 1 from kv where k=?)",
+            pa![host_setup_key(id)],
+        ) == 1
+    }
+
+    fn host_config(a: &Ax, id: &str) -> Value {
+        a.db.one(
+            "select id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu from hs where id=?",
+            pa![id.to_string()],
+        )
+        .expect("host row should exist")
+    }
+
+    async fn post_host(a: &Ax, body: Value) -> Response<Body> {
+        api(a, &Method::POST, "/api/host", "", body).await
+    }
+
+    #[test]
+    fn host_setup_completion_requires_exact_readback_and_preserves_pending_state() {
+        let db = crate::db::Db::mem();
+        let expected = HostRecord {
+            id: "docker".into(),
+            ssh: "".into(),
+            dk: 1,
+            ln: 1,
+            ci: 1,
+            gb: 50,
+            raw: 0,
+            on: 1,
+            t0: 1,
+            no: String::new(),
+            cpu: 0,
+        };
+        let saved = save_host_config(&db, expected.clone()).unwrap();
+
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_host_up before insert on kv when new.k='up:docker'
+             begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert!(complete_host_setup(&db, &saved).is_err());
+        assert!(host_setup_exists(&db.0.lock().unwrap(), "docker").unwrap());
+        assert!(!host_readiness_exists(&db.0.lock().unwrap(), "docker").unwrap());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_host_up")
+            .unwrap();
+
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger mutate_host_after_up after insert on kv when new.k='up:docker'
+             begin update hs set cpu=1 where id='docker'; end;",
+            )
+            .unwrap();
+        assert!(complete_host_setup(&db, &saved).is_err());
+        assert_eq!(db.n("select cpu from hs where id='docker'", pa![]), 0);
+        assert!(host_setup_exists(&db.0.lock().unwrap(), "docker").unwrap());
+        assert!(!host_readiness_exists(&db.0.lock().unwrap(), "docker").unwrap());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger mutate_host_after_up")
+            .unwrap();
+
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger mutate_readiness_after_setup_clear after delete on kv
+                 when old.k='host_setup:docker'
+                 begin update kv set v='false' where k='up:docker'; end;",
+            )
+            .unwrap();
+        assert!(complete_host_setup(&db, &saved).is_err());
+        assert!(host_setup_exists(&db.0.lock().unwrap(), "docker").unwrap());
+        assert!(!host_readiness_exists(&db.0.lock().unwrap(), "docker").unwrap());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger mutate_readiness_after_setup_clear")
+            .unwrap();
+
+        complete_host_setup(&db, &saved).unwrap();
+        assert!(!host_setup_exists(&db.0.lock().unwrap(), "docker").unwrap());
+        assert!(host_readiness_matches(&db.0.lock().unwrap(), "docker", true).unwrap());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_host_setup_exposes_restart_recovery_state() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-host-uncertain-{}", rand::random::<u64>()));
+        let db = crate::db::Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu)
+                 values('worker','',0,1,1,50,1,1,1,'',0);",
+            )
+            .unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            root.clone(),
+            47304,
+            "apollo-office".into(),
+        ));
+        let mut guard = HostSetupGuard::claim(&a, "worker").unwrap();
+        guard.retain_after_unconfirmed_recovery();
+        drop(guard);
+
+        let status = cfg(&a)["hosts"][0].clone();
+        assert_eq!(status["setup_pending"], false);
+        assert_eq!(status["setup_uncertain"], true);
+        assert!(!crate::pipe::admit(&a, "o/r", "worker", 1));
+        assert!(a.host_setup.lock().unwrap().contains("worker"));
+        let retry = post_host(
+            &a,
+            json!({
+                "op":"set", "id":"worker", "ssh":"", "dk":false, "raw":true,
+                "ln":1, "ci":1, "gb":50, "on":true, "no":"", "cpu":0
+            }),
+        )
+        .await;
+        assert_eq!(retry.status(), StatusCode::CONFLICT);
+        let remove = post_host(&a, json!({"op":"del", "id":"worker"})).await;
+        assert_eq!(remove.status(), StatusCode::CONFLICT);
+        assert_eq!(host_config(&a, "worker")["id"], "worker");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_route_verifies_persistence_before_ensure_and_removal() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-host-persistence-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let db = crate::db::Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu)
+                 values('worker','',0,1,1,50,1,1,1,'',0);",
+            )
+            .unwrap();
+        db.ks("up:worker", &json!(true));
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            root.clone(),
+            47302,
+            "apollo-office".into(),
+        ));
+        let work = root.join("work");
+        let original = host_config(&a, "worker");
+        let set_worker = || {
+            json!({
+                "op":"set", "id":"worker", "ssh":"", "dk":false, "raw":true,
+                "ln":2, "ci":3, "gb":80, "on":true, "no":"owner/repo", "cpu":4
+            })
+        };
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_host_update before update on hs when old.id='worker'
+                 begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert_eq!(
+            post_host(&a, set_worker()).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(host_config(&a, "worker"), original);
+        assert_eq!(a.db.kg("up:worker"), json!(true));
+        assert!(!work.exists());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_host_update")
+            .unwrap();
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger mutate_host_after_update after update on hs when new.id='worker'
+                 begin update hs set cpu=99 where id=new.id; end;",
+            )
+            .unwrap();
+        assert_eq!(
+            post_host(&a, set_worker()).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(host_config(&a, "worker"), original);
+        assert_eq!(a.db.kg("up:worker"), json!(true));
+        assert!(!work.exists());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger mutate_host_after_update")
+            .unwrap();
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_host_readiness_delete before delete on kv
+                 when old.k='up:worker' begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert_eq!(
+            post_host(&a, set_worker()).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(host_config(&a, "worker"), original);
+        assert_eq!(a.db.kg("up:worker"), json!(true));
+        assert!(!work.exists());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_host_readiness_delete")
+            .unwrap();
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_host_insert before insert on hs when new.id='new-worker'
+                 begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert_eq!(
+            post_host(
+                &a,
+                json!({
+                    "op":"add", "id":"new-worker", "ssh":"", "dk":false,
+                    "raw":true, "on":true
+                }),
+            )
+            .await
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            a.db.n("select count(*) from hs where id='new-worker'", pa![]),
+            0
+        );
+        assert!(!work.exists());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_host_insert")
+            .unwrap();
+
+        std::fs::write(&work, "not a directory").unwrap();
+        let failed_setup = post_host(&a, set_worker()).await;
+        assert_eq!(failed_setup.status(), StatusCode::OK);
+        let failed_body = to_bytes(failed_setup.into_body(), 4096).await.unwrap();
+        let failed_value: Value = serde_json::from_slice(&failed_body).unwrap();
+        assert_eq!(failed_value["ok"], false);
+        assert!(host_setup_pending(&a, "worker"));
+        assert!(a.host_setup.lock().unwrap().is_empty());
+        assert!(a.db.kg("up:worker").is_null());
+        std::fs::remove_file(&work).unwrap();
+
+        let success = post_host(&a, set_worker()).await;
+        assert_eq!(success.status(), StatusCode::OK);
+        let bytes = to_bytes(success.into_body(), 4096).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(host_config(&a, "worker")["ln"], 2);
+        assert_eq!(host_config(&a, "worker")["cpu"], 4);
+        assert_eq!(host_config(&a, "worker")["t0"], 1);
+        assert!(a.db.kg("up:worker").is_null());
+        assert!(!host_setup_pending(&a, "worker"));
+        assert!(work.is_dir());
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu)
+                 values('delete-me','',0,1,1,50,1,1,2,'',0);",
+            )
+            .unwrap();
+        a.db.ks("up:delete-me", &json!(true));
+        a.db.ks("host_setup:delete-me", &json!({"pending": true}));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_host_delete before delete on hs when old.id='delete-me'
+                 begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert_eq!(
+            post_host(&a, json!({"op":"del","id":"delete-me"}))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            a.db.n("select count(*) from hs where id='delete-me'", pa![]),
+            1
+        );
+        assert_eq!(a.db.kg("up:delete-me"), json!(true));
+        assert!(host_setup_pending(&a, "delete-me"));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_host_delete")
+            .unwrap();
+
+        assert_eq!(
+            post_host(&a, json!({"op":"del","id":"delete-me"}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            a.db.n("select count(*) from hs where id='delete-me'", pa![]),
+            0
+        );
+        assert!(a.db.kg("up:delete-me").is_null());
+        assert!(!host_setup_pending(&a, "delete-me"));
+        assert_eq!(
+            post_host(&a, json!({"op":"del","id":"delete-me"}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        std::mem::drop(a);
+        cleanup.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_host_setup_survives_reopen_and_can_be_retried() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-host-reopen-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let database = root.join("office.db");
+        let db = crate::db::Db::open(&database).unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu)
+                 values('worker','',0,1,1,50,1,1,1,'',0);
+                 insert into rp(full,ci,on_) values('o/r','true',1);",
+            )
+            .unwrap();
+        let job = db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            root.clone(),
+            47303,
+            "apollo-office".into(),
+        ));
+        let work = root.join("work");
+        std::fs::write(&work, "not a directory").unwrap();
+        let set_worker = || {
+            json!({
+                "op":"set", "id":"worker", "ssh":"", "dk":false, "raw":true,
+                "ln":2, "ci":3, "gb":80, "on":true, "no":"owner/repo", "cpu":4
+            })
+        };
+
+        let failed = post_host(&a, set_worker()).await;
+        assert_eq!(failed.status(), StatusCode::OK);
+        let failed_body = to_bytes(failed.into_body(), 4096).await.unwrap();
+        let failed_value: Value = serde_json::from_slice(&failed_body).unwrap();
+        assert_eq!(failed_value["ok"], false);
+        assert!(host_setup_pending(&a, "worker"));
+        assert!(a.host_setup.lock().unwrap().is_empty());
+        assert!(!crate::pipe::admit(&a, "o/r", "worker", job));
+        assert_eq!(cfg(&a)["hosts"][0]["setup_pending"], true);
+        drop(a);
+
+        std::fs::remove_file(&work).unwrap();
+        let reopened = crate::db::Db::open(&database).unwrap();
+        let b = std::sync::Arc::new(crate::app::App::new(
+            reopened,
+            root.clone(),
+            47303,
+            "apollo-office".into(),
+        ));
+        assert!(host_setup_pending(&b, "worker"));
+        let status = cfg(&b)["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["id"] == "worker")
+            .unwrap()
+            .clone();
+        assert_eq!(status["setup_pending"], true);
+        assert!(!crate::pipe::admit(&b, "o/r", "worker", job));
+
+        let retry = post_host(&b, set_worker()).await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let retry_body = to_bytes(retry.into_body(), 4096).await.unwrap();
+        let retry_value: Value = serde_json::from_slice(&retry_body).unwrap();
+        assert_eq!(retry_value["ok"], true);
+        assert!(!host_setup_pending(&b, "worker"));
+        assert!(work.is_dir());
+        let ready = cfg(&b)["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["id"] == "worker")
+            .unwrap()
+            .clone();
+        assert_eq!(ready["setup_pending"], false);
+        assert!(crate::pipe::admit(&b, "o/r", "worker", job));
+        drop(b);
+        cleanup.cleanup().unwrap();
+    }
 
     #[test]
     fn legacy_merged_followups_keep_reported_bug_provenance() {

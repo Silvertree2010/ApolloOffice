@@ -255,7 +255,7 @@
         <label>Disk limit (GB)</label><input type="number" name="gb" min="5" value="${h.gb || 50}">
         <div class="hint">Old clones and build folders are deleted above this, or when less than 20 GB are free.</div>
       </div>
-      <div class="acts"><button class="pri" data-op="set">${nw ? "Add" : "Save"}</button>${nw ? "" : `<span class="sp"></span><button type="button" class="dng" data-op="del">Remove</button>`}</div><div class="msg"></div></form>`;
+      <div class="acts"><button class="pri" data-op="set">${nw ? "Add" : "Save"}</button>${nw ? "" : `<span class="sp"></span><button type="button" class="dng" data-op="del">Remove</button>`}</div><div class="msg ${h.setup_pending || h.setup_uncertain ? "bad2" : ""}" role="status">${h.setup_uncertain ? "Storage confirmation failed. Restart Apollo Office before retrying or removing this machine." : h.setup_pending ? "Setup was interrupted. Click Save to retry, or Remove to cancel it." : ""}</div></form>`;
     B.innerHTML = `<div class="sec"><h4>Machines that build and test</h4>${hs.map((h) => form(h, false)).join("") || `<div class="empty">No machine yet. Add this computer below.</div>`}</div>
     <div class="sec"><h4>Add</h4>${hl ? "" : form({ id: "local", dk: 1 }, true)}${form({ id: "", dk: 1 }, true)}</div>`;
     for (const f of B.querySelectorAll("form[data-h]")) {

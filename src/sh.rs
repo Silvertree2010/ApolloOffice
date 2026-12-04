@@ -388,7 +388,7 @@ pub fn q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Ho {
     pub id: String,
     pub ssh: String,
@@ -872,7 +872,7 @@ pub async fn orph(a: &Ax, id: &str) {
     if !h.dk {
         return;
     }
-    let Some(_reservation) = crate::pipe::IdleCacheGuard::claim(a, id) else {
+    let Some(_reservation) = crate::pipe::IdleCacheGuard::claim_configured(a, &h) else {
         return;
     };
     let b = hb(a, &h);
@@ -927,16 +927,38 @@ fn worker_build_error(output: &Out) -> String {
     }
 }
 
-pub async fn ensure(a: &Ax, id: &str) -> Result<(), String> {
-    let Some(h) = ho(a, id) else {
-        return Err("unknown machine".into());
-    };
+pub(crate) async fn ensure_configured(a: &Ax, h: &Ho) -> Result<(), String> {
+    ensure_configured_inner(a, h, false).await
+}
+
+pub(crate) async fn ensure_configured_for_setup(a: &Ax, h: &Ho) -> Result<(), String> {
+    ensure_configured_inner(a, h, true).await
+}
+
+fn ensure_allowed(a: &Ax, expected: &Ho, setup_authorized: bool) -> bool {
+    let _transition = a.update_transition.lock().unwrap();
+    if ho(a, &expected.id).as_ref() != Some(expected) {
+        return false;
+    }
+    let setup_active = a.host_setup.lock().unwrap().contains(&expected.id);
+    let pending = a.db.try_n(
+        "select exists(select 1 from kv where k=?)",
+        pa![format!("host_setup:{}", expected.id)],
+    );
+    let expected_pending = if setup_authorized { 1 } else { 0 };
+    setup_active == setup_authorized && matches!(pending, Ok(value) if value == expected_pending)
+}
+
+async fn ensure_configured_inner(a: &Ax, h: &Ho, setup_authorized: bool) -> Result<(), String> {
+    if !ensure_allowed(a, h, setup_authorized) {
+        return Err("machine configuration changed or setup is pending".into());
+    }
     if !h.dk {
         let r = hraw(
-            &h,
+            h,
             &format!(
                 "mkdir -p \"{}\" && git --version >/dev/null && echo ok",
-                hb(a, &h)
+                hb(a, h)
             ),
             60,
         )
@@ -947,11 +969,16 @@ pub async fn ensure(a: &Ax, id: &str) -> Result<(), String> {
             Err(format!("{}{}", r.o, r.e).trim().chars().take(300).collect())
         };
     }
-    let Some(_reservation) = crate::pipe::IdleCacheGuard::claim(a, id) else {
+    let reservation = if setup_authorized {
+        crate::pipe::IdleCacheGuard::claim_configured_for_setup(a, h)
+    } else {
+        crate::pipe::IdleCacheGuard::claim_configured(a, h)
+    };
+    let Some(_reservation) = reservation else {
         return Err("worker busy or undergoing maintenance; no container changes applied".into());
     };
     let probe = hraw(
-        &h,
+        h,
         "getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4; docker info --format '{{.NCPU}}' 2>/dev/null || echo 0",
         30,
     )
@@ -963,8 +990,8 @@ pub async fn ensure(a: &Ax, id: &str) -> Result<(), String> {
         .unwrap_or(4);
     let daemon = lines.next().and_then(|v| v.trim().parse::<i64>().ok());
     let cpu = cap_docker_cpu(host, daemon, h.cpu);
-    a.db.ks(&format!("cpu:{id}"), &serde_json::json!(cpu));
-    let r = hraw(&h, &dkup(&h, cpu), 3600).await;
+    a.db.ks(&format!("cpu:{}", h.id), &serde_json::json!(cpu));
+    let r = hraw(h, &dkup(h, cpu), 3600).await;
     if r.c == 0 {
         Ok(())
     } else {
@@ -1368,10 +1395,10 @@ mod t {
             1,
             "apollo-office".into(),
         ));
-        let started = std::time::Instant::now();
-        ensure(&a, "local").await.unwrap();
-        eprintln!("CI Docker initial ensure: {:?}", started.elapsed());
         let host = ho(&a, "local").unwrap();
+        let started = std::time::Instant::now();
+        ensure_configured(&a, &host).await.unwrap();
+        eprintln!("CI Docker initial ensure: {:?}", started.elapsed());
         let started = std::time::Instant::now();
         let first = hx(
             &a,
@@ -1397,7 +1424,7 @@ mod t {
         let started = std::time::Instant::now();
         let pause = hraw(&host, &format!("docker pause {name}"), 30).await;
         assert_eq!(pause.c, 0, "{}", pause.all());
-        assert!(ensure(&a, "local").await.is_err());
+        assert!(ensure_configured(&a, &host).await.is_err());
         eprintln!("CI Docker pause rejection: {:?}", started.elapsed());
         let started = std::time::Instant::now();
         let unpause = hraw(&host, &format!("docker unpause {name}"), 30).await;
@@ -1408,7 +1435,7 @@ mod t {
         assert_eq!(stop.c, 0, "{}", stop.all());
         eprintln!("CI Docker stop: {:?}", started.elapsed());
         let started = std::time::Instant::now();
-        ensure(&a, "local").await.unwrap();
+        ensure_configured(&a, &host).await.unwrap();
         eprintln!("CI Docker restart ensure: {:?}", started.elapsed());
         let started = std::time::Instant::now();
         let resumed = hx(

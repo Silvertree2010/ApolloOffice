@@ -74,6 +74,13 @@ pub struct App {
     pub act: Mutex<HashSet<String>>,
     // Serializes npm-cache maintenance with new work admission per host.
     pub cache_maintenance: Mutex<HashSet<String>>,
+    // Blocks admission while an explicit machine setup is in flight.
+    pub(crate) host_setup: Mutex<HashSet<String>>,
+    // Retained setup gates need operator-visible recovery guidance.
+    pub(crate) host_setup_uncertain: Mutex<HashSet<String>>,
+    // Docker readiness is tied to the exact configuration that was ensured.
+    pub(crate) host_ens: Mutex<HashMap<String, crate::sh::Ho>>,
+    pub(crate) host_ing: Mutex<HashMap<String, crate::sh::Ho>>,
     // Hold Hunter admission when a failure counter could not be persisted.
     pub hunt_storage_holds: Mutex<HashSet<String>>,
     // A failed CI receipt write must not be mistaken for an absent hold.
@@ -288,6 +295,10 @@ impl App {
                 .unwrap(),
             act: Mutex::new(HashSet::new()),
             cache_maintenance: Mutex::new(HashSet::new()),
+            host_setup: Mutex::new(HashSet::new()),
+            host_setup_uncertain: Mutex::new(HashSet::new()),
+            host_ens: Mutex::new(HashMap::new()),
+            host_ing: Mutex::new(HashMap::new()),
             hunt_storage_holds: Mutex::new(HashSet::new()),
             pending_ci_holds: Mutex::new(HashMap::new()),
             lk: Mutex::new(HashSet::new()),
