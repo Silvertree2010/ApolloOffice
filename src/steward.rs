@@ -586,12 +586,20 @@ fn change_plan(prs: &[Value]) -> Value {
             .collect();
         suggested_groups.push(json!({
             "pull_requests":pull_requests,
+            "observed_identities":members.iter().map(|index| json!({
+                "number":prs[*index]["number"],
+                "head_sha":prs[*index]["headRefOid"],
+                "base_sha":prs[*index]["baseRefOid"],
+                "base":prs[*index]["baseRefName"],
+                "updated_at":prs[*index]["updatedAt"]
+            })).collect::<Vec<_>>(),
             "evidence":evidence,
             "suggestion":"review_together",
             "semantic_common_cause":if common_cause_evidence.is_empty() { "unclassified" } else { "cause_statement_match_candidate" },
             "common_cause_evidence":common_cause_evidence,
             "issues_auto_closed":false,
             "common_base_snapshot":common_base(prs,&members),
+            "execution_revalidation":{"status":"pending","checked_identities":[]},
             "base_revalidation_required_before_execution":true,
             "execution_authorized":false
         }));
@@ -705,6 +713,73 @@ fn candidate_members_match_inventory(candidate: &Value, observed: &Inventory) ->
     }) && numbers.len() == members.len()
 }
 
+fn suggested_group_identity_match(group: &Value, observed: &Inventory) -> Option<bool> {
+    let numbers = group["pull_requests"].as_array()?;
+    let identities = group["observed_identities"].as_array()?;
+    let base_sha = valid_git_sha(&group["common_base_snapshot"]["sha"])?;
+    let base_ref = group["common_base_snapshot"]["branch"]
+        .as_str()
+        .filter(|branch| !branch.trim().is_empty())?;
+    if numbers.len() < 2 || numbers.len() != identities.len() {
+        return None;
+    }
+
+    let mut seen = BTreeSet::new();
+    for (number_value, identity) in numbers.iter().zip(identities) {
+        let number = identity["number"].as_i64().filter(|number| *number > 0)?;
+        let head_sha = valid_git_sha(&identity["head_sha"])?;
+        let member_base_sha = valid_git_sha(&identity["base_sha"])?;
+        let member_base = identity["base"]
+            .as_str()
+            .filter(|branch| !branch.trim().is_empty())?;
+        let updated_at = identity["updated_at"]
+            .as_str()
+            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())?;
+        if number_value.as_i64() != Some(number)
+            || !seen.insert(number)
+            || member_base_sha != base_sha
+            || member_base != base_ref
+        {
+            return None;
+        }
+        let Some(current) = observed.get(&number) else {
+            return Some(false);
+        };
+        if current.head_sha != head_sha
+            || current.base_sha != member_base_sha
+            || current.base_ref != member_base
+            || current.updated_at != updated_at
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn identity_snapshot(number: i64, identity: &PrIdentity) -> Value {
+    json!({
+        "number":number,
+        "head_sha":identity.head_sha,
+        "base_sha":identity.base_sha,
+        "base":identity.base_ref,
+        "updated_at":identity.updated_at
+    })
+}
+
+fn suggested_group_checked_identities(group: &Value, observed: &Inventory) -> Vec<Value> {
+    group["pull_requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .filter_map(|number| {
+            observed
+                .get(&number)
+                .map(|identity| identity_snapshot(number, identity))
+        })
+        .collect()
+}
+
 fn detailed_inventory(prs: &[Value]) -> Option<Inventory> {
     let mut snapshot = Inventory::new();
     for pr in prs {
@@ -735,89 +810,215 @@ fn detailed_inventory(prs: &[Value]) -> Option<Inventory> {
     Some(snapshot)
 }
 
-async fn revalidate_parallel_candidates(
+async fn base_branch_observation(
     repo: &str,
-    plan: &mut Value,
-    prs: &[Value],
-) -> BTreeSet<i64> {
-    let Some(candidates) = plan["parallel_candidates"].as_array_mut() else {
-        return BTreeSet::new();
+    branch: &str,
+    observations: &mut BTreeMap<String, Result<Option<String>, ()>>,
+) -> Result<Option<String>, ()> {
+    if let Some(observation) = observations.get(branch) {
+        return observation.clone();
+    }
+    let endpoint = format!("repos/{repo}/branches/{}", encode_path_segment(branch));
+    let observation = match ghj(&["api", &endpoint], 40).await {
+        Ok(value) if value["name"] == branch => {
+            Ok(valid_git_sha(&value["commit"]["sha"]).map(str::to_string))
+        }
+        Ok(_) => Ok(None),
+        Err(_) => Err(()),
     };
-    if candidates.is_empty() {
+    observations.insert(branch.to_string(), observation.clone());
+    observation
+}
+
+async fn stable_inventory(repo: &str) -> Result<Option<Inventory>, ()> {
+    let first = inventory(repo).await.map_err(|_| ())?;
+    let second = inventory(repo).await.map_err(|_| ())?;
+    Ok((first == second).then_some(second))
+}
+
+async fn revalidate_change_plan(repo: &str, plan: &mut Value, prs: &[Value]) -> BTreeSet<i64> {
+    let has_groups = plan["suggested_groups"]
+        .as_array()
+        .is_some_and(|groups| !groups.is_empty());
+    let has_candidates = plan["parallel_candidates"]
+        .as_array()
+        .is_some_and(|candidates| !candidates.is_empty());
+    if !has_groups && !has_candidates {
         return BTreeSet::new();
     }
     let expected_inventory = detailed_inventory(prs);
     let current_inventory = inventory(repo).await;
     let mut branch_observations = BTreeMap::<String, Result<Option<String>, ()>>::new();
-    let mut blocked = BTreeSet::new();
 
-    for candidate in candidates {
-        let members = candidate["pull_requests"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let candidate_status = match (&expected_inventory, &current_inventory) {
-            (None, _) => "invalid_snapshot",
-            (Some(_), Err(_)) => "unavailable",
-            (Some(expected), Ok(observed)) if expected != observed => "stale",
-            (Some(_), Ok(observed)) if !candidate_members_match_inventory(candidate, observed) => {
-                "stale"
-            }
-            (Some(_), Ok(_)) => {
-                let Some(branch) = candidate["common_base_snapshot"]["branch"]
-                    .as_str()
-                    .filter(|branch| !branch.trim().is_empty())
-                else {
-                    candidate["base_revalidation"] = json!({"status":"invalid_snapshot"});
-                    for member in &members {
-                        if let Some(number) = member["number"].as_i64().filter(|n| *n > 0) {
-                            blocked.insert(number);
+    if let Some(groups) = plan["suggested_groups"].as_array_mut() {
+        for group in groups {
+            let status = match (&expected_inventory, &current_inventory) {
+                (None, _) => "invalid_snapshot",
+                (Some(_), Err(_)) => "unavailable",
+                (Some(expected), Ok(observed)) if expected != observed => "stale",
+                (Some(_), Ok(observed)) => match suggested_group_identity_match(group, observed) {
+                    None => "invalid_snapshot",
+                    Some(false) => "stale",
+                    Some(true) => {
+                        let Some(branch) = group["common_base_snapshot"]["branch"]
+                            .as_str()
+                            .filter(|branch| !branch.trim().is_empty())
+                        else {
+                            group["execution_revalidation"] = json!({
+                                "status":"invalid_snapshot",
+                                "checked_identities":[]
+                            });
+                            continue;
+                        };
+                        let Some(expected_sha) =
+                            valid_git_sha(&group["common_base_snapshot"]["sha"])
+                        else {
+                            group["execution_revalidation"] = json!({
+                                "status":"invalid_snapshot",
+                                "checked_identities":[]
+                            });
+                            continue;
+                        };
+                        match base_branch_observation(repo, branch, &mut branch_observations).await
+                        {
+                            Ok(Some(actual)) if actual == expected_sha => "verified",
+                            Ok(Some(_)) => "stale",
+                            Ok(None) | Err(()) => "unavailable",
                         }
                     }
-                    continue;
-                };
-                let expected_sha = valid_git_sha(&candidate["common_base_snapshot"]["sha"]);
-                let observation = if let Some(observation) = branch_observations.get(branch) {
-                    match observation {
-                        Ok(Some(sha)) => Some(sha.clone()),
-                        Ok(None) | Err(()) => None,
-                    }
-                } else {
-                    let endpoint = format!("repos/{repo}/branches/{}", encode_path_segment(branch));
-                    let observation = match ghj(&["api", &endpoint], 40).await {
-                        Ok(value) if value["name"] == branch => {
-                            Ok(valid_git_sha(&value["commit"]["sha"]).map(str::to_string))
-                        }
-                        Ok(_) => Ok(None),
-                        Err(_) => Err(()),
+                },
+            };
+            let observed_base_sha = group["common_base_snapshot"]["branch"]
+                .as_str()
+                .and_then(|branch| branch_observations.get(branch))
+                .and_then(|result| result.as_ref().ok())
+                .and_then(Option::as_ref);
+            group["execution_revalidation"] = json!({
+                "status":status,
+                "observed_base_sha":observed_base_sha,
+                "checked_identities":[]
+            });
+        }
+    }
+
+    if let Some(candidates) = plan["parallel_candidates"].as_array_mut() {
+        for candidate in candidates {
+            let candidate_status = match (&expected_inventory, &current_inventory) {
+                (None, _) => "invalid_snapshot",
+                (Some(_), Err(_)) => "unavailable",
+                (Some(expected), Ok(observed)) if expected != observed => "stale",
+                (Some(_), Ok(observed))
+                    if !candidate_members_match_inventory(candidate, observed) =>
+                {
+                    "stale"
+                }
+                (Some(_), Ok(_)) => {
+                    let Some(branch) = candidate["common_base_snapshot"]["branch"]
+                        .as_str()
+                        .filter(|branch| !branch.trim().is_empty())
+                    else {
+                        candidate["base_revalidation"] = json!({"status":"invalid_snapshot"});
+                        continue;
                     };
-                    branch_observations.insert(branch.to_string(), observation.clone());
-                    match observation {
-                        Ok(Some(sha)) => Some(sha),
-                        Ok(None) | Err(()) => None,
+                    let Some(expected_sha) =
+                        valid_git_sha(&candidate["common_base_snapshot"]["sha"])
+                    else {
+                        candidate["base_revalidation"] = json!({"status":"invalid_snapshot"});
+                        continue;
+                    };
+                    match base_branch_observation(repo, branch, &mut branch_observations).await {
+                        Ok(Some(actual)) if actual == expected_sha => "verified",
+                        Ok(Some(_)) => "stale",
+                        Ok(None) | Err(()) => "unavailable",
                     }
-                };
-                match (expected_sha, observation.as_deref()) {
-                    (Some(expected), Some(actual)) if expected == actual => "verified",
-                    (_, None) => "unavailable",
-                    _ => "stale",
+                }
+            };
+
+            let observed_branch_sha = candidate["common_base_snapshot"]["branch"]
+                .as_str()
+                .and_then(|branch| branch_observations.get(branch))
+                .and_then(|result| result.as_ref().ok())
+                .and_then(Option::as_ref);
+            candidate["base_revalidation"] = json!({
+                "status":candidate_status,
+                "observed_branch_sha":observed_branch_sha
+            });
+        }
+    }
+
+    // Branch lookups are remote I/O. Require two matching complete PR
+    // inventories afterward so the plan is based on a stable identity view.
+    let final_inventory = stable_inventory(repo).await;
+    let mut blocked = BTreeSet::new();
+    if let Some(groups) = plan["suggested_groups"].as_array_mut() {
+        for group in groups {
+            let prior_status = group["execution_revalidation"]["status"]
+                .as_str()
+                .unwrap_or("invalid_snapshot")
+                .to_string();
+            let (status, checked_identities) = if prior_status != "verified" {
+                (prior_status.as_str(), Vec::new())
+            } else {
+                match (&expected_inventory, &final_inventory) {
+                    (None, _) => ("invalid_snapshot", Vec::new()),
+                    (Some(_), Err(_)) => ("unavailable", Vec::new()),
+                    (Some(_), Ok(None)) => ("stale", Vec::new()),
+                    (Some(expected), Ok(Some(observed))) if expected != observed => {
+                        ("stale", suggested_group_checked_identities(group, observed))
+                    }
+                    (Some(_), Ok(Some(observed))) => {
+                        match suggested_group_identity_match(group, observed) {
+                            Some(true) => (
+                                "verified",
+                                suggested_group_checked_identities(group, observed),
+                            ),
+                            Some(false) => {
+                                ("stale", suggested_group_checked_identities(group, observed))
+                            }
+                            None => ("invalid_snapshot", Vec::new()),
+                        }
+                    }
+                }
+            };
+            group["execution_revalidation"]["status"] = json!(status);
+            group["execution_revalidation"]["checked_identities"] = json!(checked_identities);
+            if status != "verified" {
+                if let Some(numbers) = group["pull_requests"].as_array() {
+                    blocked.extend(numbers.iter().filter_map(Value::as_i64));
                 }
             }
-        };
-
-        let observed_branch_sha = candidate["common_base_snapshot"]["branch"]
-            .as_str()
-            .and_then(|branch| branch_observations.get(branch))
-            .and_then(|result| result.as_ref().ok())
-            .and_then(Option::as_ref);
-        candidate["base_revalidation"] = json!({
-            "status":candidate_status,
-            "observed_branch_sha":observed_branch_sha
-        });
-        if candidate_status != "verified" {
-            for member in &members {
-                if let Some(number) = member["number"].as_i64().filter(|n| *n > 0) {
-                    blocked.insert(number);
+        }
+    }
+    if let Some(candidates) = plan["parallel_candidates"].as_array_mut() {
+        for candidate in candidates {
+            let prior_status = candidate["base_revalidation"]["status"]
+                .as_str()
+                .unwrap_or("invalid_snapshot")
+                .to_string();
+            let status = if prior_status != "verified" {
+                prior_status.as_str()
+            } else {
+                match (&expected_inventory, &final_inventory) {
+                    (None, _) => "invalid_snapshot",
+                    (Some(_), Err(_)) => "unavailable",
+                    (Some(_), Ok(None)) => "stale",
+                    (Some(expected), Ok(Some(observed)))
+                        if expected != observed
+                            || !candidate_members_match_inventory(candidate, observed) =>
+                    {
+                        "stale"
+                    }
+                    (Some(_), Ok(Some(_))) => "verified",
+                }
+            };
+            candidate["base_revalidation"]["status"] = json!(status);
+            if status != "verified" {
+                if let Some(members) = candidate["pull_requests"].as_array() {
+                    blocked.extend(
+                        members
+                            .iter()
+                            .filter_map(|member| member["number"].as_i64()),
+                    );
                 }
             }
         }
@@ -1514,6 +1715,66 @@ struct ScanPolicy {
     local_merge_enabled: bool,
 }
 
+fn plan_member_count(plan: &Value) -> usize {
+    let mut numbers = BTreeSet::new();
+    if let Some(groups) = plan["suggested_groups"].as_array() {
+        for group in groups {
+            if let Some(members) = group["pull_requests"].as_array() {
+                numbers.extend(members.iter().filter_map(Value::as_i64));
+            }
+        }
+    }
+    if let Some(candidates) = plan["parallel_candidates"].as_array() {
+        for candidate in candidates {
+            if let Some(members) = candidate["pull_requests"].as_array() {
+                numbers.extend(
+                    members
+                        .iter()
+                        .filter_map(|member| member["number"].as_i64()),
+                );
+            }
+        }
+    }
+    numbers.len()
+}
+
+fn scan_summary(report: &[Value], plan: &Value, plan_blocked_prs: usize) -> Value {
+    json!({
+        "review_requested": report.iter().filter(|pr| pr["review"] == "CHANGES_REQUESTED").count(),
+        "ci_failed": report.iter().filter(|pr| pr["checks"] == "falhou").count(),
+        "total": report.len(),
+        "draft": report.iter().filter(|pr| pr["state"] == "draft").count(),
+        "overlap": report.iter().filter(|pr| pr["state"] == "sobreposicao" || pr["state"] == "duplicado_possivel").count(),
+        "blocked": report.iter().filter(|pr| pr["state"] != "revisao_final_necessaria").count(),
+        "suggested_groups": plan["suggested_groups"].as_array().map_or(0, Vec::len),
+        "parallel_candidates": plan["parallel_candidates"].as_array().map_or(0, Vec::len),
+        "plan_blocked_prs": plan_blocked_prs,
+        "states": state_counts(report)
+    })
+}
+
+fn scan_report_snapshot(
+    repo: &str,
+    report: &[Value],
+    plan: &Value,
+    summary: &Value,
+    policy: &ScanPolicy,
+) -> Value {
+    json!({
+        "at": now(),
+        "repo": repo,
+        "summary": summary,
+        "prs": report,
+        "change_plan": plan,
+            "read_only": !policy.merge_enabled,
+        "merge_enabled": policy.merge_enabled,
+        "local_merge_enabled": policy.local_merge_enabled,
+        "repair_enabled": policy.repair_enabled,
+        "coderabbit_request_enabled": policy.coderabbit_request_enabled,
+        "coderabbit_repair_enabled": policy.coderabbit_repair_enabled
+    })
+}
+
 fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
     let rows = db
         .try_all(
@@ -1599,26 +1860,45 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let list = data.as_slice();
     let report = assess(list);
     let mut plan = change_plan(list);
-    let blocked_plan_prs = revalidate_parallel_candidates(repo, &mut plan, list).await;
-    let ScanPolicy {
-        merge_enabled,
-        repair_enabled,
-        coderabbit_request_enabled,
-        coderabbit_repair_enabled,
-        local_merge_enabled,
-    } = scan_policy(&a.db, repo)?;
-    let summary = json!({
-        "review_requested": report.iter().filter(|p| p["review"] == "CHANGES_REQUESTED").count(),
-        "ci_failed": report.iter().filter(|p| p["checks"] == "falhou").count(),
-        "total": report.len(),
-        "draft": report.iter().filter(|p| p["state"] == "draft").count(),
-        "overlap": report.iter().filter(|p| p["state"] == "sobreposicao" || p["state"] == "duplicado_possivel").count(),
-        "blocked": report.iter().filter(|p| p["state"] != "revisao_final_necessaria").count(),
-        "suggested_groups": plan["suggested_groups"].as_array().map_or(0, Vec::len),
-        "parallel_candidates": plan["parallel_candidates"].as_array().map_or(0, Vec::len),
-        "plan_blocked_prs": blocked_plan_prs.len(),
-        "states": state_counts(&report)
-    });
+    let policy = scan_policy(&a.db, repo)?;
+    let key = format!("steward:{repo}");
+    let prev = a.db.kg(&key);
+
+    let has_plan = plan_member_count(&plan) > 0;
+    let mut preflight_blocked_plan_prs = None;
+    if has_plan {
+        // Persist the advisory snapshot before unrelated drop recovery. Its
+        // members remain blocked until the identity check below.
+        persist_scan_report(
+            &a.db,
+            repo,
+            &scan_report_snapshot(
+                repo,
+                &report,
+                &plan,
+                &scan_summary(&report, &plan, plan_member_count(&plan)),
+                &policy,
+            ),
+        )
+        .map_err(|error| format!("Steward report persistence failed: {error}"))?;
+        let blocked = revalidate_change_plan(repo, &mut plan, list).await;
+        if blocked.is_empty() {
+            // Drop recovery can queue work. Do not let a known-stale plan
+            // reach its first effect; revalidate again after this I/O below.
+            crate::drop_recovery::scan(a, repo, list).await;
+        } else {
+            preflight_blocked_plan_prs = Some(blocked);
+        }
+    }
+
+    // A stable preflight may be followed by drop-recovery I/O, so check the
+    // identity again before plan members reach any later effect route.
+    let blocked_plan_prs = match preflight_blocked_plan_prs {
+        Some(blocked) => blocked,
+        None if has_plan => revalidate_change_plan(repo, &mut plan, list).await,
+        None => BTreeSet::new(),
+    };
+    let summary = scan_summary(&report, &plan, blocked_plan_prs.len());
     let actionable: Vec<_> = list
         .iter()
         .zip(report.iter())
@@ -1633,41 +1913,37 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
         .iter()
         .map(|(_, status)| (**status).clone())
         .collect();
-    let key = format!("steward:{repo}");
-    let prev = a.db.kg(&key);
     persist_scan_report(
         &a.db,
         repo,
-        &json!({
-            "at": now(),
-            "repo": repo,
-            "summary": summary,
-            "prs": report.clone(),
-            "change_plan": plan,
-            "read_only": !merge_enabled,
-            "merge_enabled": merge_enabled,
-            "local_merge_enabled": local_merge_enabled,
-            "repair_enabled": repair_enabled,
-            "coderabbit_request_enabled": coderabbit_request_enabled,
-            "coderabbit_repair_enabled": coderabbit_repair_enabled
-        }),
+        &scan_report_snapshot(repo, &report, &plan, &summary, &policy),
     )
     .map_err(|error| format!("Steward report persistence failed: {error}"))?;
-    // Do not route any work when the current report could not be persisted.
-    crate::drop_recovery::scan(a, repo, list).await;
+    if !has_plan {
+        // Do not route any work when the current report could not be persisted.
+        crate::drop_recovery::scan(a, repo, list).await;
+    }
     // Independently confirm tracked conflict work before any repair or merge.
     route_tracked_rebases(a, repo, &actionable_list).await?;
-    if repair_enabled {
+    if policy.repair_enabled {
         crate::steward_repair::run(a, repo, &actionable_list, &actionable_report).await;
     }
-    if coderabbit_request_enabled {
+    if policy.coderabbit_request_enabled {
         crate::coderabbit::request_reviews(a, repo, &actionable_list).await;
     }
-    if coderabbit_repair_enabled {
+    if policy.coderabbit_repair_enabled {
         crate::coderabbit::route_findings(a, repo, &actionable_list, &actionable_report).await;
     }
     // Always reconcile existing merge attempts, even in read-only mode.
-    crate::steward_merge::run(a, repo, list, &report, merge_enabled, &blocked_plan_prs).await;
+    crate::steward_merge::run(
+        a,
+        repo,
+        list,
+        &report,
+        policy.merge_enabled,
+        &blocked_plan_prs,
+    )
+    .await;
     if prev["summary"] != summary {
         a.say(
             "watcher",
@@ -2073,8 +2349,69 @@ mod tests {
         );
         assert_eq!(group["issues_auto_closed"], false);
         assert_eq!(group["execution_authorized"], false);
+        assert_eq!(group["observed_identities"][0]["number"], 31);
+        assert_eq!(
+            group["observed_identities"][0]["head_sha"],
+            format!("{:040x}", 31)
+        );
+        assert_eq!(group["observed_identities"][0]["base_sha"], "b".repeat(40));
+        assert_eq!(group["observed_identities"][0]["base"], "main");
+        assert_eq!(
+            group["observed_identities"][0]["updated_at"],
+            "2026-12-03T00:00:00Z"
+        );
+        assert_eq!(group["execution_revalidation"]["status"], "pending");
         assert!(!plan.to_string().contains(cause));
         assert!(plan["parallel_candidates"].as_array().unwrap().is_empty());
+
+        let identity = |pr: &Value| PrIdentity {
+            head_sha: pr["headRefOid"].as_str().unwrap().to_string(),
+            base_sha: pr["baseRefOid"].as_str().unwrap().to_string(),
+            base_ref: pr["baseRefName"].as_str().unwrap().to_string(),
+            updated_at: pr["updatedAt"].as_str().unwrap().to_string(),
+        };
+        let inventory = BTreeMap::from([(31, identity(&first)), (32, identity(&second))]);
+        assert_eq!(
+            suggested_group_identity_match(group, &inventory),
+            Some(true)
+        );
+        for (number, changed) in [
+            (
+                31,
+                PrIdentity {
+                    head_sha: "c".repeat(40),
+                    ..identity(&first)
+                },
+            ),
+            (
+                31,
+                PrIdentity {
+                    base_sha: "c".repeat(40),
+                    ..identity(&first)
+                },
+            ),
+            (
+                31,
+                PrIdentity {
+                    base_ref: "release".to_string(),
+                    ..identity(&first)
+                },
+            ),
+            (
+                31,
+                PrIdentity {
+                    updated_at: "2026-12-03T00:00:01Z".to_string(),
+                    ..identity(&first)
+                },
+            ),
+        ] {
+            let mut observed = inventory.clone();
+            observed.insert(number, changed);
+            assert_eq!(
+                suggested_group_identity_match(group, &observed),
+                Some(false)
+            );
+        }
 
         let mut different_cause = second.clone();
         different_cause["body"] = json!(body(
