@@ -79,12 +79,7 @@ fn fresh_usage(snapshot: &Value, at_ms: i64) -> bool {
 
 /// Validate a reset against both the observation and the current time.
 /// A fresh observation alone cannot make an impossible window current.
-fn current_window_reset(
-    snapshot: &Value,
-    key: &str,
-    duration_ms: i64,
-    at_ms: i64,
-) -> Option<i64> {
+fn current_window_reset(snapshot: &Value, key: &str, duration_ms: i64, at_ms: i64) -> Option<i64> {
     let observed = snapshot["updated_at"].as_i64()?;
     let reset = snapshot[key]["resets_at"].as_i64()?.checked_mul(1000)?;
     let latest = observed.checked_add(duration_ms)?;
