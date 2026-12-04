@@ -1475,6 +1475,115 @@ mod t {
         assert_eq!(a.db.kg(key), cooldown);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_quota_admission_blocks_before_dispatch_and_resumes_on_policy_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _cli_lock = CLI_TEST_LOCK.lock().await;
+        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
+        let directory = std::env::temp_dir().join(format!(
+            "apollo-codex-admission-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let temp_dir = crate::test_support::TempDirGuard::new(directory.clone());
+        let executable = directory.join("codex");
+        let marker = directory.join("provider-calls");
+        std::fs::write(
+            &executable,
+            r##"#!/bin/sh
+set -eu
+printf 'called\n' >> "$APOLLO_CODEX_ADMISSION_MARKER"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"ok\":true}"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _codex_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", executable.as_os_str());
+        let _marker_env = crate::test_support::EnvVarGuard::set(
+            "APOLLO_CODEX_ADMISSION_MARKER",
+            marker.as_os_str(),
+        );
+
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,bud) values('o/r',0)", crate::pa![]);
+        let id = db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({"opt":true}),
+            None,
+            0.0,
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            directory.clone(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = crate::db::now();
+        *app.codex_usage.lock().unwrap() = json!({
+            "status":"ok","updated_at":at,
+            "five_hour":{"remaining":60.0,"resets_at":at/1000+3600}
+        });
+        let mut request = Ask::new("fixer", "codex:".into(), "fixture".into(), "fixture".into());
+        request.job = Some(id);
+
+        let occupied = app.reserve_codex_background("codex:", true).unwrap();
+        let blocked_by_slot = ask1(&app, request.clone()).await;
+        assert!(matches!(
+            &blocked_by_slot,
+            Err(X::Lim(reason)) if reason.contains("background slot occupied")
+        ));
+        assert!(
+            !marker.exists(),
+            "occupied capacity must block before dispatch"
+        );
+        assert!(app.codex_background_occupied());
+        drop(occupied);
+
+        app.db.ks("set", &json!({"codex_hunt_reserve_percent":65}));
+        let blocked_by_manual_reserve = ask1(&app, request.clone()).await;
+        assert!(matches!(
+            &blocked_by_manual_reserve,
+            Err(X::Lim(reason)) if reason.contains("quota reserved for fixes")
+        ));
+        assert!(!app.codex_background_occupied());
+        assert!(
+            !marker.exists(),
+            "manual quota policy must block before dispatch"
+        );
+
+        app.db.ks("set", &json!({"codex_hunt_reserve_percent":10}));
+        let recovered = ask1(&app, request.clone()).await.unwrap();
+        assert_eq!(recovered.1["ok"], true);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        assert!(!app.codex_background_occupied());
+
+        let reset_at = crate::db::now();
+        *app.codex_usage.lock().unwrap() = json!({
+            "status":"ok","updated_at":reset_at,
+            "five_hour":{"remaining":10.0,"resets_at":reset_at/1000-1}
+        });
+        app.db.ks("set", &json!({"codex_hunt_reserve_percent":65}));
+        ask1(&app, request.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 2);
+
+        *app.codex_usage.lock().unwrap() = json!({"status":"unavailable"});
+        ask1(&app, request).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 3);
+        assert!(!app.codex_background_occupied());
+        temp_dir.cleanup().unwrap();
+    }
+
     #[tokio::test]
     async fn repository_support_without_job_respects_budget_and_attributes_cost() {
         let a = std::sync::Arc::new(crate::app::App::new(
