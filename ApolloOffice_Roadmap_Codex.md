@@ -1,5 +1,7 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**Lote F08 — 04/12/2026:** #426 integrada em `b7d9581328ef113f6478d249f807ffeba3fba598`, [CI push 47313827776](https://github.com/croquete1/ApolloOffice/actions/runs/47313827776) verde. Branch própria `fix/f08-canonical-retry-route-20261204`, código `d9aebca3b719da8cb03927e6c9610c444fad586d`: retry do Fixer adaptativo distingue identidade de rota de aliases sintáticos. Regressão escrita, ainda não executada; sem Rustfmt/toolchain ou acesso ao portátil neste ambiente. Manter draft até validação integral no HEAD final; não alterar permissões nem contabilizar F08 como fechado. Coordenar com as frentes F04/F07/F09/F10 e evitar sobreposição em `src/routing.rs`.
+
 ## Continuidade operacional — atualizar a cada lote
 
 **Estado remoto #426 — 04/12/2026:** `origin/main=f6af59887ffc3143c63bd782c6e6ad6748756b8d`; a única PR aberta é #426, draft na mesma base, HEAD `c02c374b5fdc03d6bd8ea2d426905f6b8882a3ad`. O CI exato [47310627144](https://github.com/croquete1/ApolloOffice/actions/runs/47310627144) passou nos jobs Windows e Ubuntu. Não há reviews submetidas nem threads; CodeRabbit foi `skipped`. A PR continua draft enquanto se publica esta atualização do handoff; o novo SHA documental requer CI integral exato antes de qualquer integração. F04.1/F04.2 abertas; total 19/44 (4/17 fases).
