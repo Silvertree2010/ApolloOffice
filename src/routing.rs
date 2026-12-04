@@ -1330,7 +1330,9 @@ mod adaptive_tests {
             ("cc:opus", 5, "accepted"),
         ] {
             for _ in 0..count {
-                let id = a.db.jnew("o/r", 1, "fix", "fixture", "", "done", "", json!({}), None, 0.0);
+                let id = a.db.jnew(
+                    "o/r", 1, "fix", "fixture", "", "done", "", json!({}), None, 0.0,
+                );
                 a.db.run(
                     "insert into fix_attempts(job,attempt,model,started,finished,outcome) values(?,1,?,?,?,?)",
                     crate::pa![id, model.to_string(), at - 2000, at - 1000, outcome.to_string()],
