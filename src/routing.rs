@@ -292,9 +292,13 @@ pub fn adaptive_fixer(
         Ok(Vec::new())
     };
     let samples = rows.as_ref().ok().map(Vec::as_slice).unwrap_or(&[]);
-    let previous = job.d["author"].as_str().unwrap_or("");
+    let previous = crate::prov::parse(job.d["author"].as_str().unwrap_or(""));
     let (selected, reason) = if round > 0 {
-        if let Some(alternative) = candidates.iter().copied().find(|m| *m != previous) {
+        if let Some(alternative) = candidates
+            .iter()
+            .copied()
+            .find(|m| crate::prov::parse(m) != previous)
+        {
             (alternative, "retry_alternative")
         } else {
             (baseline, "only_available_route")
@@ -1261,6 +1265,42 @@ mod adaptive_tests {
                 .unwrap()["model"],
             "codex:"
         );
+    }
+
+    #[test]
+    fn adaptive_retry_distinguishes_model_identity_from_route_spelling() {
+        let a = std::sync::Arc::new(App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        for previous in ["sonnet", "cc:sonnet"] {
+            let job = crate::db::Job::of(json!({
+                "id":1,"repo":"o/r","kind":"fix","d":{"author":previous}
+            }));
+            a.db.ks(
+                "set",
+                &json!({"adaptive_routing":true,"big":true,
+                    "md":{"fixer":"cc:sonnet","big":"sonnet","reviewer":"codex:"}}),
+            );
+            let decision = adaptive_fixer(&a, &job, "cc:sonnet", false, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(decision["model"], "cc:sonnet");
+            assert_eq!(decision["reason"], "only_available_route");
+
+            a.db.ks(
+                "set",
+                &json!({"adaptive_routing":true,"big":true,
+                    "md":{"fixer":"cc:sonnet","big":"cc:opus","reviewer":"codex:"}}),
+            );
+            let decision = adaptive_fixer(&a, &job, "cc:sonnet", false, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(decision["model"], "cc:opus");
+            assert_eq!(decision["reason"], "retry_alternative");
+        }
     }
 
     #[test]
