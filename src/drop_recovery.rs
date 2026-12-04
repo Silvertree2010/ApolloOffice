@@ -412,13 +412,23 @@ fn commit_retry(
 /// Drops deliberados, com publicação, alterações de código ou sem provas
 /// de segurança ficam intactos para análise manual.
 pub async fn scan(a: &Ax, repo: &str, prs: &[Value]) {
-    scan_with(a, repo, prs, recovery_remote).await;
+    scan_with(a, repo, prs, recovery_remote, |repo| async move {
+        crate::gh::open_pr_summaries(&repo).await
+    })
+    .await;
 }
 
-async fn scan_with<F, Fut>(a: &Ax, repo: &str, prs: &[Value], mut remote: F)
-where
+async fn scan_with<F, Fut, I, InventoryFut>(
+    a: &Ax,
+    repo: &str,
+    prs: &[Value],
+    mut remote: F,
+    mut inventory: I,
+) where
     F: FnMut(Vec<String>, u64) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
+    I: FnMut(String) -> InventoryFut,
+    InventoryFut: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
     if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -467,6 +477,15 @@ where
                 Err(_) => continue,
             };
             if !open_issue(&issue, job.num) {
+                continue;
+            }
+            // A related PR may be created while the issue is being read.
+            // Require a fresh, complete, stable inventory before requeueing.
+            let current_prs = match inventory(repo.to_owned()).await {
+                Ok(prs) => prs,
+                Err(_) => continue,
+            };
+            if has_related_pr(&current_prs, job.num) {
                 continue;
             }
             if retry_snapshot(a, &job, &snapshot, true) == Ok(true) {
@@ -1169,7 +1188,8 @@ mod tests {
                 };
                 let accepted = matches!(mutation, "none" | "newer_head");
                 if automatic {
-                    scan_with(&a, "org/repo", &[], remote).await;
+                    let inventory = |_| std::future::ready(Ok(vec![]));
+                    scan_with(&a, "org/repo", &[], remote, inventory).await;
                     assert_eq!(calls, 1);
                 } else {
                     let inventory = |_| std::future::ready(Ok(vec![]));
@@ -1204,6 +1224,55 @@ mod tests {
                     }
                     assert!(job.d["drop_history"].is_null());
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_recovery_rechecks_related_prs_after_issue_read() {
+        let row = || {
+            json!({
+                "number":123,
+                "state":"open",
+                "title":"New related PR",
+                "body":"Fixes #42"
+            })
+        };
+        for (inventory_result, expected_ready) in [
+            (Ok(vec![row()]), false),
+            (Err("incomplete inventory".to_string()), false),
+            (Ok(vec![]), true),
+        ] {
+            let a = setup();
+            let id = dropped(&a, "machine kept failing: timed out", json!({}));
+            let remote_calls = std::cell::Cell::new(0);
+            let remote = |args: Vec<String>, _: u64| {
+                remote_calls.set(remote_calls.get() + 1);
+                assert_eq!(
+                    args,
+                    vec!["api".to_string(), "repos/org/repo/issues/42".to_string()]
+                );
+                std::future::ready(Ok(json!({"number":42,"state":"open"})))
+            };
+            let inventory_calls = std::cell::Cell::new(0);
+            let inventory = |_| {
+                inventory_calls.set(inventory_calls.get() + 1);
+                std::future::ready(inventory_result.clone())
+            };
+
+            scan_with(&a, "org/repo", &[], remote, inventory).await;
+
+            let job = a.db.jg(id).unwrap();
+            assert_eq!(remote_calls.get(), 1);
+            assert_eq!(inventory_calls.get(), 1);
+            if expected_ready {
+                assert_eq!(job.st, "ready");
+                assert_eq!(attempts(&job), Some(1));
+                assert_eq!(job.d["drop_history"].as_array().unwrap().len(), 1);
+            } else {
+                assert_eq!(job.st, "drop");
+                assert_eq!(attempts(&job), Some(0));
+                assert!(job.d["drop_history"].is_null());
             }
         }
     }
