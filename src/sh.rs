@@ -202,7 +202,7 @@ pub async fn run(p: &str, a: &[String], r: Rq<'_>) -> Out {
 }
 
 // The boolean is set only by a successful OS spawn, never inferred from stderr.
-async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bool) {
+pub(crate) async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bool) {
     let mut c = cmd(p, a);
     c.stdin(if r.i.is_some() {
         Stdio::piped()

@@ -47,6 +47,13 @@ pub enum ProviderAdmission {
     Blocked,
 }
 
+#[derive(Clone, Copy)]
+enum ProviderProbeResolution {
+    Healthy,
+    Unhealthy,
+    Released,
+}
+
 /// Ownership of one persisted analysis attempt. Dropping it leaves the
 /// retry deadline intact. A crash leaves the ticket for startup recovery.
 pub struct ReviewAttempt {
@@ -1161,6 +1168,17 @@ impl Db {
         usd: Option<f64>,
         complete: bool,
     ) -> rusqlite::Result<()> {
+        self.finish_provider_usage_after_commit(receipt, tokens, usd, complete, || {})
+    }
+
+    fn finish_provider_usage_after_commit(
+        &self,
+        receipt: &ProviderUsageReceipt,
+        tokens: [i64; 4],
+        usd: Option<f64>,
+        complete: bool,
+        after_commit: impl FnOnce(),
+    ) -> rusqlite::Result<()> {
         if tokens.iter().any(|count| *count < 0)
             || usd.is_some_and(|value| !value.is_finite() || value < 0.0)
         {
@@ -1245,16 +1263,22 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
+        after_commit();
         if !provider_usage_row_matches(&c, receipt, state, complete, tokens, usd)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if let Some((expected_input, expected_output, _)) = token_totals {
-            let saved: (i64, i64) = c.query_row(
-                "select tin,tout from tok where day=? and w=?",
-                rusqlite::params![receipt.day, receipt.worker],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+            let retained: bool = c.query_row(
+                "select exists(select 1 from tok where day=? and w=? and typeof(tin)='integer' and tin>=? and typeof(tout)='integer' and tout>=?)",
+                rusqlite::params![
+                    receipt.day,
+                    receipt.worker,
+                    expected_input,
+                    expected_output
+                ],
+                |row| row.get(0),
             )?;
-            if saved != (expected_input, expected_output) {
+            if !retained {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
@@ -2237,6 +2261,35 @@ impl Db {
         at: i64,
         healthy: bool,
     ) -> rusqlite::Result<bool> {
+        self.resolve_provider_probe(
+            provider,
+            ticket,
+            at,
+            if healthy {
+                ProviderProbeResolution::Healthy
+            } else {
+                ProviderProbeResolution::Unhealthy
+            },
+        )
+    }
+
+    /// Releases an unobserved probe without changing the prior cooldown.
+    pub fn release_provider_probe(
+        &self,
+        provider: &str,
+        ticket: &str,
+        at: i64,
+    ) -> rusqlite::Result<bool> {
+        self.resolve_provider_probe(provider, ticket, at, ProviderProbeResolution::Released)
+    }
+
+    fn resolve_provider_probe(
+        &self,
+        provider: &str,
+        ticket: &str,
+        at: i64,
+        resolution: ProviderProbeResolution,
+    ) -> rusqlite::Result<bool> {
         let key = format!("provider:cooldown:{provider}");
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2261,37 +2314,42 @@ impl Db {
         if !matches!(value["kind"].as_str(), Some("quota" | "network")) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let retained: bool = if healthy {
-            if tx.execute(
-                "delete from kv where k=?1 and v=?2",
-                rusqlite::params![key, raw],
-            )? != 1
-            {
-                return Err(rusqlite::Error::InvalidQuery);
+        let retained: bool = match resolution {
+            ProviderProbeResolution::Healthy => {
+                if tx.execute(
+                    "delete from kv where k=?1 and v=?2",
+                    rusqlite::params![key, raw],
+                )? != 1
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                tx.query_row(
+                    "select not exists(select 1 from kv where k=?)",
+                    [&key],
+                    |row| row.get(0),
+                )?
             }
-            tx.query_row(
-                "select not exists(select 1 from kv where k=?)",
-                [&key],
-                |row| row.get(0),
-            )?
-        } else {
-            value["until"] = json!(until.max(at.saturating_add(30_000)));
-            let object = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
-            object.remove("probe_ticket");
-            object.remove("probe_until");
-            let encoded = value.to_string();
-            if tx.execute(
-                "update kv set v=?1 where k=?2 and v=?3",
-                rusqlite::params![encoded, key, raw],
-            )? != 1
-            {
-                return Err(rusqlite::Error::InvalidQuery);
+            ProviderProbeResolution::Unhealthy | ProviderProbeResolution::Released => {
+                if matches!(resolution, ProviderProbeResolution::Unhealthy) {
+                    value["until"] = json!(until.max(at.saturating_add(30_000)));
+                }
+                let object = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
+                object.remove("probe_ticket");
+                object.remove("probe_until");
+                let encoded = value.to_string();
+                if tx.execute(
+                    "update kv set v=?1 where k=?2 and v=?3",
+                    rusqlite::params![encoded, key, raw],
+                )? != 1
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                tx.query_row(
+                    "select exists(select 1 from kv where k=?1 and v=?2)",
+                    rusqlite::params![key, encoded],
+                    |row| row.get(0),
+                )?
             }
-            tx.query_row(
-                "select exists(select 1 from kv where k=?1 and v=?2)",
-                rusqlite::params![key, encoded],
-                |row| row.get(0),
-            )?
         };
         if !retained {
             return Err(rusqlite::Error::InvalidQuery);
@@ -6472,6 +6530,72 @@ mod strict_db_tests {
     }
 
     #[test]
+    fn concurrent_provider_finalization_accepts_later_token_totals() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-provider-token-finalize-{}",
+            hex::encode(rand::random::<[u8; 8]>()),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("office.db");
+        {
+            let first = Db::open(&path).unwrap();
+            first.ks("set", &json!({"tokday": 0, "budday": 0}));
+            let second = Db::open(&path).unwrap();
+            let first_receipt = first
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model-a".into(),
+                    false,
+                )
+                .unwrap();
+            let second_receipt = second
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model-b".into(),
+                    false,
+                )
+                .unwrap();
+
+            first
+                .finish_provider_usage_after_commit(
+                    &first_receipt,
+                    [1, 0, 0, 1],
+                    None,
+                    true,
+                    || {
+                        second
+                            .finish_provider_usage(&second_receipt, [2, 0, 0, 2], None, true)
+                            .unwrap();
+                    },
+                )
+                .unwrap();
+
+            let c = first.0.lock().unwrap();
+            let totals: (i64, i64) = c
+                .query_row(
+                    "select tin,tout from tok where day=? and w='guard'",
+                    [&first_receipt.day],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(totals, (3, 3));
+            let settled: i64 = c
+                .query_row(
+                    "select count(*) from cost where state='settled' and usage_complete=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(settled, 2);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn provider_usage_reservation_serializes_repository_budget_checks() {
         let root = std::env::temp_dir().join(format!(
             "apollo-provider-budget-{}",
@@ -6849,6 +6973,9 @@ mod provider_cooldown_tests {
             assert!(db
                 .finish_provider_probe("codex", &ticket, ready + 1, false)
                 .is_err());
+            assert!(db
+                .release_provider_probe("codex", &ticket, ready + 1)
+                .is_err());
             assert_eq!(db.kg(key), original);
             db.run("drop trigger cooldown_fault", vec![]);
         }
@@ -6880,6 +7007,42 @@ mod provider_cooldown_tests {
             .finish_provider_probe("codex", &ticket, next + 1, true)
             .unwrap());
         assert!(db.kg(key).is_null());
+    }
+
+    #[test]
+    fn release_probe_preserves_cooldown_and_allows_a_new_probe() {
+        let db = Db::mem();
+        let at = 100_000;
+        let key = "provider:cooldown:codex";
+        db.provider_failure("codex", "network", at).unwrap();
+        let original = db.kg(key);
+        let ready = at + 30_000;
+        let ProviderAdmission::Probe(ticket) = db.provider_admission("codex", ready, 1000).unwrap()
+        else {
+            panic!("expected recovery probe");
+        };
+
+        assert!(db
+            .release_provider_probe("codex", &ticket, ready + 1)
+            .unwrap());
+        let released = db.kg(key);
+        for field in ["kind", "at", "count", "until"] {
+            assert_eq!(released[field], original[field], "{field}");
+        }
+        assert!(released["probe_ticket"].is_null());
+        assert!(released["probe_until"].is_null());
+        assert!(!db
+            .release_provider_probe("codex", &ticket, ready + 2)
+            .unwrap());
+
+        let ProviderAdmission::Probe(next_ticket) =
+            db.provider_admission("codex", ready + 2, 1000).unwrap()
+        else {
+            panic!("released probe lease should allow a new probe");
+        };
+        assert!(db
+            .release_provider_probe("codex", &next_ticket, ready + 3)
+            .unwrap());
     }
 
     #[test]
