@@ -90,6 +90,27 @@ test("GitHub issue intake uses full paginated listing and atomic snapshot", () =
   assert.match(shell, /fn api_pages\(/);
 });
 
+test("idle Scout applies fingerprinted issue deltas and keeps full reconciliation due", () => {
+  const scout = workers.slice(workers.indexOf("async fn scout1("), workers.indexOf("pub async fn scout("));
+  assert.match(scout, /begin_issue_delta_scan\(&r, now\(\)\)/);
+  assert.match(scout, /crate::gh::issue_deltas_since\(&r, &since\)\.await/);
+  assert.match(scout, /apply_issue_delta_with_ticket\(/);
+  assert.ok(scout.indexOf("apply_issue_delta_with_ticket") < scout.indexOf("begin_issue_scan(&r)"));
+  assert.match(workers, /fn scout_delta_since\(receipt: &Value\)/);
+  assert.match(read("../src/db.rs"), /ISSUE_FULL_RECONCILIATION_MS: i64 = 15 \* 60 \* 1000/);
+  assert.match(read("../src/db.rs"), /issue_snapshot_fingerprint\(&rows\)/);
+  assert.match(read("../src/db.rs"), /scan\["full_at"\] = json!\(full_at\)/);
+  assert.match(read("../src/db.rs"), /pub fn begin_issue_delta_scan\(/);
+  assert.match(read("../src/db.rs"), /pub fn apply_issue_delta_with_ticket\(/);
+  assert.match(read("../src/gh.rs"), /sort=created&direction=asc&per_page=100&since=\{since\}/);
+  assert.match(read("../src/gh.rs"), /stable_inventory_with\(\s*endpoint,\s*fetch,\s*normalize_issue_deltas/);
+  const acceptance = read("./watcher_process_acceptance.py");
+  assert.match(acceptance, /delta-page-failure/);
+  assert.match(acceptance, /delta-drift/);
+  assert.match(acceptance, /delta-restart/);
+  assert.match(acceptance, /full_at/);
+});
+
 test("npm cache is persistent and npm ci is never silently bypassed", () => {
   assert.match(shell, /apollo-office-npm-downloads:\/var\/cache\/apollo-npm/);
   const workerLaunch = shell.slice(shell.indexOf("pub fn dkup("), shell.indexOf("pub async fn orph("));

@@ -211,3 +211,38 @@ test("occupied background slot is reported separately from quota exhaustion", ()
   h.send(stale);
   assert.match(h.policy.textContent, /quota atual desconhecida/);
 });
+
+
+test("malformed quota timestamps and forecasts cannot interrupt rendering", () => {
+  const h = createHarness(snapshot("at_risk"));
+  const bar = h.windows.weekly.querySelector('[role="progressbar"]');
+  for (const invalid of [Number.MAX_SAFE_INTEGER, "1780000000", null, -1, 1.5]) {
+    const next = snapshot("at_risk");
+    next.codex_usage.weekly_forecast.projected_exhaust_at = invalid;
+    assert.doesNotThrow(() => h.send(next));
+    assert.equal(h.forecast.dataset.risk, "unknown");
+    assert.match(h.forecast.textContent, /dados de estimativa inválidos/);
+    assert.equal(bar.attributes["aria-valuenow"], "59");
+  }
+  for (const invalid of [Number.MAX_SAFE_INTEGER, String(snapshot("at_risk").t), null]) {
+    const next = snapshot("at_risk");
+    next.codex_usage.updated_at = invalid;
+    assert.doesNotThrow(() => h.send(next));
+    assert.equal(bar.attributes["aria-valuenow"], undefined);
+    assert.equal(h.status.textContent, "Sem ligação");
+  }
+  const invalidServerTime = snapshot("at_risk");
+  invalidServerTime.t = String(invalidServerTime.t);
+  h.send(invalidServerTime);
+  assert.equal(bar.attributes["aria-valuenow"], undefined);
+  const mismatch = snapshot("exhausted");
+  h.send(mismatch);
+  assert.notEqual(h.forecast.dataset.risk, "exhausted");
+  const valid = snapshot("on_track");
+  valid.codex_usage.weekly_forecast.projected_exhaust_at = null;
+  h.send(valid);
+  assert.equal(h.forecast.dataset.risk, "ok");
+  assert.equal(bar.attributes["aria-valuenow"], "59");
+  h.send(snapshot("at_risk"));
+  assert.equal(h.forecast.dataset.risk, "risk");
+});

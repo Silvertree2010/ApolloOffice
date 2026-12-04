@@ -33,24 +33,31 @@ fn window(w: &Value, mins: u64) -> Option<Value> {
 fn parse_limits(response: &Value, at: i64) -> Result<Value, &'static str> {
     // Os outros limit_ids podem representar modelos ou funcionalidades
     // diferentes. Nunca apresentar esses limites como quota Codex geral.
-    let by_id = &response["rateLimitsByLimitId"]["codex"];
-    let limits = if by_id.is_object() {
-        by_id
-    } else {
-        &response["rateLimits"]
-    };
-    if !limits.is_object() || limits["limitId"].as_str().is_some_and(|id| id != "codex") {
+    let limits = response["rateLimitsByLimitId"]
+        .get("codex")
+        .unwrap_or(&response["rateLimits"]);
+    if !limits.is_object()
+        || limits
+            .get("limitId")
+            .is_some_and(|id| !id.is_null() && id.as_str() != Some("codex"))
+    {
         return Err("Resposta Codex sem o limite principal");
     }
     let mut five_hour = None;
     let mut weekly = None;
     for key in ["primary", "secondary"] {
         let value = &limits[key];
-        if let Some(v) = window(value, FIVE_HOURS) {
-            five_hour = Some(v);
-        } else if let Some(v) = window(value, WEEK) {
-            weekly = Some(v);
+        // Reject repeated recognised durations even when one entry is malformed:
+        // neither ordering nor a valid sibling resolves conflicting telemetry.
+        let (slot, duration) = match value["windowDurationMins"].as_u64() {
+            Some(FIVE_HOURS) => (&mut five_hour, FIVE_HOURS),
+            Some(WEEK) => (&mut weekly, WEEK),
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err("Resposta Codex com janelas duplicadas");
         }
+        *slot = Some(window(value, duration).ok_or("Janela Codex inválida")?);
     }
     if five_hour.is_none() && weekly.is_none() {
         return Err("A conta não disponibilizou janelas reconhecidas");
@@ -345,6 +352,50 @@ mod tests {
             100
         )
         .is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_windows_in_either_order() {
+        for duration in [FIVE_HOURS, WEEK] {
+            let exhausted =
+                json!({"usedPercent":99,"windowDurationMins":duration,"resetsAt":1780000000});
+            let available =
+                json!({"usedPercent":1,"windowDurationMins":duration,"resetsAt":1780000000});
+            let invalid =
+                json!({"usedPercent":"1","windowDurationMins":duration,"resetsAt":1780000000});
+            for (primary, secondary) in [
+                (exhausted.clone(), available.clone()),
+                (available.clone(), exhausted.clone()),
+                (exhausted.clone(), exhausted),
+                (available.clone(), invalid.clone()),
+                (invalid, available),
+            ] {
+                let raw = json!({"rateLimits":{"limitId":"codex","primary":primary,"secondary":secondary}});
+                assert!(parse_limits(&raw, 100).is_err());
+            }
+        }
+        let raw = json!({"rateLimits":{"limitId":"codex",
+            "primary":{"usedPercent":20,"windowDurationMins":300},
+            "secondary":{"usedPercent":"20","windowDurationMins":10080}
+        }});
+        assert!(parse_limits(&raw, 100).is_err());
+    }
+
+    #[test]
+    fn malformed_explicit_codex_bucket_cannot_fall_back_to_legacy_quota() {
+        let legacy = json!({"primary":{"usedPercent":10,"windowDurationMins":300}});
+        for invalid in [Value::Null, json!([]), json!("invalid"), json!(42)] {
+            let raw = json!({"rateLimits":legacy,"rateLimitsByLimitId":{"codex":invalid}});
+            assert!(parse_limits(&raw, 100).is_err());
+        }
+        let raw = json!({"rateLimits":legacy,"rateLimitsByLimitId":{"other":{}}});
+        assert_eq!(
+            parse_limits(&raw, 100).unwrap()["five_hour"]["remaining"],
+            90.0
+        );
+        let mut malformed_id = legacy;
+        malformed_id["limitId"] = json!(42);
+        assert!(parse_limits(&json!({"rateLimits":malformed_id}), 100).is_err());
     }
 
     #[test]

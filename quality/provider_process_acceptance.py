@@ -34,6 +34,12 @@ def provider(name):
         prompt = Path(args[args.index("--system-prompt-file") + 1]).read_text()
     else:
         prompt = message
+    usage = {} if stage == "missing-usage" else {
+        "input_tokens": 10,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 5,
+    }
     if prompt.startswith("You are Guard") and "i201" in message:
         role = "guard"
         result = {"i201": {"inj": False, "why": "fixture"}}
@@ -50,7 +56,7 @@ def provider(name):
         (root / f"fallback-{name}-{role}-probe.json").write_text(json.dumps(record))
     if name == "cc":
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
-                          "result": json.dumps(result), "usage": {}}), flush=True)
+                          "result": json.dumps(result), "usage": usage}), flush=True)
     else:
         # Exercise actual JSONL and last-message-file consumption by the daemon.
         if role == "watcher" and stage == "codex-file-without-terminal":
@@ -58,7 +64,12 @@ def provider(name):
             return 0
         print(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
                           "text": json.dumps(result)}}), flush=True)
-        terminal = {"type": "turn.completed", "usage": {}}
+        codex_usage = {} if stage == "missing-usage" else {
+            "input_tokens": 10,
+            "cached_input_tokens": 0,
+            "output_tokens": 5,
+        }
+        terminal = {"type": "turn.completed", "usage": codex_usage}
         if role == "watcher":
             if stage == "codex-missing-terminal":
                 return 0
@@ -76,6 +87,25 @@ def provider(name):
                 return 0
         print(json.dumps(terminal), flush=True)
     return 0
+
+
+def isolated_failure_fixture(root, env, stage):
+    target = root / "codex-failures" / stage
+    target.mkdir(parents=True)
+    shutil.copytree(root / "data", target / "data")
+    for name in ("fixture.json", "remote.json", "gh", "claude", "codex"):
+        shutil.copy2(root / name, target / name)
+    (target / "home").mkdir()
+    (target / "stage").write_text("init")
+    stage_env = dict(env)
+    stage_env.update({
+        "WATCHER_FIXTURE": str(target),
+        "HOME": str(target / "home"),
+        "APOLLO_OFFICE_GH": str(target / "gh"),
+        "APOLLO_OFFICE_CLAUDE": str(target / "claude"),
+        "APOLLO_OFFICE_CODEX": str(target / "codex"),
+    })
+    return target, stage_env
 
 
 def scenario(source_binary, primary, alternate, free_first=False):
@@ -165,17 +195,27 @@ def scenario(source_binary, primary, alternate, free_first=False):
             for stage in ("codex-missing-terminal", "codex-file-without-terminal",
                           "codex-failed-terminal", "codex-duplicate-terminal",
                           "codex-failed-exit", "codex-fatal-after-terminal"):
-                run_stage(binary, root, env, stage,
-                          lambda: (root / f"{stage}-codex-watcher").exists()
-                          and pending(root) and event(root, "codex did not complete successfully")
-                          and query(root, "select analysis_ticket from watcher_retry") == [(None,)])
-                assert not list(root.glob(f"{stage}-call-{primary}-*"))
-                assert query(root, "select count(*) from jobs") == [(0,)]
-                assert query(root, "select count(*) from cm") == [(0,)]
-                assert query(root, "select count(*) from watcher_outbox") == [(0,)]
-                assert query(root, "select v from kv where k=?", (f"provider:cooldown:{primary}",)) == [(cooldown,)]
-                assert not list(root.glob("post-*"))
-                print(f"F06 Codex process: {stage} rejected before admission or acknowledgement", flush=True)
+                failure_root, failure_env = isolated_failure_fixture(root, env, stage)
+                incomplete_usage = stage in {
+                    "codex-missing-terminal", "codex-file-without-terminal",
+                    "codex-failed-terminal", "codex-duplicate-terminal",
+                }
+                expected_receipt = [("uncertain", 0)] if incomplete_usage else [("settled", 1)]
+                run_stage(binary, failure_root, failure_env, stage,
+                          lambda: (failure_root / f"{stage}-codex-watcher").exists()
+                          and pending(failure_root)
+                          and query(failure_root,
+                                    "select state,usage_complete from cost where repo='o/r' and w='watcher' and md='codex:'") == expected_receipt
+                          and query(failure_root, "select analysis_ticket from watcher_retry") == [(None,)])
+                assert (failure_root / f"{stage}-codex-guard").exists()
+                assert len(list(failure_root.glob(f"{stage}-call-codex-*"))) == 2
+                assert not list(failure_root.glob(f"{stage}-call-{primary}-*"))
+                assert query(failure_root, "select count(*) from jobs") == [(0,)]
+                assert query(failure_root, "select count(*) from cm") == [(0,)]
+                assert query(failure_root, "select count(*) from watcher_outbox") == [(0,)]
+                assert query(failure_root, "select v from kv where k=?", (f"provider:cooldown:{primary}",)) == [(cooldown,)]
+                assert not list(failure_root.glob("post-*"))
+                print(f"F06 Codex process: {stage} rejected; usage={expected_receipt[0][0]}, no acknowledgement", flush=True)
         # The previous process may have died during a recovery probe. A
         # live lease must block another inference even after daemon restart.
         at = int(time.time() * 1000)
@@ -194,6 +234,26 @@ def scenario(source_binary, primary, alternate, free_first=False):
         recovery["probe_until"] = at - 1
         with closing(db_connection(root)) as db, db:
             db.execute("update kv set v=? where k=?", (json.dumps(recovery), recovery_key))
+        if not free_first:
+            # A provider answer with incomplete usage cannot be acknowledged or
+            # retried through another configured route. Re-enable the primary
+            # only for this isolated failure probe, then restore its cooldown.
+            with closing(db_connection(root)) as db, db:
+                db.execute("delete from kv where k=?", (f"provider:cooldown:{primary}",))
+            run_stage(binary, root, env, "missing-usage",
+                      lambda: pending(root) and event(root, "provider usage is incomplete")
+                      and query(root, "select analysis_ticket from watcher_retry") == [(None,)])
+            assert len(list(root.glob(f"missing-usage-call-{primary}-*"))) == 1
+            assert not list(root.glob(f"missing-usage-call-{alternate}-*"))
+            assert query(root, "select count(*) from jobs") == [(0,)]
+            assert query(root, "select count(*) from cm") == [(0,)]
+            assert query(root, "select count(*) from watcher_outbox") == [(0,)]
+            assert query(root, "select count(*) from cost where state='uncertain' and usage_complete=0 and md=?",
+                         (models[primary],)) == [(1,)]
+            with closing(db_connection(root)) as db, db:
+                db.execute("insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
+                           (f"provider:cooldown:{primary}", cooldown))
+            print(f"F04 provider usage: {primary} incomplete usage persisted; no acknowledgement or fallback", flush=True)
         run_stage(binary, root, env, "fallback",
                   lambda: query(root, "select state from watcher_inbox") == [("done",)])
         guard_probe = json.loads((root / f"fallback-{alternate}-guard-probe.json").read_text())
