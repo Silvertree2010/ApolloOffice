@@ -44,16 +44,16 @@ def fake_gh():
     if any(arg in ("--method", "-X") for arg in args) or args[:2] == ["pr", "comment"]:
         (root / f"{stage}-github-mutation-{uuid.uuid4().hex}").touch()
         return 98
-    if stage.endswith("-blocked"):
-        print("fixture: GitHub is unavailable until quarantine succeeds", file=sys.stderr)
-        return 1
     if args[:2] == ["api", "rate_limit"]:
         (root / f"{stage}-gh-probe-{uuid.uuid4().hex}").touch()
-        if stage == "negative-restart":
-            print("fixture: GitHub unavailable during local Vet recovery", file=sys.stderr)
+        if stage == "negative-restart" or stage.endswith("-blocked"):
+            print("fixture: isolated GitHub health probe is unavailable", file=sys.stderr)
             return 1
         print(5000)
         return 0
+    if stage.endswith("-blocked"):
+        print("fixture: GitHub data calls are forbidden until quarantine succeeds", file=sys.stderr)
+        return 1
     if args[:2] == ["api", "user"]:
         print(json.dumps({"login": "tester", "id": 1, "name": "Fixture"}))
         return 0
@@ -367,10 +367,11 @@ def api_state(root):
 
 def assert_no_repository_gh_calls(root, stage, allow_rate_limit_probe=False):
     calls = sorted(root.glob(f"{stage}-gh-call-*"))
+    rate_limit_calls = [path for path in calls if "-gh-call-rate-limit-" in path.name]
     unexpected_calls = [
         path.name
         for path in calls
-        if not allow_rate_limit_probe or "-gh-call-rate-limit-" not in path.name
+        if not allow_rate_limit_probe or path not in rate_limit_calls
     ]
     assert not unexpected_calls, (
         f"{stage} Vet flow must not query repository data: "
@@ -378,6 +379,12 @@ def assert_no_repository_gh_calls(root, stage, allow_rate_limit_probe=False):
     )
     mutations = sorted(root.glob(f"{stage}-github-mutation-*"))
     assert not mutations, f"{stage} Vet flow must not mutate GitHub: {mutations}"
+    if allow_rate_limit_probe:
+        probes = sorted(root.glob(f"{stage}-gh-probe-*"))
+        assert len(probes) == len(rate_limit_calls), (
+            f"{stage} rate-limit calls must be classified as health probes: "
+            f"calls={len(rate_limit_calls)}, probes={len(probes)}"
+        )
 
 
 def scenario(source_binary):
@@ -560,7 +567,9 @@ def scenario(source_binary):
             assert query(root, "select data from vet_ready_intents where job=3") == [("[]",)]
             assert query(root, "select count(*) from vet_ready_intent_quarantine where job=3") == [(0,)]
             assert query(root, "select count(*) from cost where job=3") == [(0,)]
-            assert_no_repository_gh_calls(root, "malformed-blocked")
+            assert_no_repository_gh_calls(
+                root, "malformed-blocked", allow_rate_limit_probe=True
+            )
             assert not list(root.glob("malformed-blocked-provider-invoked-*"))
             assert query(root, "select st from jobs where id=4") == [("vet",)]
             assert query(root, "select count(*) from cost where job=4") == [(0,)]
