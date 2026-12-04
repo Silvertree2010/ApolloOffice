@@ -899,7 +899,23 @@ fn daily_token_usage(c: &Connection, day: &str) -> rusqlite::Result<i64> {
         .ok_or(rusqlite::Error::InvalidQuery)
 }
 
+const INVALID_DAILY_COST_SQL: &str = concat!(
+    "state is null or typeof(state)<>'text' or state not in ('reserved','settled','uncertain') ",
+    "or usage_complete is null or typeof(usage_complete)<>'integer' or usage_complete not in (0,1) ",
+    "or (state='settled' and usage_complete<>1) ",
+    "or (state in ('reserved','uncertain') and usage_complete<>0) ",
+    "or typeof(tin)<>'integer' or tin<0 or typeof(tcw)<>'integer' or tcw<0 ",
+    "or typeof(tcr)<>'integer' or tcr<0 or typeof(tout)<>'integer' or tout<0 ",
+    "or (state='reserved' and (tin<>0 or tcw<>0 or tcr<>0 or tout<>0 or usd is not null))"
+);
+
 fn has_unsettled_daily_cost(c: &Connection, day: &str) -> rusqlite::Result<bool> {
+    let malformed_sql =
+        format!("select exists(select 1 from cost where day=? and ({INVALID_DAILY_COST_SQL}))");
+    let malformed: bool = c.query_row(&malformed_sql, [day], |row| row.get(0))?;
+    if malformed {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     c.query_row(
         "select exists(select 1 from cost where day=? and state in ('reserved','uncertain'))",
         [day],
@@ -1081,8 +1097,11 @@ impl Db {
             }
         }
 
+        let unresolved_sql = format!(
+            "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
+        );
         let unresolved: bool = tx.query_row(
-            "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and state in ('reserved','uncertain'))",
+            &unresolved_sql,
             rusqlite::params![receipt.job, receipt.repo, receipt.worker, receipt.model],
             |row| row.get(0),
         )?;
@@ -6099,6 +6118,39 @@ mod strict_db_tests {
     }
 
     #[test]
+    fn valid_legacy_cost_row_does_not_block_token_reservation() {
+        let db = Db::mem();
+        db.ks("set", &json!({"tokday": 10, "budday": 0}));
+        let day = day();
+        db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "insert into cost(t,day,repo,w,md,sub,tin,tcw,tcr,tout,usd) values(?,?,?,?,?,0,1,2,3,4,0.25)",
+                rusqlite::params![now(), day, "", "legacy", "anthropic:model"],
+            )
+            .unwrap();
+
+        let receipt = db
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "watcher".into(),
+                "codex:model".into(),
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            db.n(
+                "select count(*) from cost where attempt=? and state='reserved' and usage_complete=0",
+                pa![receipt.attempt],
+            ),
+            1
+        );
+    }
+
+    #[test]
     fn uncertain_token_limited_receipt_stays_blocking_and_zero_is_unlimited() {
         let db = Db::mem();
         db.ks("set", &json!({"tokday": 10, "budday": 0}));
@@ -6111,10 +6163,13 @@ mod strict_db_tests {
                 false,
             )
             .unwrap();
-        db.finish_provider_usage(&uncertain, [0; 4], None, false)
+        db.finish_provider_usage(&uncertain, [1, 0, 0, 0], None, false)
             .unwrap();
         assert_eq!(
-            db.n("select count(*) from cost where state='uncertain'", pa![]),
+            db.n(
+                "select count(*) from cost where state='uncertain' and usage_complete=0 and tin=1 and usd is null",
+                pa![],
+            ),
             1
         );
         assert!(db
@@ -6163,6 +6218,142 @@ mod strict_db_tests {
             )
             .is_err());
         assert_eq!(db.n("select count(*) from cost", pa![]), 0);
+    }
+
+    #[test]
+    fn malformed_daily_cost_state_rejects_token_reservation() {
+        for (state, usage_complete, ignore_constraints) in
+            [("settled", 0, false), ("unknown", 0, true)]
+        {
+            let db = Db::mem();
+            db.ks("set", &json!({"tokday": 10, "budday": 0}));
+            let day = day();
+            let connection = db.0.lock().unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=on")
+                    .unwrap();
+            }
+            connection
+                .execute(
+                    "insert into cost(day,repo,w,md,sub,state,usage_complete) values(?,?,?,?,?,?,?)",
+                    rusqlite::params![day, "", "legacy", "anthropic:model", 1, state, usage_complete],
+                )
+                .unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=off")
+                    .unwrap();
+            }
+            drop(connection);
+
+            assert!(db
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model".into(),
+                    false,
+                )
+                .is_err());
+            assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_daily_cost_tokens_reject_limited_reservation() {
+        let day = day();
+        for malformed_tokens in [
+            [
+                rusqlite::types::Value::Integer(-1),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+            ],
+            [
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Text("invalid".into()),
+                rusqlite::types::Value::Integer(0),
+                rusqlite::types::Value::Integer(0),
+            ],
+        ] {
+            let db = Db::mem();
+            db.ks("set", &json!({"tokday": 10, "budday": 0}));
+            db.0.lock()
+                .unwrap()
+                .execute(
+                    "insert into cost(day,repo,w,md,sub,state,usage_complete,tin,tcw,tcr,tout) values(?,?,?,?,?,'settled',1,?,?,?,?)",
+                    rusqlite::params![
+                        day,
+                        "",
+                        "legacy",
+                        "anthropic:model",
+                        1,
+                        &malformed_tokens[0],
+                        &malformed_tokens[1],
+                        &malformed_tokens[2],
+                        &malformed_tokens[3]
+                    ],
+                )
+                .unwrap();
+
+            assert!(db
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model".into(),
+                    false,
+                )
+                .is_err());
+            assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_prior_cost_state_blocks_duplicate_reservation_when_unlimited() {
+        for (state, usage_complete, ignore_constraints) in
+            [("unknown", 0, true), ("settled", 0, false)]
+        {
+            let db = Db::mem();
+            db.ks("set", &json!({"tokday": 0, "budday": 0}));
+            let connection = db.0.lock().unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=on")
+                    .unwrap();
+            }
+            connection
+                .execute(
+                    "insert into cost(day,repo,w,md,sub,state,usage_complete) values('2000-01-01',?,?,?,?,?,?)",
+                    rusqlite::params![
+                        "",
+                        "guard",
+                        "anthropic:model",
+                        1,
+                        state,
+                        usage_complete
+                    ],
+                )
+                .unwrap();
+            if ignore_constraints {
+                connection
+                    .execute_batch("pragma ignore_check_constraints=off")
+                    .unwrap();
+            }
+            drop(connection);
+
+            assert!(db
+                .reserve_provider_usage(
+                    None,
+                    String::new(),
+                    "guard".into(),
+                    "anthropic:model".into(),
+                    false,
+                )
+                .is_err());
+            assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+        }
     }
 
     #[test]
