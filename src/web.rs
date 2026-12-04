@@ -103,6 +103,20 @@ fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
            select 1 from fix_attempts f where kv.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started));
          delete from ev where j is null or j not in (select id from jobs);",
     )?;
+    let stale_vet_records_remain: bool = tx.query_row(
+        "select exists(
+           select 1 from vet_ready_intent_quarantine q
+           where not exists(select 1 from jobs j where j.id=q.job)
+           union all
+           select 1 from vet_ready_intents i
+           where not exists(select 1 from jobs j where j.id=i.job and j.st='vet')
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if stale_vet_records_remain {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -3289,6 +3303,75 @@ mod t {
         assert_eq!(db.n("select count(*) from jobs", pa![]), 0);
         assert_eq!(db.n("select count(*) from job_dependencies", pa![]), 0);
         assert_eq!(db.n("select count(*) from job_schedule", pa![]), 0);
+    }
+
+    #[tokio::test]
+    async fn history_cleanup_rolls_back_if_orphan_quarantine_delete_is_ignored() {
+        let db = crate::db::Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into jobs(id,repo,st,pr) values(1,'o/r','done',1);
+             insert into vet_ready_intent_quarantine(job,reason,payload,record_key,quarantined_at)
+               values(999,'fixture','{}','[]',1);
+             create trigger ignore_history_quarantine before delete on vet_ready_intent_quarantine
+               when old.job=999 begin select raise(ignore); end;",
+            )
+            .unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let request = || {
+            api(
+                &a,
+                &Method::POST,
+                "/api/danger",
+                "",
+                json!({"op":"history"}),
+            )
+        };
+
+        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(a.db.n("select count(*) from jobs where id=1", pa![]), 1);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from vet_ready_intent_quarantine where job=999",
+                pa![]
+            ),
+            1
+        );
+        assert_eq!(
+            a.db.n(
+                "select count(*) from ev where m like 'job history cleared%'",
+                pa![]
+            ),
+            0
+        );
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_history_quarantine")
+            .unwrap();
+        assert_eq!(request().await.status(), StatusCode::OK);
+        assert_eq!(a.db.n("select count(*) from jobs where id=1", pa![]), 0);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from vet_ready_intent_quarantine where job=999",
+                pa![]
+            ),
+            0
+        );
+        assert_eq!(
+            a.db.n(
+                "select count(*) from ev where m like 'job history cleared%'",
+                pa![]
+            ),
+            1
+        );
     }
 
     #[test]

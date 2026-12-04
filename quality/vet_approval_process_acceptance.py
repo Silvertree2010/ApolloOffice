@@ -41,12 +41,12 @@ def fake_gh():
     ]:
         operation = "open-pulls"
     (root / f"{stage}-gh-call-{operation}-{uuid.uuid4().hex}").touch()
-    if stage.endswith("-blocked"):
-        print("fixture: external calls are forbidden before quarantine succeeds", file=sys.stderr)
-        return 1
     if any(arg in ("--method", "-X") for arg in args) or args[:2] == ["pr", "comment"]:
-        (root / f"{(root / 'stage').read_text()}-github-mutation-{uuid.uuid4().hex}").touch()
+        (root / f"{stage}-github-mutation-{uuid.uuid4().hex}").touch()
         return 98
+    if stage.endswith("-blocked"):
+        print("fixture: GitHub is unavailable until quarantine succeeds", file=sys.stderr)
+        return 1
     if args[:2] == ["api", "rate_limit"]:
         (root / f"{stage}-gh-probe-{uuid.uuid4().hex}").touch()
         if stage == "negative-restart":
@@ -289,7 +289,7 @@ def diagnostic_snapshot(root, port):
     return snapshot
 
 
-def state(root, port):
+def api_request(port, method, path, payload=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     headers = {
         "Cookie": "ao=fixture-owner",
@@ -298,13 +298,29 @@ def state(root, port):
         "Content-Type": "application/json",
     }
     try:
-        connection.request("GET", "/api/state", headers=headers)
+        body = json.dumps(payload) if payload is not None else None
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         body = response.read()
-        assert response.status == 200, (response.status, body[:500])
-        return json.loads(body)
+        return response.status, body
     finally:
         connection.close()
+
+
+def state(root, port):
+    status, body = api_request(port, "GET", "/api/state")
+    assert status == 200, (status, body[:500])
+    return json.loads(body)
+
+
+def set_agent_hold(port, on):
+    status, body = api_request(
+        port,
+        "POST",
+        "/api/act",
+        {"a": "hold", "w": "vet", "on": on},
+    )
+    assert status == 200, (status, body[:500])
 
 
 def wait_for_approval(root, process, expected_status, job_id=1):
@@ -347,6 +363,21 @@ def api_state(root):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     return port
+
+
+def assert_no_repository_gh_calls(root, stage, allow_rate_limit_probe=False):
+    calls = sorted(root.glob(f"{stage}-gh-call-*"))
+    unexpected_calls = [
+        path.name
+        for path in calls
+        if not allow_rate_limit_probe or "-gh-call-rate-limit-" not in path.name
+    ]
+    assert not unexpected_calls, (
+        f"{stage} Vet flow must not query repository data: "
+        f"{unexpected_calls}"
+    )
+    mutations = sorted(root.glob(f"{stage}-github-mutation-*"))
+    assert not mutations, f"{stage} Vet flow must not mutate GitHub: {mutations}"
 
 
 def scenario(source_binary):
@@ -486,7 +517,9 @@ def scenario(source_binary):
             assert query(root, "select count(*) from vet_ready_intents where job=1") == [(0,)]
             assert query(root, "select count(*) from cost where job=1") == [(2,)]
             assert not list(root.glob("negative-restart-provider-invoked-*"))
-            assert not list(root.glob("negative-restart-gh-invoked-*"))
+            assert_no_repository_gh_calls(
+                root, "negative-restart", allow_rate_limit_probe=True
+            )
             assert len(query(root, "select m from ev where w='vet' and j=1 and m like '%approved%'")) == 1
             print("Vet process acceptance: restart completed the durable intent offline", flush=True)
 
@@ -527,7 +560,7 @@ def scenario(source_binary):
             assert query(root, "select data from vet_ready_intents where job=3") == [("[]",)]
             assert query(root, "select count(*) from vet_ready_intent_quarantine where job=3") == [(0,)]
             assert query(root, "select count(*) from cost where job=3") == [(0,)]
-            assert not list(root.glob("malformed-blocked-gh-invoked-*"))
+            assert_no_repository_gh_calls(root, "malformed-blocked")
             assert not list(root.glob("malformed-blocked-provider-invoked-*"))
             assert query(root, "select st from jobs where id=4") == [("vet",)]
             assert query(root, "select count(*) from cost where job=4") == [(0,)]
@@ -588,13 +621,11 @@ def scenario(source_binary):
                 "stale-source-provider",
             )
             assert "#5 Fixture issue" in (root / "stale-source-prompt").read_text()
+            assert state(root, port)["w"]["vet"]["hold"] is False
+            set_agent_hold(port, True)
+            assert state(root, port)["w"]["vet"]["hold"] is True
             changed_at = max(int(time.time() * 1000), stale_at + 1)
             with closing(db_connection(root)) as db, db:
-                hold_row = db.execute("select v from kv where k='hold'").fetchone()
-                assert hold_row is not None
-                holds = json.loads(hold_row[0])
-                holds["vet"] = True
-                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
                 changed = db.execute(
                     "update jobs set num=6,title='Fresh fixture identity',"
                     "url='https://github.com/o/r/issues/6',why='changed during provider I/O',t1=? "
@@ -642,12 +673,9 @@ def scenario(source_binary):
             print("Vet process acceptance: stale provider result did not approve the changed job", flush=True)
 
             (root / "stage").write_text("stale-fresh")
-            with closing(db_connection(root)) as db, db:
-                hold_row = db.execute("select v from kv where k='hold'").fetchone()
-                assert hold_row is not None
-                holds = json.loads(hold_row[0])
-                holds["vet"] = False
-                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
+            assert state(root, port)["w"]["vet"]["hold"] is True
+            set_agent_hold(port, False)
+            assert state(root, port)["w"]["vet"]["hold"] is False
             wait_for_approval(root, process, "ready", job_id=5)
             fresh_job = query(root, "select st,num,title,url,why,d from jobs where id=5")[0]
             assert fresh_job[:5] == (

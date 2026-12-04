@@ -349,3 +349,15 @@ Diagnóstico do harness após correção local: AST Python, smoke do wrapper fak
 ### KB-035 — caminho de importação em wrappers Python de acceptance
 
 Quando um wrapper temporário executa um ficheiro da árvore `quality` com `runpy.run_path`, o caminho desse ficheiro não é automaticamente acrescentado a `sys.path`. Imports auxiliares falham antes de o fake provider criar marcadores, e a sonda de disponibilidade pode mascarar o erro como rede indisponível. Inserir explicitamente o diretório confiável `quality` no wrapper e executar um preflight fake com resultado e marcador antes de iniciar o daemon. O preflight adicionado ao #426 cobre essa fronteira; o smoke passou em Windows, mas a acceptance Linux e o CI do novo SHA ainda não foram observados.
+
+### KB-036 — distinguir sonda de rede de acesso aos dados GitHub
+
+Marcadores de invocação do binário `gh` não provam, por si só, consulta de dados ou mutação. O processo principal lança um observador de rede que pode executar `gh api rate_limit` independentemente do worker. No CI [47280088535](https://github.com/croquete1/ApolloOffice/actions/runs/47280088535), o Vet retomou uma intenção SQLite offline; a acceptance falhou porque confundia a sonda com acesso ao repositório. A exceção deve ficar limitada ao cenário de recuperação que a exige: `negative-restart` permite rate-limit, enquanto `malformed-blocked` exige zero invocações até a quarentena estar persistida. Ambos rejeitam consultas do repositório e mutações. Smoke focado passou para rate-limit permitido apenas no restart e rejeitou probe bloqueado, issue-view e mutação. AST passou; acceptance Linux aguarda CI do novo SHA. F04.1/F04.2 continuam abertas.
+
+### KB-037 — confirmar a limpeza de registos SQLite antes de anunciar sucesso
+
+Um DELETE sem erro pode ser ignorado por trigger `RAISE(IGNORE)`. Operações de limpeza que removem dados dependentes devem verificar a pós-condição dentro da mesma transação e fazer rollback antes de responder sucesso quando sobrarem registos privados órfãos. Em `clear_job_history()`, a regressão cria uma quarentena órfã e um trigger de DELETE ignorado; a rota deve responder conflito, preservar job e quarentena, não emitir evento de sucesso e recuperar após retirar o trigger. Teste Rust local aprovado em 1.100.1; CI integral pendente.
+
+### KB-038 — testar controlos de concorrência pelo caminho de produção
+
+Uma fixture não prova um hold live se alterar diretamente apenas a linha SQLite enquanto a aplicação mantém estado em memória. Em acceptance stale-source, ativar/desativar hold pela rota autenticada `/api/act` e confirmar `/api/state` antes de liberar o provider; manter a alteração do job para verificar a rejeição CAS do snapshot obsoleto. O controlo agora prova que o hold conteve a retoma e que a liberação permitiu a nova observação. Smoke do helper passou; acceptance Linux aguarda CI integral.
