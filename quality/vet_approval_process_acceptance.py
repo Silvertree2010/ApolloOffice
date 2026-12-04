@@ -26,6 +26,21 @@ def fake_gh():
     stage = (root / "stage").read_text()
     (root / f"{stage}-gh-invoked-{uuid.uuid4().hex}").touch()
     args = sys.argv[2:]
+    operation = "unsupported"
+    if args[:2] == ["api", "rate_limit"]:
+        operation = "rate-limit"
+    elif args[:2] == ["api", "user"]:
+        operation = "user"
+    elif args[:2] == ["issue", "view"]:
+        operation = "issue-view"
+    elif args[:2] == ["api", "--paginate"]:
+        endpoint = args[-1]
+        operation = "timeline" if "/timeline?" in endpoint else "paginated-api"
+    elif args[:2] == ["api"] and args[-1:] == [
+        "repos/o/r/pulls?state=open&sort=created&direction=asc&per_page=100"
+    ]:
+        operation = "open-pulls"
+    (root / f"{stage}-gh-call-{operation}-{uuid.uuid4().hex}").touch()
     if stage.endswith("-blocked"):
         print("fixture: external calls are forbidden before quarantine succeeds", file=sys.stderr)
         return 1
@@ -144,26 +159,134 @@ def fake_provider():
     return 0
 
 
-def query(root, sql, args=()):
+def query(root, sql, args=(), connection=None):
+    if connection is not None:
+        return connection.execute(sql, args).fetchall()
     with closing(db_connection(root)) as db:
         return db.execute(sql, args).fetchall()
 
 
-def wait_for(root, process, predicate, label, timeout=45):
+def wait_for(root, process, predicate, label, timeout=45, diagnostics=None):
+    def failure_details():
+        if diagnostics is None:
+            return None
+        try:
+            return diagnostics()
+        except Exception as exc:
+            return {"error": type(exc).__name__}
+
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(
                 f"Apollo exited during {label}: {process.returncode}; "
-                f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}"
+                f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}; "
+                f"diagnostics={failure_details()}"
             )
         if predicate():
             return
         time.sleep(0.1)
     raise AssertionError(
         f"Timeout during {label}; calls={len(list(root.glob(label.split('-')[0] + '-provider-invoked-*')))}; "
-        f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}"
+        f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}; "
+        f"diagnostics={failure_details()}"
     )
+
+
+def diagnostic_snapshot(root, port):
+    snapshot = {}
+    connection = None
+    try:
+        connection = db_connection(root)
+        connection.execute("pragma busy_timeout=1000")
+        connection.execute("begin")
+    except Exception as exc:
+        snapshot["database"] = {"error": type(exc).__name__}
+        connection = None
+
+    def capture(name, sql, args=()):
+        if connection is None:
+            snapshot[name] = {"error": "database_unavailable"}
+            return
+        try:
+            snapshot[name] = query(root, sql, args, connection)
+        except Exception as exc:
+            snapshot[name] = {"error": type(exc).__name__}
+
+    capture(
+        "jobs",
+        "select id, typeof(repo), hex(cast(repo as blob)), typeof(num), "
+        "hex(cast(num as blob)), typeof(kind), hex(cast(kind as blob)), "
+        "typeof(pr), hex(cast(pr as blob)), typeof(title), "
+        "substr(hex(cast(title as blob)),1,256), typeof(url), "
+        "substr(hex(cast(url as blob)),1,256), typeof(st), hex(cast(st as blob)), "
+        "typeof(why), substr(hex(cast(why as blob)),1,256), typeof(d), "
+        "substr(hex(cast(d as blob)),1,256), typeof(prio), "
+        "hex(cast(prio as blob)), typeof(t0), hex(cast(t0 as blob)), "
+        "typeof(t1), hex(cast(t1 as blob)) from jobs order by id",
+    )
+    capture(
+        "controls",
+        "select k, typeof(v), substr(hex(cast(v as blob)),1,256) from kv "
+        "where k in ('hold','set','man','cired:o/r','cired:o/r@local') order by k",
+    )
+    capture(
+        "hosts",
+        "select hex(cast(id as blob)), typeof(ln), hex(cast(ln as blob)), "
+        "typeof(on_), hex(cast(on_ as blob)), typeof(dk), "
+        "hex(cast(dk as blob)), typeof(no), "
+        "substr(hex(cast(no as blob)),1,256) from hs order by id",
+    )
+    capture(
+        "repositories",
+        "select hex(cast(full as blob)), typeof(on_), hex(cast(on_ as blob)), "
+        "typeof(hunt), hex(cast(hunt as blob)), typeof(iss), hex(cast(iss as blob)) "
+        "from rp order by full",
+    )
+    capture(
+        "vet_events",
+        "select hex(cast(w as blob)), j, substr(hex(cast(m as blob)),1,512) from ev "
+        "where w in ('guard','vet') order by rowid desc limit 30",
+    )
+    capture(
+        "provider_costs",
+        "select hex(cast(w as blob)), hex(cast(state as blob)), usage_complete, sub, tin, tout "
+        "from cost order by id desc limit 20",
+    )
+    capture(
+        "vet_ready_intents",
+        "select job, hex(cast(repo as blob)), hex(cast(kind as blob)), num, pr, "
+        "substr(hex(cast(data as blob)),1,512) "
+        "from vet_ready_intents order by job",
+    )
+    if connection is not None:
+        connection.close()
+
+    snapshot["markers"] = sorted(
+        path.name
+        for path in root.iterdir()
+        if path.is_file()
+        and (path.name.startswith("negative-") or path.name == "provider-returned-negative-vet")
+    )
+    try:
+        api = state(root, port)
+        workers = api.get("w") if isinstance(api, dict) else None
+        snapshot["api_state"] = {
+            "network": api.get("o", {}).get("net") if isinstance(api, dict) else None,
+            "offline": api.get("o", {}).get("off") if isinstance(api, dict) else None,
+            "workers": {
+                name: {
+                    key: workers.get(name, {}).get(key)
+                    for key in ("hold", "st", "job")
+                }
+                for name in ("guard", "vet")
+            } if isinstance(workers, dict) and all(
+                isinstance(workers.get(name), dict) for name in ("guard", "vet")
+            ) else None,
+        }
+    except Exception as exc:
+        snapshot["api_state"] = {"error": type(exc).__name__}
+    return snapshot
 
 
 def state(root, port):
@@ -301,6 +424,7 @@ def scenario(source_binary):
                 process,
                 lambda: (root / "provider-returned-negative-vet").exists(),
                 "negative-vet",
+                diagnostics=lambda: diagnostic_snapshot(root, port),
             )
             with closing(db_connection(root)) as db, db:
                 db.execute(
