@@ -2,6 +2,8 @@
 
 Primeira recolha: 29/11/2026. Baseline do fork: `7e67e5a3e338953e31a38052f667e08daa94e62f`. Este registo complementa [AGENTS.md](../AGENTS.md) e [roadmap](operational-roadmap.md); não substitui gates ou autorizações. Nenhuma entrada equivale a critério encerrado. Estados: OBSERVADO (evidência na fonte), CONTROLO PRESENTE (inspeção estática local, eficácia não comprovada), AUDITAR (risco a investigar), VALIDADO (apenas SHA + teste/execução verificável). Prioridades indicam trabalho proposto, não vulnerabilidades confirmadas.
 
+**Observação F08 — 04/12/2026 (controlo proposto, não VALIDADO):** `prov::parse("sonnet")` e `prov::parse("cc:sonnet")` devolvem a mesma identidade. Comparações literais de rotas no retry podem anunciar uma alternativa inexistente e repetir o mesmo modelo. O commit `d9aebca3b719da8cb03927e6c9610c444fad586d` compara pares fornecedor/modelo e acrescenta regressão para ambas as grafias e uma alternativa distinta. Não comprova equivalência de aliases resolvidos remotamente; não normalizar famílias/versões sem prova. Exigir CI no HEAD final antes de marcar VALIDADO.
+
 ## A. Aprendizagens públicas verificadas
 
 | ID | Fonte e causa | Controlo local observado / ação | Prova a obter |

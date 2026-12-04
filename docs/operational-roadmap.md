@@ -14,6 +14,8 @@ Atualizado em 04/12/2026. Este é o backlog ativo do fork `croquete1/ApolloOffic
 
 **Integração #408 — 03/12/2026:** PR #408 foi integrada em `0eee9c83c6a0d9e4dc63dc6bec5d65d91265ff34`; o CI push pós-merge [47212122791](https://github.com/croquete1/ApolloOffice/actions/runs/47212122791) passou no SHA exato. O README acrescenta o resumo do fork e ligações canónicas; não fecha critério funcional.
 
+**Lote F08 — 04/12/2026:** #426 integrada em `b7d9581328ef113f6478d249f807ffeba3fba598`, [CI push 47313827776](https://github.com/croquete1/ApolloOffice/actions/runs/47313827776) concluído com sucesso. A branch `fix/f08-canonical-retry-route-20261204` parte desse SHA; commit funcional `d9aebca3b719da8cb03927e6c9610c444fad586d`. Corrige comparação de alternativas de retry por identidade devolvida por `prov::parse`, não por grafia (`sonnet`/`cc:sonnet`); regressão escrita para aliases e alternativa distinta. Validação local Rust indisponível neste ambiente; exigir Rustfmt oficial 1.100.1, matriz integral no HEAD final e revisão do diff antes de integrar. F08.1/F08.2 continuam abertas; 19/44 critérios. Próxima lacuna: prova de seleção/recuperação integrada e eficácia, sem atribuir custos reais a simulações.
+
 ## Situação e prioridades
 
 ### Frentes de execução orientadas a critérios
