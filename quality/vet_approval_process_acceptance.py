@@ -355,12 +355,15 @@ def scenario(source_binary):
         binary = root / "apollo-office"
         shutil.copy2(source_binary, binary)
         (root / "home").mkdir()
+        quality_dir = str(Path(__file__).resolve().parent)
+        acceptance_script = str(Path(__file__).resolve())
         for name, mode in (("gh", "--fake-gh"), ("claude", "--fake-provider")):
             cli = root / name
             cli.write_text(
                 f"#!{sys.executable}\nimport runpy,sys\n"
+                f"sys.path.insert(0, {quality_dir!r})\n"
                 f"sys.argv.insert(1, {mode!r})\n"
-                f"runpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n"
+                f"runpy.run_path({acceptance_script!r}, run_name='__main__')\n"
             )
             cli.chmod(0o700)
         env = {
@@ -373,6 +376,22 @@ def scenario(source_binary):
             "APOLLO_OFFICE_OPENCODE": "/bin/false",
             "APOLLO_OFFICE_FAST": "1",
         }
+        (root / "stage").write_text("fixture-preflight")
+        fake_probe = subprocess.run(
+            [str(root / "gh"), "api", "rate_limit", "--jq", ".rate.remaining"],
+            env=env,
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert fake_probe.returncode == 0, (
+            "fake GitHub probe wrapper failed before application startup: "
+            f"exit={fake_probe.returncode}, stderr={fake_probe.stderr[-1000:]}"
+        )
+        assert fake_probe.stdout.strip() == "5000", fake_probe.stdout
+        assert len(list(root.glob("fixture-preflight-gh-invoked-*"))) == 1
         subprocess.run(
             [str(binary), "--data", str(root / "data"), "status"],
             env=env,
