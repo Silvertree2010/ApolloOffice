@@ -1,0 +1,417 @@
+"""Exercise the real Vet approval worker against isolated fake providers."""
+from contextlib import closing
+from datetime import datetime, timezone
+import http.client
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+from watcher_process_acceptance import (
+    acceptance_directory,
+    db_connection,
+    isolated_network,
+    running,
+)
+
+
+def fake_gh():
+    root = Path(os.environ["VET_FIXTURE"])
+    stage = (root / "stage").read_text()
+    (root / f"{stage}-gh-invoked-{uuid.uuid4().hex}").touch()
+    args = sys.argv[2:]
+    if stage.endswith("-blocked"):
+        print("fixture: external calls are forbidden before quarantine succeeds", file=sys.stderr)
+        return 1
+    if any(arg in ("--method", "-X") for arg in args) or args[:2] == ["pr", "comment"]:
+        (root / f"{(root / 'stage').read_text()}-github-mutation-{uuid.uuid4().hex}").touch()
+        return 98
+    if args[:2] == ["api", "rate_limit"]:
+        (root / f"{stage}-gh-probe-{uuid.uuid4().hex}").touch()
+        if stage == "negative-restart":
+            print("fixture: GitHub unavailable during local Vet recovery", file=sys.stderr)
+            return 1
+        print(5000)
+        return 0
+    if args[:2] == ["api", "user"]:
+        print(json.dumps({"login": "tester", "id": 1, "name": "Fixture"}))
+        return 0
+    if args[:2] == ["issue", "view"] and args[2] in {"1", "3"} and args[3:5] == ["-R", "o/r"]:
+        number = int(args[2])
+        print(json.dumps({
+            "number": number,
+            "title": "Fixture issue",
+            "body": "A reproducible fixture defect.",
+            "author": {"login": "reporter"},
+            "state": "OPEN",
+            "comments": [{
+                "body": "The failure is reproducible.",
+                "author": {"login": "reporter"},
+                "authorAssociation": "NONE",
+            }],
+            "assignees": [],
+            "labels": [],
+        }))
+        return 0
+    if args[:2] == ["api", "--paginate"]:
+        endpoint = args[-1]
+        if endpoint in (
+            "repos/o/r/issues/1/timeline?per_page=100",
+            "repos/o/r/issues/3/timeline?per_page=100",
+            "repos/o/r/pulls?state=all&sort=created&direction=asc&per_page=100",
+        ):
+            print("[]")
+            return 0
+    if args[:2] == ["api"] and args[-1:] == [
+        "repos/o/r/pulls?state=open&sort=created&direction=asc&per_page=100"
+    ]:
+        print("[]")
+        return 0
+    print(f"unsupported fixture GitHub CLI call: {args!r}", file=sys.stderr)
+    return 99
+
+
+def fake_provider():
+    root = Path(os.environ["VET_FIXTURE"])
+    stage = (root / "stage").read_text()
+    marker = root / f"{stage}-provider-invoked-{uuid.uuid4().hex}"
+    marker.touch()
+    args = sys.argv[2:]
+    prompt = Path(args[args.index("--system-prompt-file") + 1]).read_text()
+    message = sys.stdin.read()
+    if prompt.startswith("You are Guard"):
+        role = "guard"
+        if "c0" not in message:
+            return 98
+        result = {"c0": {"inj": False, "why": "fixture"}}
+    elif prompt.startswith("You are Vet"):
+        role = "vet"
+        if "Fixture issue" not in message:
+            return 98
+        result = {
+            "ok": True,
+            "opt": False,
+            "cx": "simple",
+            "why": "freshly rechecked defect" if stage == "malformed-recovery" else "confirmed fixture defect",
+            "hint": "rechecked after intent quarantine" if stage == "malformed-recovery" else "verify with the isolated regression",
+        }
+    else:
+        return 99
+    (root / f"{stage}-{role}-{uuid.uuid4().hex}").touch()
+    terminal = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": json.dumps(result),
+        "usage": {
+            "input_tokens": 10,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 5,
+        },
+    }
+    print(json.dumps(terminal), flush=True)
+    if role == "vet" and stage == "negative":
+        (root / "provider-returned-negative-vet").touch()
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline and not (root / "negative-release-vet").exists():
+            time.sleep(0.05)
+        if not (root / "negative-release-vet").exists():
+            print("fixture: Vet release was not received", file=sys.stderr)
+            return 1
+    return 0
+
+
+def query(root, sql, args=()):
+    with closing(db_connection(root)) as db:
+        return db.execute(sql, args).fetchall()
+
+
+def wait_for(root, process, predicate, label, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(
+                f"Apollo exited during {label}: {process.returncode}; "
+                f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}"
+            )
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise AssertionError(
+        f"Timeout during {label}; calls={len(list(root.glob(label.split('-')[0] + '-provider-invoked-*')))}; "
+        f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}"
+    )
+
+
+def state(root, port):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    headers = {
+        "Cookie": "ao=fixture-owner",
+        "Origin": f"http://127.0.0.1:{port}",
+        "X-AO": "1",
+        "Content-Type": "application/json",
+    }
+    try:
+        connection.request("GET", "/api/state", headers=headers)
+        response = connection.getresponse()
+        body = response.read()
+        assert response.status == 200, (response.status, body[:500])
+        return json.loads(body)
+    finally:
+        connection.close()
+
+
+def wait_for_approval(root, process, expected_status, job_id=1):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(
+                f"Apollo exited during approval: {process.returncode}; "
+                f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}"
+            )
+        rows = query(root, "select st from jobs where id=?", (job_id,))
+        approvals = query(
+            root,
+            "select m from ev where w='vet' and j=? and m like '%approved%'",
+            (job_id,),
+        )
+        errors = query(
+            root,
+            "select m from ev where w='vet' and j=? and m like '%could not be confirmed%'",
+            (job_id,),
+        )
+        if expected_status == "ready" and rows == [("ready",)] and approvals:
+            return
+        if expected_status == "vet" and errors:
+            return
+        if approvals and expected_status == "vet":
+            raise AssertionError(f"Vet announced approval despite persistence failure: {approvals}")
+        time.sleep(0.1)
+    jobs = query(root, "select id,st,why from jobs")
+    events = query(root, "select w,m from ev where w='vet'")
+    log = (root / "process.log").read_text(errors="replace")[-4000:]
+    raise AssertionError(f"Vet approval timed out: jobs={jobs}, events={events}, log={log}")
+
+
+def api_state(root):
+    token = "fixture-owner"
+    with closing(db_connection(root)) as db, db:
+        db.execute("insert into ses(id,exp) values(?,?)", (token, int(time.time() * 1000) + 600_000))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    return port
+
+
+def scenario(source_binary):
+    with acceptance_directory(prefix="apollo-vet-approval-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        (root / "home").mkdir()
+        for name, mode in (("gh", "--fake-gh"), ("claude", "--fake-provider")):
+            cli = root / name
+            cli.write_text(
+                f"#!{sys.executable}\nimport runpy,sys\n"
+                f"sys.argv.insert(1, {mode!r})\n"
+                f"runpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n"
+            )
+            cli.chmod(0o700)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(root / "home"),
+            "VET_FIXTURE": str(root),
+            "APOLLO_OFFICE_GH": str(root / "gh"),
+            "APOLLO_OFFICE_CLAUDE": str(root / "claude"),
+            "APOLLO_OFFICE_CODEX": "/bin/false",
+            "APOLLO_OFFICE_OPENCODE": "/bin/false",
+            "APOLLO_OFFICE_FAST": "1",
+        }
+        subprocess.run(
+            [str(binary), "--data", str(root / "data"), "status"],
+            env=env,
+            cwd=root,
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        now = int(time.time() * 1000)
+        holds = dict.fromkeys(
+            ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit"),
+            True,
+        )
+        holds["vet"] = False
+        settings = {"md": {"guard": "cc:sonnet", "vet": "cc:sonnet"}}
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(holds),))
+            db.execute("insert into kv(k,v) values('set',?)", (json.dumps(settings),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,iss) values('o/r',1,0,1)")
+            job_id = db.execute(
+                "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1) "
+                "values('o/r',1,'fix','Fixture issue','https://github.com/o/r/issues/1','vet','',?,0,?,?) "
+                "returning id",
+                ("{}", now, now),
+            ).fetchone()[0]
+            assert job_id == 1
+            db.execute(
+                "insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1) "
+                "values(2,'o/r',2,'fix','Malformed fixture','https://github.com/o/r/issues/2','vet','',?,0,?,?)",
+                ("not-json", now - 10_000, now - 10_000),
+            )
+            db.execute(
+                "insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1) "
+                "values(4,'o/r',4,'fix','Invalid encoding','https://github.com/o/r/issues/4','vet','',?,0,?,?)",
+                ("{}", now - 20_000, now - 20_000),
+            )
+            db.execute("update jobs set title=cast(x'FF' as text) where id=4")
+
+        port = api_state(root)
+        (root / "stage").write_text("negative")
+        with running(binary, root, env, port=port) as process:
+            wait_for(
+                root,
+                process,
+                lambda: (root / "provider-returned-negative-vet").exists(),
+                "negative-vet",
+            )
+            with closing(db_connection(root)) as db, db:
+                db.execute(
+                    f"create trigger fixture_ignore_vet_ready before update of st on jobs "
+                    f"when old.id={job_id} and old.st='vet' and new.st='ready' "
+                    "begin select raise(ignore); end"
+                )
+            (root / "negative-release-vet").touch()
+            wait_for_approval(root, process, "vet")
+            assert query(root, "select st,title,why,d,prio from jobs where id=1") == [
+                ("vet", "Fixture issue", "", "{}", 0.0)
+            ]
+            assert query(root, "select count(*) from vet_ready_intents where job=1") == [(1,)]
+            assert query(root, "select m from ev where w='vet' and m like '%approved%'") == []
+            assert len(list(root.glob("negative-guard-*"))) == 1
+            assert len(list(root.glob("negative-vet-*"))) == 1
+            assert len(list(root.glob("negative-provider-invoked-*"))) == 2
+            assert query(root, "select w,state,usage_complete from cost where job=1 order by id") == [
+                ("guard", "settled", 1),
+                ("vet", "settled", 1),
+            ]
+            assert not list(root.glob("negative-github-mutation-*"))
+            assert query(root, "select st from jobs where id=2") == [("vet",)]
+            assert query(root, "select count(*) from cost where job=2") == [(0,)]
+            assert query(root, "select count(*) from ev where j=2") == [(0,)]
+            assert query(root, "select st from jobs where id=4") == [("vet",)]
+            assert query(root, "select count(*) from cost where job=4") == [(0,)]
+            assert query(root, "select count(*) from ev where j=4") == [(0,)]
+            negative_state = state(root, port)
+            assert not any(flow.get("a") == "vet" and flow.get("b") == "repro" for flow in negative_state["fl"])
+            print("Vet process acceptance: persistence failure preserved the job and emitted no approval", flush=True)
+
+        with closing(db_connection(root)) as db, db:
+            db.execute("delete from ev where w='vet'")
+            db.execute("drop trigger fixture_ignore_vet_ready")
+        (root / "stage").write_text("negative-restart")
+        with running(binary, root, env, port=port) as process:
+            wait_for_approval(root, process, "ready")
+            assert query(root, "select st from jobs where id=1") == [("ready",)]
+            assert query(root, "select count(*) from vet_ready_intents where job=1") == [(0,)]
+            assert query(root, "select count(*) from cost where job=1") == [(2,)]
+            assert not list(root.glob("negative-restart-provider-invoked-*"))
+            assert not list(root.glob("negative-restart-gh-invoked-*"))
+            assert len(query(root, "select m from ev where w='vet' and j=1 and m like '%approved%'")) == 1
+            print("Vet process acceptance: restart completed the durable intent offline", flush=True)
+
+        with closing(db_connection(root)) as db, db:
+            malformed_at = int(time.time() * 1000)
+            db.execute(
+                "insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1) "
+                "values(3,'o/r',3,'fix','Fixture issue','https://github.com/o/r/issues/3','vet','',?,0,?,?)",
+                ("{}", malformed_at, malformed_at),
+            )
+            db.execute(
+                "insert into vet_ready_intents("
+                "job,repo,kind,num,pr,source_title,source_url,source_why,source_d,"
+                "source_prio,source_t0,source_t1,title,why,data,prio,flow_target,message,created_at) "
+                "select id,repo,kind,num,pr,title,url,why,d,prio,t0,t1,title,'stale approval','{}',prio,"
+                "'o/r#3','stale approval',? from jobs where id=3",
+                (malformed_at,),
+            )
+            db.execute("pragma ignore_check_constraints=on")
+            db.execute("update vet_ready_intents set data='[]' where job=3")
+            db.execute("pragma ignore_check_constraints=off")
+            db.execute(
+                "create trigger fixture_ignore_vet_quarantine before delete on vet_ready_intents "
+                "when old.job=3 begin select raise(ignore); end"
+            )
+        (root / "stage").write_text("malformed-blocked")
+        with running(binary, root, env, port=port) as process:
+            wait_for(
+                root,
+                process,
+                lambda: bool(query(
+                    root,
+                    "select m from ev where w='vet' and j=3 and m like '%could not be confirmed%'",
+                )),
+                "malformed-blocked",
+            )
+            assert query(root, "select st from jobs where id=3") == [("vet",)]
+            assert query(root, "select data from vet_ready_intents where job=3") == [("[]",)]
+            assert query(root, "select count(*) from vet_ready_intent_quarantine where job=3") == [(0,)]
+            assert query(root, "select count(*) from cost where job=3") == [(0,)]
+            assert not list(root.glob("malformed-blocked-gh-invoked-*"))
+            assert not list(root.glob("malformed-blocked-provider-invoked-*"))
+            assert query(root, "select st from jobs where id=4") == [("vet",)]
+            assert query(root, "select count(*) from cost where job=4") == [(0,)]
+            assert query(root, "select count(*) from ev where j=4") == [(0,)]
+
+        with closing(db_connection(root)) as db, db:
+            db.execute("drop trigger fixture_ignore_vet_quarantine")
+        (root / "stage").write_text("malformed-recovery")
+        with running(binary, root, env, port=port) as process:
+            wait_for_approval(root, process, "ready", job_id=3)
+            job = query(root, "select st,title,why,d,prio from jobs where id=3")[0]
+            assert job[0] == "ready" and job[1] == "Fixture issue"
+            assert job[2] == "freshly rechecked defect"
+            data = json.loads(job[3])
+            assert data["cx"] == "simple" and data["hint"] == "rechecked after intent quarantine"
+            assert data["va"] > 0 and data["body"] == "A reproducible fixture defect."
+            approvals = query(root, "select m from ev where w='vet' and j=3 and m like '%approved%'")
+            assert len(approvals) == 1, approvals
+            assert query(root, "select count(*) from vet_ready_intents") == [(0,)]
+            assert query(root, "select w,state,usage_complete from cost where job=3 order by id") == [
+                ("guard", "settled", 1),
+                ("vet", "settled", 1),
+            ]
+            assert len(list(root.glob("malformed-recovery-provider-invoked-*"))) == 2
+            assert not list(root.glob("malformed-recovery-github-mutation-*"))
+            quarantine = query(root, "select reason,payload,record_key from vet_ready_intent_quarantine where job=3")
+            assert len(quarantine) == 1
+            assert quarantine[0][0] == "malformed intent: invalid approved object"
+            assert json.loads(quarantine[0][1])["data"] == "[]"
+            assert isinstance(json.loads(quarantine[0][2]), list)
+            assert query(root, "select count(*) from jobs where id=2 and st='vet'") == [(1,)]
+            assert query(root, "select count(*) from cost where job=2") == [(0,)]
+            assert query(root, "select count(*) from ev where j=2") == [(0,)]
+            offline_approvals = query(root, "select m from ev where w='vet' and j=1 and m like '%approved%'")
+            assert len(offline_approvals) == 1, offline_approvals
+            positive_state = state(root, port)
+            flows = [flow for flow in positive_state["fl"] if flow.get("a") == "vet" and flow.get("b") == "repro"]
+            assert len(flows) == 2, flows
+            print("Vet process acceptance: malformed intent was quarantined before fresh approval", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--fake-gh":
+        raise SystemExit(fake_gh())
+    if len(sys.argv) > 1 and sys.argv[1] == "--fake-provider":
+        raise SystemExit(fake_provider())
+    isolated_network()
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: vet_approval_process_acceptance.py /path/to/apollo-office")
+    scenario(Path(sys.argv[1]).resolve(strict=True))

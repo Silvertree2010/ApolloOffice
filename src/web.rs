@@ -24,6 +24,8 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from watcher_retry;
          delete from watcher_outbox;
          delete from github_issues;
+         delete from vet_ready_intent_quarantine;
+         delete from vet_ready_intents;
          delete from jobs;
          delete from ev;
          delete from prs;
@@ -56,6 +58,8 @@ fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
            where dep.prerequisite=jobs.id and dependent.st not in ('done','drop'));
          delete from job_schedule where job not in (select id from jobs);
          delete from job_dependencies where job not in (select id from jobs);
+         delete from vet_ready_intent_quarantine where job not in (select id from jobs);
+         delete from vet_ready_intents where job not in (select id from jobs where st='vet');
          delete from fix_attempts where job not in (select id from jobs);
          delete from kv where k glob 'lesson_exposure:*' and not exists(
            select 1 from fix_attempts f where kv.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started));
@@ -326,10 +330,19 @@ fn work_class(job: &Value) -> &'static str {
         "rebase" => "branch_update",
         "fix" if job["d"]["opt"] == true => "optimization",
         "fix" if job["d"]["feat"] == true => "feature",
-        "fix" if job["d"]["ext"]["src"].is_string() => "reported_bug",
+        "fix" if crate::db::Job::of(job.clone()).valid_external_report() => "reported_bug",
         "fix" if job["num"].as_i64().unwrap_or(0) == 0 => "discovered_bug",
         "fix" => "issue_bug",
         _ => "other",
+    }
+}
+
+fn external_job_source(job: &Value) -> Value {
+    let job = crate::db::Job::of(job.clone());
+    if job.valid_external_report() {
+        json!(job.ext_source())
+    } else {
+        Value::Null
     }
 }
 
@@ -616,7 +629,57 @@ fn pr_steward_state(a: &Ax) -> Value {
     })
 }
 
-const WORK_CLASS_SQL: &str = "case when kind='hunt' then 'discovered_bug' when kind='mergecheck' then 'pr_recheck' when kind='review' then 'pr_review' when kind='rebase' then 'branch_update' when kind='fix' and coalesce(json_extract(d,'$.opt'),0)=1 then 'optimization' when kind='fix' and coalesce(json_extract(d,'$.feat'),0)=1 then 'feature' when kind='fix' and json_type(d,'$.ext.src') is not null then 'reported_bug' when kind='fix' and num=0 then 'discovered_bug' when kind='fix' then 'issue_bug' else 'other' end";
+const WORK_CLASS_SQL: &str = r#"case
+  when kind='hunt' then 'discovered_bug'
+  when kind='mergecheck' then 'pr_recheck'
+  when kind='review' then 'pr_review'
+  when kind='rebase' then 'branch_update'
+  when kind='fix' then case when json_valid(d) then case
+    when coalesce(json_extract(d,'$.opt'),0)=1 then 'optimization'
+    when coalesce(json_extract(d,'$.feat'),0)=1 then 'feature'
+    when num=0 and pr is null and typeof(repo)='text'
+      and length(trim(repo,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d)='object'
+      and json_type(d,'$.title')='text'
+      and length(trim(json_extract(d,'$.title'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.body')='text'
+      and length(trim(json_extract(d,'$.body'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.hunt') is null
+      and json_type(d,'$.ext')='object'
+      and json_type(d,'$.ext.src')='text'
+      and length(trim(json_extract(d,'$.ext.src'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and ((json_type(d,'$.after') is null and json_type(d,'$.source_comments') is null)
+        or (json_type(d,'$.after')='integer'
+          and typeof(json_extract(d,'$.after'))='integer'
+          and json_extract(d,'$.after')>0
+          and json_type(d,'$.source_comments')='array'
+          and json_array_length(d,'$.source_comments')>0
+          and json_extract(d,'$.ext.src')='merged PR ' || repo || ' comments'
+          and not exists(select 1 from json_each(d,'$.source_comments')
+            where type<>'text'
+              or length(trim(value,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))=0
+              or length(cast(value as blob))>128))) then 'reported_bug'
+    when num=0 and pr is null and typeof(repo)='text'
+      and length(trim(repo,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d)='object'
+      and json_type(d,'$.title')='text'
+      and length(trim(json_extract(d,'$.title'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.body')='text'
+      and length(trim(json_extract(d,'$.body'),char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))>0
+      and json_type(d,'$.hunt') is null and json_type(d,'$.ext') is null
+      and json_type(d,'$.after')='integer'
+      and typeof(json_extract(d,'$.after'))='integer'
+      and json_extract(d,'$.after')>0
+      and json_type(d,'$.source_comments')='array'
+      and json_array_length(d,'$.source_comments')>0
+      and not exists(select 1 from json_each(d,'$.source_comments')
+        where type<>'text'
+          or length(trim(value,char(9)||char(10)||char(11)||char(12)||char(13)||char(32)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288)))=0
+          or length(cast(value as blob))>128)
+      then 'reported_bug'
+    when num=0 then 'discovered_bug'
+    else 'issue_bug' end else 'issue_bug' end
+  else 'other' end"#;
 
 fn state(a: &Ax) -> Value {
     let d = crate::db::day();
@@ -2101,7 +2164,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             let id: i64 = qv("id").parse().unwrap_or(0);
             match a.db.one("select * from jobs where id=?", pa![id]) {
                 Some(j) => js(
-                    json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(&j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": j["d"]["adaptive_route"], "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": j["d"]["ext"]["src"], "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
+                    json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(&j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": j["d"]["adaptive_route"], "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(&j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
                 ),
                 None => er(StatusCode::NOT_FOUND, "no such job"),
             }
@@ -2940,6 +3003,90 @@ mod t {
     use super::*;
 
     #[test]
+    fn legacy_merged_followups_keep_reported_bug_provenance() {
+        let legacy = json!({
+            "id": 1,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {
+                "title": "follow-up",
+                "body": "verified request",
+                "after": 17,
+                "source_comments": ["review-comment-1"]
+            }
+        });
+        assert_eq!(work_class(&legacy), "reported_bug");
+        assert_eq!(
+            external_job_source(&legacy),
+            json!("merged PR o/r comments")
+        );
+
+        let current = json!({
+            "id": 2,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {
+                "title": "follow-up",
+                "body": "verified request",
+                "after": 17,
+                "source_comments": ["review-comment-1"],
+                "ext": {"src": "merged PR o/r comments"}
+            }
+        });
+        assert_eq!(work_class(&current), "reported_bug");
+        assert_eq!(
+            external_job_source(&current),
+            json!("merged PR o/r comments")
+        );
+
+        let malformed = json!({
+            "id": 3,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {"title":"follow-up", "body":"verified", "ext":{}}
+        });
+        assert_eq!(work_class(&malformed), "discovered_bug");
+        assert_eq!(external_job_source(&malformed), Value::Null);
+
+        let padded_source = json!({
+            "id": 4,
+            "repo": "o/r",
+            "num": 0,
+            "kind": "fix",
+            "d": {
+                "title": "follow-up",
+                "body": "verified request",
+                "after": 17,
+                "source_comments": ["review-comment-1"],
+                "ext": {"src": " merged PR o/r comments "}
+            }
+        });
+        assert_eq!(work_class(&padded_source), "discovered_bug");
+        assert_eq!(external_job_source(&padded_source), Value::Null);
+
+        let db = crate::db::Db::mem();
+        for (job, expected) in [
+            (&legacy, "reported_bug"),
+            (&current, "reported_bug"),
+            (&malformed, "discovered_bug"),
+            (&padded_source, "discovered_bug"),
+        ] {
+            db.run(
+                "insert into jobs(repo,num,kind,st,d) values('o/r',0,'fix','vet',?)",
+                pa![job["d"].to_string()],
+            );
+            let work_class = db.one(
+                &format!("select {WORK_CLASS_SQL} as class from jobs order by id desc limit 1"),
+                pa![],
+            );
+            assert_eq!(work_class.unwrap()["class"], expected);
+        }
+    }
+
+    #[test]
     fn steward_state_reports_full_totals_even_when_pr_preview_is_limited() {
         let db = crate::db::Db::mem();
         db.run(
@@ -3469,6 +3616,14 @@ mod t {
         db.0.lock().unwrap().execute_batch(
             "insert into rp(full) values('o/r');
              insert into jobs(id,repo,kind,pr,d) values(7,'o/r','review',1,'{\"coderabbit_source\":\"coderabbit\"}');
+             insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1)
+               values(8,'o/r',1,'fix','Issue','url','vet','','{}',0,1,1);
+             insert into vet_ready_intents(
+               job,repo,kind,num,source_title,source_url,source_why,source_d,
+               source_prio,source_t0,source_t1,title,why,data,prio,flow_target,message,created_at
+             ) values(8,'o/r','fix',1,'Issue','url','','{}',0,1,1,'Issue','approved','{}',0,'o/r','approved',1);
+             insert into vet_ready_intent_quarantine(job,reason,payload,record_key,quarantined_at)
+               values(8,'fixture','{}','[]',1);
              insert into coderabbit_requests(repo,number,head,status,requested_at,activation) values('o/r',1,'old','sent',1,1);
              insert into coderabbit_findings(repo,number,comment_id,review_id,head,state,severity,body_hash,activation,job,created_at,updated_at) values('o/r',1,1,1,'old','queued','high','hash',1,7,1,1);
              insert into job_schedule(job) values(7);
@@ -3476,9 +3631,14 @@ mod t {
              create trigger fail_wipe before delete on coderabbit_requests begin select raise(abort,'injected'); end;",
         ).unwrap();
         assert!(wipe_office_data(&db).is_err());
-        assert_eq!(db.n("select count(*) from jobs", pa![]), 1);
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 2);
         assert_eq!(db.n("select count(*) from watcher_outbox", pa![]), 1);
         assert_eq!(db.n("select count(*) from coderabbit_cycles", pa![]), 1);
+        assert_eq!(db.n("select count(*) from vet_ready_intents", pa![]), 1);
+        assert_eq!(
+            db.n("select count(*) from vet_ready_intent_quarantine", pa![]),
+            1
+        );
         db.0.lock()
             .unwrap()
             .execute_batch("drop trigger fail_wipe")
@@ -3487,6 +3647,8 @@ mod t {
         db.run("insert into rp(full) values('o/r')", pa![]);
         for table in [
             "jobs",
+            "vet_ready_intents",
+            "vet_ready_intent_quarantine",
             "job_schedule",
             "watcher_outbox",
             "coderabbit_requests",
@@ -3658,7 +3820,11 @@ mod t {
             (
                 "fix",
                 0,
-                json!({"ext":{"src":"error-tracker"}}),
+                json!({
+                    "title":"reported bug",
+                    "body":"reproducible",
+                    "ext":{"src":"error-tracker"}
+                }),
                 "reported_bug",
             ),
             ("hunt", 0, json!({}), "discovered_bug"),
