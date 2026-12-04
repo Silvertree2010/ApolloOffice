@@ -2,7 +2,7 @@
 mod t {
     use super::*;
     #[cfg(unix)]
-    use crate::test_support::{lock_provider_command_env, EnvVarGuard};
+    use crate::test_support::{lock_provider_command_env, EnvVarGuard, TempDirGuard};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -5248,6 +5248,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
 
         let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
         let (app, id, data_dir, _) = staged_fixture();
+        let data_dir_cleanup = TempDirGuard::new(data_dir.clone());
         let settings = json!({
             "staged_tdd": false,
             "free_first": false,
@@ -5360,7 +5361,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         assert_eq!(attempts[0].model, "codex:gpt-6");
         assert_eq!(attempts[0].outcome, "rejected");
         assert_eq!(attempts[0].gate, "output");
-        std::fs::remove_dir_all(data_dir).unwrap();
+        data_dir_cleanup.cleanup().unwrap();
     }
 
     fn fix_attempt_fixture() -> (Ax, i64) {

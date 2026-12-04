@@ -119,29 +119,46 @@ fn vk(a: &App) -> Result<[u8; 32], String> {
         return Ok(k);
     }
     let has =
-        a.db.n("select count(*) from kv where k like 'sec:%'", crate::pa![]) > 0;
+        a.db.try_n("select count(*) from kv where k like 'sec:%'", crate::pa![])
+            .map(|count| count > 0)
+            .map_err(|error| {
+                eprintln!("vault credential inventory failed: {error}");
+                "credential vault is unavailable".to_string()
+            })?;
     let k = key(&a.dd, has)?;
     *g = Some(k);
     Ok(k)
 }
 
 pub fn get(a: &App, n: &str) -> Result<String, String> {
-    let v = a.db.kg(&format!("sec:{n}"));
-    let Some(s) = v.as_str() else {
+    let v = a.db.try_kg(&format!("sec:{n}")).map_err(|error| {
+        eprintln!("vault credential read failed: {error}");
+        "credential vault is unavailable".to_string()
+    })?;
+    let Some(v) = v else {
         return Ok(String::new());
+    };
+    let Some(s) = v.as_str() else {
+        return Err(LOST.to_string());
     };
     let b = B.decode(s).map_err(|_| LOST.to_string())?;
     dec(&vk(a)?, &b).ok_or_else(|| LOST.to_string())
 }
 
 pub fn put(a: &App, n: &str, v: &str) -> Result<(), String> {
+    let key = format!("sec:{n}");
     if v.is_empty() {
-        a.db.kd(&format!("sec:{n}"));
-        return Ok(());
+        return a.db.try_kd(&key).map_err(|error| {
+            eprintln!("vault credential removal failed: {error}");
+            "provider credential could not be removed".to_string()
+        });
     }
     let k = vk(a)?;
-    a.db.ks(&format!("sec:{n}"), &json!(B.encode(enc(&k, v))));
-    Ok(())
+    a.db.try_ks(&key, &json!(B.encode(enc(&k, v))))
+        .map_err(|error| {
+            eprintln!("vault credential save failed: {error}");
+            "provider credential could not be saved".to_string()
+        })
 }
 
 pub fn has(a: &App, n: &str) -> bool {
@@ -150,11 +167,161 @@ pub fn has(a: &App, n: &str) -> bool {
 
 #[cfg(test)]
 mod t {
+    use crate::app::App;
+    use crate::db::Db;
+
+    fn app() -> App {
+        let app = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        *app.vk.lock().unwrap() = Some([7; 32]);
+        app
+    }
+
+    struct TestDirectory(std::path::PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("apollo-vault-{}", rand::random::<u64>()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn rt() {
         let k = [7u8; 32];
         let e = super::enc(&k, "sk-secret");
         assert_eq!(super::dec(&k, &e).unwrap(), "sk-secret");
         assert!(super::dec(&[8u8; 32], &e).is_none());
+    }
+
+    #[test]
+    fn ignored_secret_insert_returns_error_without_creating_secret() {
+        let app = app();
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_secret_insert before insert on kv
+                 when new.k='sec:anthropic'
+                 begin select raise(ignore); end;",
+            )
+            .unwrap();
+
+        assert_eq!(
+            super::put(&app, "anthropic", "new-secret").unwrap_err(),
+            "provider credential could not be saved"
+        );
+        assert!(app.db.kg("sec:anthropic").is_null());
+    }
+
+    #[test]
+    fn ignored_secret_update_returns_error_and_preserves_previous_secret() {
+        let app = app();
+        super::put(&app, "anthropic", "old-secret").unwrap();
+        let previous = app.db.kg("sec:anthropic");
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_secret_update before update on kv
+                 when old.k='sec:anthropic'
+                 begin select raise(ignore); end;",
+            )
+            .unwrap();
+
+        assert_eq!(
+            super::put(&app, "anthropic", "new-secret").unwrap_err(),
+            "provider credential could not be saved"
+        );
+        assert_eq!(app.db.kg("sec:anthropic"), previous);
+        assert_eq!(super::get(&app, "anthropic").unwrap(), "old-secret");
+    }
+
+    #[test]
+    fn ignored_secret_delete_returns_error_and_preserves_previous_secret() {
+        let app = app();
+        super::put(&app, "anthropic", "old-secret").unwrap();
+        let previous = app.db.kg("sec:anthropic");
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_secret_delete before delete on kv
+                 when old.k='sec:anthropic'
+                 begin select raise(ignore); end;",
+            )
+            .unwrap();
+
+        assert_eq!(
+            super::put(&app, "anthropic", "").unwrap_err(),
+            "provider credential could not be removed"
+        );
+        assert_eq!(app.db.kg("sec:anthropic"), previous);
+        assert_eq!(super::get(&app, "anthropic").unwrap(), "old-secret");
+    }
+
+    #[test]
+    fn database_inventory_failure_does_not_create_a_new_vault_key() {
+        let directory = TestDirectory::new();
+        let app = App::new(Db::mem(), directory.0.clone(), 1, "x".into());
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table kv")
+            .unwrap();
+
+        assert_eq!(
+            super::vk(&app).unwrap_err(),
+            "credential vault is unavailable"
+        );
+        assert!(app.vk.lock().unwrap().is_none());
+        assert!(!directory.0.join("vault.key").exists());
+    }
+    #[test]
+    fn malformed_vault_record_is_not_missing_credential() {
+        let app = app();
+        app.db.run(
+            "insert into kv(k,v) values(?,?)",
+            crate::pa!["sec:anthropic".to_string(), "not-json".to_string()],
+        );
+
+        assert_eq!(
+            super::get(&app, "anthropic").unwrap_err(),
+            "credential vault is unavailable"
+        );
+    }
+    #[test]
+    fn secret_put_and_delete_are_readable_and_idempotent() {
+        let app = app();
+        super::put(&app, "anthropic", "sk-secret").unwrap();
+        assert_eq!(super::get(&app, "anthropic").unwrap(), "sk-secret");
+        super::put(&app, "anthropic", "").unwrap();
+        assert_eq!(super::get(&app, "anthropic").unwrap(), "");
+        super::put(&app, "anthropic", "").unwrap();
+    }
+    #[test]
+    fn database_read_failure_is_not_missing_credential() {
+        let app = app();
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table kv")
+            .unwrap();
+
+        assert_eq!(
+            super::get(&app, "anthropic").unwrap_err(),
+            "credential vault is unavailable"
+        );
     }
 }

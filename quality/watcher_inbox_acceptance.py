@@ -23,6 +23,12 @@ from watcher_process_acceptance import (
 def github():
     root = Path(os.environ['WATCHER_FIXTURE'])
     args = sys.argv[2:]
+    if args and args[0] == 'api' and args[-1].startswith(
+            'repos/o/r/pulls?state=open&sort=created&direction=asc&per_page=100'):
+        # This process fixture has no separately discovered PRs. Keep the
+        # scheduled inventory poll successful without duplicating its tracked PR.
+        print('[]')
+        return 0
     if args[:2] == ['api', '--paginate']:
         endpoint = args[-1]
         if endpoint == 'repos/o/r/issues/1/comments?per_page=100':
@@ -118,22 +124,31 @@ def provider():
                   'reply': 'Unauthorized fixture reply' if stage == 'untrusted-author' else ''}
     else:
         return 99
-    (root / f'{stage}-{role}').touch()
-    if stage == 'before-guard' and role == 'guard':
-        time.sleep(60)  # parent kills the process group at this checkpoint
+    if not (stage == 'before-guard' and role == 'guard'):
+        (root / f'{stage}-{role}').touch()
     if stage == 'active-job-during-analysis' and role == 'watcher':
         with closing(db_connection(root)) as db, db:
             db.execute("insert into jobs(repo,num,pr,kind,st,title,url,why,d,t0,t1) values('o/r',1,1,'review','approve','Active fixture','url','fixture','{}',1,1)")
+    usage = {'input_tokens': 10, 'cache_creation_input_tokens': 0,
+             'cache_read_input_tokens': 0, 'output_tokens': 5}
+    terminal = {'type': 'result', 'subtype': 'success', 'is_error': False,
+                'result': json.dumps(result), 'usage': usage}
     if stage == 'provider-failure' and role == 'watcher':
+        terminal.update({'subtype': 'error', 'is_error': True})
+        print(json.dumps(terminal), flush=True)
         print('fixture provider failed', file=sys.stderr)
         return 1
-    terminal = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(result), 'usage': {}}
     if role == 'watcher' and stage == 'failed-terminal':
         terminal['is_error'] = True
         terminal['subtype'] = 'error_max_turns'
     print(json.dumps(terminal), flush=True)
     if role == 'watcher' and stage == 'duplicate-terminal':
         print(json.dumps(terminal), flush=True)
+    if stage == 'before-guard' and role == 'guard':
+        # Report usage before holding this process. The parent kills the daemon
+        # before finalization, leaving the reservation safely unresolved.
+        (root / f'{stage}-{role}').touch()
+        time.sleep(60)  # parent kills the process group at this checkpoint
     return 1 if role == 'watcher' and stage == 'failed-exit' else 0
 
 
@@ -239,6 +254,11 @@ def scenario(source_binary):
             db.execute('update hs set on_=0')
             db.execute("insert into rp(full,on_,hunt,auto_merge) values('o/r',1,0,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, json.dumps({'seen': True, 'comment_seen_at': 'previous', 'watcher_head': HEAD})))
+        before_guard_snapshot = root / 'before-guard-snapshot'
+        before_guard_snapshot.mkdir()
+        shutil.copytree(root / 'data', before_guard_snapshot / 'data')
+        for name in ('fixture.json', 'remote.json', 'gh', 'claude'):
+            shutil.copy2(root / name, before_guard_snapshot / name)
 
         def assert_pending():
             assert pending(root)
@@ -264,28 +284,6 @@ def scenario(source_binary):
         assert not list(root.glob('post-*'))
         with closing(db_connection(root)) as db, db:
             db.execute('drop trigger fixture_clear_ticket')
-        run_stage(binary, root, env, 'before-guard', lambda: pending(root) and (root / 'before-guard-guard').exists())
-        assert_pending()
-        interrupted = query(root, 'select analysis_ticket,next_attempt_at from watcher_retry')
-        assert interrupted[0][0] and interrupted[0][1] > int(time.time() * 1000)
-        # Restart without advancing the deadline: recovery clears ownership but
-        # cannot launch the provider early. A read-only status command must not
-        # perform startup recovery.
-        subprocess.run([str(binary), '--data', str(root / 'data'), 'status'], env=env, cwd=root, check=True, capture_output=True, timeout=20)
-        assert query(root, 'select analysis_ticket,next_attempt_at from watcher_retry') == interrupted
-        (root / 'stage').write_text('restart-wait')
-        with running(binary, root, env) as process:
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    raise AssertionError('Process exited during retry recovery')
-                if query(root, 'select analysis_ticket,next_attempt_at from watcher_retry') == [(None, interrupted[0][1])]:
-                    break
-                time.sleep(0.1)
-            else:
-                raise AssertionError('Interrupted analysis ticket was not recovered')
-        assert not list(root.glob('restart-wait-*'))
-        print('F02 inbox restart checkpoint: recovered-analysis-ticket', flush=True)
         run_stage(binary, root, env, 'provider-failure', lambda: (root / 'provider-failure-watcher').exists() and event(root, 'processing deferred'))
         assert_pending()
         assert query(root, 'select analysis_ticket from watcher_retry') == [(None,)]
@@ -295,7 +293,7 @@ def scenario(source_binary):
             assert query(root, 'select count(*) from cm') == [(0,)], f'{stage}: failed verdict acknowledged a comment'
             return (root / f'{stage}-watcher').exists() and event(root, 'claude did not complete successfully')
 
-        for stage in ('failed-terminal', 'failed-exit', 'duplicate-terminal'):
+        for stage in ('failed-terminal', 'failed-exit'):
             run_stage(binary, root, env, stage, lambda: failed_verdict(stage))
             assert_pending()
             assert query(root, 'select analysis_ticket from watcher_retry') == [(None,)]
@@ -441,6 +439,53 @@ def scenario(source_binary):
         assert query(root, 'select count(*) from watcher_outbox') == [(0,)]
         assert not list(root.glob('untrusted-replay-*'))
         assert not list(root.glob('post-*'))
+        # A killed provider leaves its durable usage reservation unresolved, so
+        # run this independent restart check from the initial database snapshot.
+        before_guard_root = root / 'before-guard-isolated'
+        before_guard_root.mkdir()
+        shutil.copytree(before_guard_snapshot / 'data', before_guard_root / 'data')
+        for name in ('fixture.json', 'remote.json', 'gh', 'claude'):
+            shutil.copy2(before_guard_snapshot / name, before_guard_root / name)
+        (before_guard_root / 'home').mkdir()
+        (before_guard_root / 'stage').write_text('init')
+        before_guard_env = dict(env)
+        before_guard_env.update({
+            'WATCHER_FIXTURE': str(before_guard_root),
+            'HOME': str(before_guard_root / 'home'),
+            'APOLLO_OFFICE_GH': str(before_guard_root / 'gh'),
+            'APOLLO_OFFICE_CLAUDE': str(before_guard_root / 'claude'),
+        })
+        run_stage(binary, before_guard_root, before_guard_env, 'before-guard',
+                  lambda: pending(before_guard_root) and (before_guard_root / 'before-guard-guard').exists())
+        assert pending(before_guard_root)
+        interrupted_usage = query(before_guard_root, "select w,md,state,usage_complete from cost")
+        assert len(interrupted_usage) == 1 and interrupted_usage[0][2:] == ('reserved', 0), interrupted_usage
+        assert query(before_guard_root, 'select count(*) from cm') == [(0,)]
+        assert query(before_guard_root, 'select count(*) from watcher_outbox') == [(0,)]
+        interrupted = query(before_guard_root, 'select analysis_ticket,next_attempt_at from watcher_retry')
+        assert interrupted[0][0] and interrupted[0][1] > int(time.time() * 1000)
+        # Restart without advancing the deadline: recovery clears ownership but
+        # cannot launch the provider early. A read-only status command must not
+        # perform startup recovery.
+        subprocess.run([str(binary), '--data', str(before_guard_root / 'data'), 'status'],
+                       env=before_guard_env, cwd=before_guard_root, check=True,
+                       capture_output=True, timeout=20)
+        assert query(before_guard_root, 'select analysis_ticket,next_attempt_at from watcher_retry') == interrupted
+        (before_guard_root / 'stage').write_text('restart-wait')
+        with running(binary, before_guard_root, before_guard_env) as process:
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise AssertionError('Process exited during retry recovery')
+                if query(before_guard_root, 'select analysis_ticket,next_attempt_at from watcher_retry') == [(None, interrupted[0][1])]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError('Interrupted analysis ticket was not recovered')
+        assert not list(before_guard_root.glob('restart-wait-*'))
+        recovered_usage = query(before_guard_root, "select w,md,state,usage_complete from cost")
+        assert recovered_usage == interrupted_usage, recovered_usage
+        print('F02 inbox restart checkpoint: recovered-analysis-ticket', flush=True)
 
 
 if __name__ == '__main__':

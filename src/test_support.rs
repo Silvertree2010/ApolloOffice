@@ -1,5 +1,26 @@
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use tokio::sync::{Mutex, MutexGuard};
+
+pub(crate) struct TempDirGuard(Option<PathBuf>);
+
+impl TempDirGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn cleanup(mut self) -> std::io::Result<()> {
+        self.0.take().map_or(Ok(()), std::fs::remove_dir_all)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
 
 static PROVIDER_COMMAND_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
