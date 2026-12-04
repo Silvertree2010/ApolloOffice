@@ -77,22 +77,34 @@ fn fresh_usage(snapshot: &Value, at_ms: i64) -> bool {
         })
 }
 
+/// Validate a reset against both the observation and the current time.
+/// A fresh observation alone cannot make an impossible window current.
+fn current_window_reset(
+    snapshot: &Value,
+    key: &str,
+    duration_ms: i64,
+    at_ms: i64,
+) -> Option<i64> {
+    let observed = snapshot["updated_at"].as_i64()?;
+    let reset = snapshot[key]["resets_at"].as_i64()?.checked_mul(1000)?;
+    let latest = observed.checked_add(duration_ms)?;
+    (reset > at_ms && reset <= latest).then_some(reset)
+}
+
 /// Only fresh observations from an unexpired window can reserve capacity.
 pub fn hunt_reserve_reached(snapshot: &Value, at_ms: i64, reserve: f64) -> bool {
     if !fresh_usage(snapshot, at_ms) {
         return false;
     }
-    ["five_hour", "weekly"].iter().any(|key| {
-        let window = &snapshot[*key];
-        let current = window["resets_at"]
-            .as_i64()
-            .and_then(|t| t.checked_mul(1000))
-            .is_some_and(|reset| reset > at_ms);
-        current
-            && window["remaining"].as_f64().is_some_and(|left| {
-                left.is_finite() && (0.0..=100.0).contains(&left) && left <= reserve
-            })
-    })
+    [("five_hour", FIVE_HOURS), ("weekly", WEEK)]
+        .iter()
+        .any(|(key, minutes)| {
+            let window = &snapshot[*key];
+            current_window_reset(snapshot, key, *minutes as i64 * 60_000, at_ms).is_some()
+                && window["remaining"].as_f64().is_some_and(|left| {
+                    left.is_finite() && (0.0..=100.0).contains(&left) && left <= reserve
+                })
+        })
 }
 
 /// Optional early deferral for background work, not a measured quota limit.
@@ -103,9 +115,7 @@ pub fn forecast_at_risk(snapshot: &Value, at_ms: i64) -> bool {
     }
     let weekly = &snapshot["weekly"];
     let estimate = &snapshot["weekly_forecast"];
-    let reset = weekly["resets_at"]
-        .as_i64()
-        .and_then(|t| t.checked_mul(1000));
+    let reset = current_window_reset(snapshot, "weekly", WEEK as i64 * 60_000, at_ms);
     let projected = estimate["projected_exhaust_at"]
         .as_i64()
         .and_then(|t| t.checked_mul(1000));
@@ -496,6 +506,36 @@ mod reserve_tests {
         let mut stale = baseline;
         stale["status"] = json!("stale");
         assert!(!forecast_at_risk(&stale, at));
+    }
+
+    #[test]
+    fn impossible_reset_cannot_block_work_or_extend_a_forecast_window() {
+        let at = 1_800_000_000_000_i64;
+        for (key, duration) in [("five_hour", FIVE_HOURS), ("weekly", WEEK)] {
+            let reset = at / 1000 + duration as i64 * 60;
+            let mut snapshot = json!({"status":"ok","updated_at":at});
+            snapshot[key] = json!({"remaining":0.0,"resets_at":reset});
+            assert!(hunt_reserve_reached(&snapshot, at, 0.0));
+            snapshot[key]["resets_at"] = json!(reset + 1);
+            assert!(!hunt_reserve_reached(&snapshot, at, 15.0));
+            // Advancing the clock must not make an invalid observation valid.
+            assert!(!hunt_reserve_reached(&snapshot, at + 1000, 15.0));
+            snapshot[key]["resets_at"] = json!(i64::MAX);
+            assert!(!hunt_reserve_reached(&snapshot, at, 0.0));
+        }
+
+        let mut snapshot = json!({
+            "status":"ok","updated_at":at,
+            "five_hour":{"remaining":0.0,"resets_at":at/1000+3600},
+            "weekly":{"remaining":60.0,"resets_at":at/1000+WEEK as i64*60+1},
+            "weekly_forecast":{"status":"at_risk","estimated":true,
+                "method":"recent_24h","observed_hours":4.0,
+                "projected_exhaust_at":at/1000+7200}
+        });
+        assert!(!forecast_at_risk(&snapshot, at));
+        assert!(hunt_reserve_reached(&snapshot, at, 0.0));
+        snapshot["weekly"]["resets_at"] = json!(at / 1000 + WEEK as i64 * 60);
+        assert!(forecast_at_risk(&snapshot, at));
     }
 
     #[test]
