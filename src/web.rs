@@ -43,6 +43,44 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from kv;
          insert into kv(k,v) values('man','true');",
     )?;
+    let rows_remain: bool = tx.query_row(
+        "select exists(
+           select 1 from job_dependencies
+           union all select 1 from job_schedule
+           union all select 1 from watcher_inbox
+           union all select 1 from watcher_retry
+           union all select 1 from watcher_outbox
+           union all select 1 from github_issues
+           union all select 1 from vet_ready_intent_quarantine
+           union all select 1 from vet_ready_intents
+           union all select 1 from jobs
+           union all select 1 from ev
+           union all select 1 from prs
+           union all select 1 from cost
+           union all select 1 from fix_attempts
+           union all select 1 from coderabbit_requests
+           union all select 1 from coderabbit_findings
+           union all select 1 from coderabbit_cycles
+           union all select 1 from tok
+           union all select 1 from seen
+           union all select 1 from cm
+           union all select 1 from rp
+           union all select 1 from hs
+           union all select 1 from lnk
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let kv_rows: Vec<(String, String)> = {
+        let mut statement = tx.prepare("select k,v from kv order by k")?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    if rows_remain || kv_rows != [("man".to_string(), "true".to_string())] {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -2228,12 +2266,12 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     }
                 }
                 "pause" => {
-                    let on = b["on"].as_bool().unwrap_or(false);
+                    let Some(on) = b["on"].as_bool() else {
+                        return er(StatusCode::BAD_REQUEST, "pause requires a boolean");
+                    };
                     let _transition = a.update_transition.lock().unwrap();
-                    if a.db.run(
-                        "insert into kv(k,v) values('man',?) on conflict(k) do update set v=excluded.v",
-                        pa![json!(on).to_string()],
-                    ) < 0 {
+                    if let Err(error) = a.db.try_ks("man", &json!(on)) {
+                        eprintln!("office pause: {error}");
                         return er(StatusCode::CONFLICT, "office pause was not saved");
                     }
                     a.lv.lock().unwrap().o.man = on;
@@ -2256,12 +2294,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         return er(StatusCode::BAD_REQUEST, "unknown agent");
                     }
                     let _transition = a.update_transition.lock().unwrap();
-                    let mut h = json!({});
-                    h[w] = json!(on);
-                    if a.db.run(
-                        "insert into kv(k,v) values('hold',?) on conflict(k) do update set v=json_patch(kv.v,excluded.v)",
-                        pa![h.to_string()],
-                    ) < 0 {
+                    if let Err(error) = a.db.try_update_agent_hold(w, on) {
+                        eprintln!("agent hold {w}: {error}");
                         return er(StatusCode::CONFLICT, "agent hold was not saved");
                     }
                     if let Some(x) = a.lv.lock().unwrap().w.get_mut(w) {
@@ -2675,10 +2709,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
                             return er(StatusCode::CONFLICT, "update is in progress");
                         }
-                        if a.db
-                            .run("delete from kv where k in ('set','hold','man')", pa![])
-                            < 0
-                        {
+                        if let Err(error) = a.db.try_reset_control_settings() {
+                            eprintln!("settings reset: {error}");
                             return er(StatusCode::CONFLICT, "settings were not reset");
                         }
                         let mut l = a.lv.lock().unwrap();
@@ -2712,6 +2744,9 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         );
                     }
                     *a.vk.lock().unwrap() = None;
+                    for worker in a.lv.lock().unwrap().w.values_mut() {
+                        worker.hold = false;
+                    }
                     a.say("scout", "all data deleted, the office is paused", None);
                 }
                 _ => return er(StatusCode::BAD_REQUEST, "unknown op"),
@@ -3527,6 +3562,18 @@ mod t {
             request("unknown", true).await.status(),
             StatusCode::BAD_REQUEST
         );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update kv set v=' {\"hunter\":\"true\"}' where k='hold'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(request("fixer", true).await.status(), StatusCode::CONFLICT);
+        assert!(!a.lv.lock().unwrap().w["fixer"].hold);
+        assert_eq!(a.db.try_kg("hold").unwrap(), Some(json!({"hunter":"true"})));
+        a.db.try_ks("hold", &json!({"hunter":true})).unwrap();
         a.db.0.lock().unwrap().execute_batch(
             "create trigger fail_hold before update on kv when old.k='hold' begin select raise(abort,'injected'); end;",
         ).unwrap();
@@ -3538,12 +3585,99 @@ mod t {
             .unwrap()
             .execute_batch("drop trigger fail_hold")
             .unwrap();
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_hold before update on kv when old.k='hold' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(request("fixer", true).await.status(), StatusCode::CONFLICT);
+        assert!(!a.lv.lock().unwrap().w["fixer"].hold);
+        assert_eq!(a.db.kg("hold"), json!({"hunter":true}));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_hold")
+            .unwrap();
         assert_eq!(request("fixer", true).await.status(), StatusCode::OK);
         assert!(a.lv.lock().unwrap().w["fixer"].hold);
         assert_eq!(a.db.kg("hold"), json!({"hunter":true,"fixer":true}));
         assert_eq!(request("fixer", false).await.status(), StatusCode::OK);
         assert!(!a.lv.lock().unwrap().w["fixer"].hold);
         assert_eq!(a.db.kg("hold"), json!({"hunter":true,"fixer":false}));
+
+        let empty_db = crate::db::Db::mem();
+        let empty_app = std::sync::Arc::new(crate::app::App::new(
+            empty_db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let insert_request = || {
+            api(
+                &empty_app,
+                &Method::POST,
+                "/api/act",
+                "",
+                json!({"a":"hold","w":"vet","on":true}),
+            )
+        };
+        empty_app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_hold_insert before insert on kv when new.k='hold' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(insert_request().await.status(), StatusCode::CONFLICT);
+        assert!(!empty_app.lv.lock().unwrap().w["vet"].hold);
+        assert_eq!(empty_app.db.try_kg("hold").unwrap(), None);
+        empty_app
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_hold_insert")
+            .unwrap();
+        assert_eq!(insert_request().await.status(), StatusCode::OK);
+        assert!(empty_app.lv.lock().unwrap().w["vet"].hold);
+        assert_eq!(empty_app.db.kg("hold"), json!({"vet":true}));
+    }
+
+    #[tokio::test]
+    async fn office_pause_changes_live_state_only_after_verified_persistence() {
+        let db = crate::db::Db::mem();
+        db.ks("man", &json!(false));
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let request = |on: Value| {
+            api(
+                &a,
+                &Method::POST,
+                "/api/act",
+                "",
+                json!({"a":"pause","on":on}),
+            )
+        };
+        assert_eq!(
+            request(json!("true")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!a.lv.lock().unwrap().o.man);
+        assert_eq!(a.db.kg("man"), json!(false));
+
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_pause before update on kv when old.k='man' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(request(json!(true)).await.status(), StatusCode::CONFLICT);
+        assert!(!a.lv.lock().unwrap().o.man);
+        assert_eq!(a.db.kg("man"), json!(false));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_pause")
+            .unwrap();
+
+        assert_eq!(request(json!(true)).await.status(), StatusCode::OK);
+        assert!(a.lv.lock().unwrap().o.man);
+        assert_eq!(a.db.kg("man"), json!(true));
     }
 
     #[tokio::test]
@@ -3613,6 +3747,24 @@ mod t {
             .unwrap()
             .execute_batch("drop trigger fail_reset")
             .unwrap();
+        a.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_reset before delete on kv when old.k='hold' begin select raise(ignore); end;",
+        ).unwrap();
+        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert!(a.lv.lock().unwrap().o.man);
+        assert!(a.lv.lock().unwrap().w["fixer"].hold);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from kv where k in ('set','hold','man')",
+                pa![]
+            ),
+            3
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_reset")
+            .unwrap();
         assert_eq!(request().await.status(), StatusCode::OK);
         assert!(!a.lv.lock().unwrap().o.man);
         assert!(!a.lv.lock().unwrap().w.values().any(|w| w.hold));
@@ -3628,6 +3780,7 @@ mod t {
     #[tokio::test]
     async fn wipe_requires_pause_and_idle_workers() {
         let db = crate::db::Db::mem();
+        db.ks("hold", &json!({"fixer":true}));
         db.run("insert into rp(full) values('o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -3645,7 +3798,15 @@ mod t {
             )
         };
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
-        a.lv.lock().unwrap().o.man = true;
+        assert!(a.lv.lock().unwrap().w["fixer"].hold);
+        let pause = api(
+            &a,
+            &Method::POST,
+            "/api/act",
+            "",
+            json!({"a":"pause","on":true}),
+        );
+        assert_eq!(pause.await.status(), StatusCode::OK);
         a.act.lock().unwrap().insert("o/r local".into());
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
@@ -3653,6 +3814,20 @@ mod t {
         assert_eq!(request().await.status(), StatusCode::OK);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 0);
         assert_eq!(a.db.kg("man"), json!(true));
+        assert_eq!(a.db.try_kg("hold").unwrap(), None);
+        assert!(a.lv.lock().unwrap().o.man);
+        assert!(!a.lv.lock().unwrap().w.values().any(|worker| worker.hold));
+
+        let resume = api(
+            &a,
+            &Method::POST,
+            "/api/act",
+            "",
+            json!({"a":"pause","on":false}),
+        );
+        assert_eq!(resume.await.status(), StatusCode::OK);
+        assert!(!a.lv.lock().unwrap().o.man);
+        assert!(!a.hold("fixer"));
     }
 
     #[test]
@@ -3673,6 +3848,7 @@ mod t {
              insert into coderabbit_findings(repo,number,comment_id,review_id,head,state,severity,body_hash,activation,job,created_at,updated_at) values('o/r',1,1,1,'old','queued','high','hash',1,7,1,1);
              insert into job_schedule(job) values(7);
              insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('old','o/r',1,'owner','old','pending',1,1);
+             insert into kv(k,v) values('man','true'),('hold','{\"fixer\":true}'),('set','{}');
              create trigger fail_wipe before delete on coderabbit_requests begin select raise(abort,'injected'); end;",
         ).unwrap();
         assert!(wipe_office_data(&db).is_err());
@@ -3687,6 +3863,18 @@ mod t {
         db.0.lock()
             .unwrap()
             .execute_batch("drop trigger fail_wipe")
+            .unwrap();
+        db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_wipe before delete on coderabbit_requests begin select raise(ignore); end;",
+        ).unwrap();
+        assert!(wipe_office_data(&db).is_err());
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 2);
+        assert_eq!(db.n("select count(*) from coderabbit_requests", pa![]), 1);
+        assert_eq!(db.kg("hold"), json!({"fixer":true}));
+        assert_eq!(db.kg("man"), json!(true));
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_wipe")
             .unwrap();
         wipe_office_data(&db).unwrap();
         db.run("insert into rp(full) values('o/r')", pa![]);
@@ -3703,6 +3891,7 @@ mod t {
             assert_eq!(db.n(&format!("select count(*) from {table}"), pa![]), 0);
         }
         assert_eq!(db.kg("man"), json!(true));
+        assert_eq!(db.n("select count(*) from kv", pa![]), 1);
     }
 
     #[tokio::test]

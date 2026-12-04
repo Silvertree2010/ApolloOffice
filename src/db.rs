@@ -2248,6 +2248,68 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) fn try_update_agent_hold(&self, worker: &str, on: bool) -> rusqlite::Result<()> {
+        if !crate::app::WS.contains(&worker) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row("select v from kv where k='hold'", [], |row| row.get(0))
+            .optional()?;
+        let mut holds = match raw {
+            Some(raw) => {
+                let value: Value = serde_json::from_str(&raw).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                if !crate::app::valid_agent_hold_settings(&value) {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                value
+            }
+            None => json!({}),
+        };
+        holds[worker] = json!(on);
+        let value = holds.to_string();
+        let changed = tx.execute(
+            "insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
+            [value.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let stored: String =
+            tx.query_row("select v from kv where k='hold'", [], |row| row.get(0))?;
+        if stored != value {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
+    pub(crate) fn try_reset_control_settings(&self) -> rusqlite::Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("delete from kv where k in ('set','hold','man')", [])?;
+        let remaining: i64 = tx.query_row(
+            "select count(*) from kv where k in ('set','hold','man')",
+            [],
+            |row| row.get(0),
+        )?;
+        if remaining != 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
     pub fn ks(&self, k: &str, v: &Value) {
         self.run(
             "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
