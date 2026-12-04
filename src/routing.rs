@@ -2,6 +2,8 @@
 use crate::app::{App, Ax, R, X};
 use serde_json::{json, Value};
 
+const AUTHOR_HISTORY_WINDOW_MS: i64 = 90 * 86_400_000;
+
 pub const FREE: [&str; 2] = [
     "nvidia:nvidia/nemotron-3-super-120b-a12b",
     "mistral:ministral-14b-latest",
@@ -172,22 +174,31 @@ fn choose_history<'a>(preferred: &'a str, candidates: &[&'a str], rows: &[Value]
 /// Ambiguous duplicate first attempts are excluded rather than double counted.
 fn author_history(a: &Ax, job: &crate::db::Job, at: i64) -> rusqlite::Result<Vec<Value>> {
     a.db.try_all(
-        "select f.model,count(*) attempts,sum(f.outcome='accepted') accepted
+        "select f.model,count(*) attempts,sum(f.outcome='accepted') accepted,max(f.finished) latest_finished
          from fix_attempts f join jobs j on j.id=f.job
          where j.repo=?1 and j.kind='fix' and f.attempt=1 and f.job<>?4
          and f.started>0 and f.started>=?2 and f.finished>=f.started and f.finished<=?3
          and f.outcome in ('accepted','rejected','failed')
-         and coalesce(json_extract(j.d,'$.cx'),'')<>'complex'
-         and coalesce(json_type(j.d,'$.opt')='true',0)=?5
+         and case when json_valid(j.d) then
+             json_type(j.d)='object'
+             and coalesce(json_type(j.d,'$.cx'),'missing') in ('missing','text')
+             and coalesce(json_extract(j.d,'$.cx'),'')<>'complex'
+             and coalesce(json_type(j.d,'$.opt'),'missing') in ('missing','true','false')
+             and coalesce(json_type(j.d,'$.feat'),'missing') in ('missing','true','false')
+             and coalesce(json_type(j.d,'$.opt')='true',0)=?5
+             and coalesce(json_type(j.d,'$.feat')='true',0)=?6
+             and not (json_type(j.d,'$.opt') is 'true' and json_type(j.d,'$.feat') is 'true')
+             else 0 end
          and not exists(select 1 from fix_attempts other
              where other.job=f.job and other.attempt=1 and other.id<>f.id)
          group by f.model",
         crate::pa![
             job.repo.clone(),
-            at.saturating_sub(90 * 86_400_000),
+            at.saturating_sub(AUTHOR_HISTORY_WINDOW_MS),
             at,
             job.id,
-            i64::from(job.opt())
+            i64::from(job.opt()),
+            i64::from(job.feat())
         ],
     )
 }
@@ -254,9 +265,29 @@ pub fn adaptive_fixer(
         .find(|m| *m == preferred)
         .unwrap_or(candidates[0]);
     // History cannot influence these paths; avoid unnecessary SQLite reads.
-    let history_evaluated = round == 0 && !complex && baseline == preferred && candidates.len() > 1;
+    let history_scope = if !job.d.is_object()
+        || job.d.get("cx").is_some_and(|value| !value.is_string())
+        || ["opt", "feat"]
+            .iter()
+            .any(|key| job.d.get(*key).is_some_and(|v| !v.is_boolean()))
+        || (job.opt() && job.feat())
+    {
+        "unknown"
+    } else if job.opt() {
+        "optimization"
+    } else if job.feat() {
+        "feature"
+    } else {
+        "repair"
+    };
+    let history_at = crate::db::now();
+    let history_evaluated = round == 0
+        && !complex
+        && baseline == preferred
+        && candidates.len() > 1
+        && history_scope != "unknown";
     let rows = if history_evaluated {
-        author_history(a, job, crate::db::now())
+        author_history(a, job, history_at)
     } else {
         Ok(Vec::new())
     };
@@ -284,10 +315,18 @@ pub fn adaptive_fixer(
     };
     Ok(Some(
         json!({"model":selected,"preferred":preferred,"reason":reason,
-        "samples":samples.iter().filter(|r|candidates.iter().any(|m|r["model"]==*m)).collect::<Vec<_>>(),
+        "samples":samples.iter().filter(|r|candidates.iter().any(|m|r["model"]==*m)).map(|row|{
+            let mut sample = row.clone();
+            if let Some(finished) = row["latest_finished"].as_i64() {
+                sample["age_ms"] = json!(history_at.saturating_sub(finished));
+            }
+            sample
+        }).collect::<Vec<_>>(),
         "reviewer":reviewer,"preferred_blocker":preferred_blocker,"excluded":excluded,
-        "history_evaluated":history_evaluated,"history_scope":if job.opt() {"optimization"} else {"repair"},
-        "history_metric":"first_author_pass","at":crate::db::now()}),
+        "history_evaluated":history_evaluated,"history_scope":history_scope,
+        "history_metric":"first_author_pass","history_as_of":history_evaluated.then_some(history_at),
+        "history_window_ms":history_evaluated.then_some(AUTHOR_HISTORY_WINDOW_MS),
+        "cost_policy":"explicit_subscription_routes_only","at":crate::db::now()}),
     ))
 }
 
@@ -942,6 +981,42 @@ mod adaptive_tests {
                 );
             }
         }
+        for index in 0..5 {
+            for model in ["codex:", "cc:sonnet"] {
+                let feature = add_job("o/r", json!({"feat":true}));
+                add_attempt(
+                    feature,
+                    model,
+                    at - 2000,
+                    at - 1000,
+                    if model == "codex:" || index == 0 {
+                        "accepted"
+                    } else {
+                        "rejected"
+                    },
+                );
+            }
+        }
+        for data in [
+            json!({"opt":"true"}),
+            json!({"feat":1}),
+            json!({"feat":true,"opt":true}),
+            json!({"cx":{}}),
+            json!([]),
+        ] {
+            let invalid = add_job("o/r", data);
+            add_attempt(invalid, "codex:", at - 2000, at - 1000, "accepted");
+        }
+        let corrupt = add_job("o/r", json!({}));
+        add_attempt(corrupt, "codex:", at - 2000, at - 1000, "accepted");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update jobs set d=? where id=?",
+                rusqlite::params!["{bad", corrupt],
+            )
+            .unwrap();
         let ambiguous = add_job("o/r", json!({}));
         add_attempt(ambiguous, "codex:", at - 2000, at - 1000, "accepted");
         add_attempt(ambiguous, "cc:sonnet", at - 2000, at - 1000, "accepted");
@@ -968,17 +1043,72 @@ mod adaptive_tests {
         assert_eq!(decision["model"], "cc:sonnet");
         assert_eq!(decision["history_scope"], "repair");
         assert_eq!(decision["history_metric"], "first_author_pass");
+        assert!(decision["history_as_of"]
+            .as_i64()
+            .is_some_and(|value| value >= at));
+        assert_eq!(decision["history_window_ms"], AUTHOR_HISTORY_WINDOW_MS);
+        assert_eq!(decision["cost_policy"], "explicit_subscription_routes_only");
+        let history_as_of = decision["history_as_of"].as_i64().unwrap();
+        let codex_sample = decision["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["model"] == "codex:")
+            .unwrap();
+        let latest_finished = codex_sample["latest_finished"].as_i64().unwrap();
+        assert_eq!(latest_finished, at - 1000);
+        assert_eq!(
+            codex_sample["age_ms"].as_i64(),
+            Some(history_as_of.saturating_sub(latest_finished))
+        );
         let opt = a.db.jg(add_job("o/r", json!({"opt":true}))).unwrap();
         let decision = adaptive_fixer(&a, &opt, "codex:", false, 0)
             .unwrap()
             .unwrap();
         assert_eq!(decision["model"], "codex:");
         assert_eq!(decision["history_scope"], "optimization");
+        let feature = a.db.jg(add_job("o/r", json!({"feat":true}))).unwrap();
+        let decision = adaptive_fixer(&a, &feature, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["history_scope"], "feature");
+        assert_eq!(decision["model"], "codex:");
+        assert_eq!(decision["samples"].as_array().unwrap().len(), 2);
+        for row in decision["samples"].as_array().unwrap() {
+            assert_eq!(row["attempts"], 5);
+        }
+        let invalid = a.db.jg(add_job("o/r", json!({"opt":"true"}))).unwrap();
+        let decision = adaptive_fixer(&a, &invalid, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["history_scope"], "unknown");
+        assert_eq!(decision["history_evaluated"], false);
+        assert_eq!(decision["samples"], json!([]));
+
+        let simple = a.db.jg(add_job("o/r", json!({"cx":"simple"}))).unwrap();
+        let decision = adaptive_fixer(&a, &simple, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["history_scope"], "repair");
+        assert_eq!(decision["history_evaluated"], true);
+        assert_eq!(decision["model"], "cc:sonnet");
+
+        let malformed_complexity = a.db.jg(add_job("o/r", json!({"cx":{}}))).unwrap();
+        let decision = adaptive_fixer(&a, &malformed_complexity, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["model"], "codex:");
+        assert_eq!(decision["history_evaluated"], false);
+        assert_eq!(decision["history_scope"], "unknown");
+        assert_eq!(decision["samples"], json!([]));
+
         for (complex, round) in [(true, 0), (false, 1)] {
             let decision = adaptive_fixer(&a, &job, "codex:", complex, round)
                 .unwrap()
                 .unwrap();
             assert_eq!(decision["history_evaluated"], false);
+            assert!(decision["history_as_of"].is_null());
+            assert!(decision["history_window_ms"].is_null());
             assert_eq!(decision["samples"], json!([]));
         }
     }
