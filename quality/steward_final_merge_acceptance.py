@@ -287,6 +287,24 @@ def github():
             print("fixture: base branch lookup unavailable", file=sys.stderr)
             return 1
         base_sha = "d" * 40 if fixture.get("stale_plan_base", False) else BASE
+        late_branch_change = (
+            fixture.get("plan_branch_late_drift")
+            or fixture.get("plan_branch_final_unavailable")
+        )
+        advance_after_response = False
+        advanced = root / "plan-base-tip-advanced"
+        inventory_reads = len(list(root.glob(f"{stage}-parallel-inventory-*")))
+        if late_branch_change and previous >= 1:
+            if advanced.exists():
+                if fixture.get("plan_branch_final_unavailable"):
+                    print("fixture: final base branch lookup unavailable", file=sys.stderr)
+                    return 1
+                base_sha = "d" * 40
+            elif inventory_reads >= 6:
+                # The second-pass lookup sees the old tip; advance immediately
+                # after serializing its response so only a refetch can catch it.
+                base_sha = BASE
+                advance_after_response = True
         branch = {"name": "main", "protected": not fixture.get("local_mode", False), "commit": {"sha": base_sha}}
         if fixture.get("plan_branch_malformed"):
             branch["commit"]["sha"] = "not-a-sha"
@@ -295,7 +313,10 @@ def github():
                 branch["protected"] = False
             elif stage == "late-protection-missing":
                 del branch["protected"]
-        return out(branch)
+        result = out(branch)
+        if advance_after_response:
+            advanced.touch()
+        return result
     if args == ["api", "repos/o/r/branches/main/protection"]:
         previous = len(list(root.glob(f"{stage}-protection-*")))
         record("protection")
@@ -365,7 +386,9 @@ def block_provider_dispatch(root, env):
 
 def scenario(source_binary, lost=False, revoke=False, failure=None, negative_group=None,
              parallel_candidate=False, stale_plan_base=False,
-             drift_during_revalidation=False, common_cause_group=False,
+             drift_during_revalidation=False, plan_branch_late_drift=False,
+             plan_branch_final_unavailable=False,
+             common_cause_group=False,
              new_pr_during_revalidation=False, plan_branch_unavailable=False,
              plan_branch_malformed=False, tracked_rebase_route=False,
              plan_identity_drift=None, drop_recovery_case=None):
@@ -437,6 +460,8 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             fixture.update(parallel_candidate=True, common_cause_group=common_cause_group,
                            stale_plan_base=stale_plan_base,
                            drift_during_revalidation=drift_during_revalidation,
+                           plan_branch_late_drift=plan_branch_late_drift,
+                           plan_branch_final_unavailable=plan_branch_final_unavailable,
                            plan_branch_unavailable=plan_branch_unavailable,
                            plan_branch_malformed=plan_branch_malformed,
                            peer_rest=peer_rest, peer_detail=peer_detail)
@@ -478,6 +503,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             rest.update(title="Unrelated fixture PR", body="")
             fixture["reject_mutations"] = True
         if (plan_identity_drift or fixture.get("stale_common_cause_base")
+                or plan_branch_late_drift or plan_branch_final_unavailable
                 or drop_recovery_case):
             fixture["reject_mutations"] = True
             block_provider_dispatch(root, env)
@@ -734,9 +760,13 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             )
             return
 
-        if (stale_plan_base or drift_during_revalidation or new_pr_during_revalidation
+        if (stale_plan_base or drift_during_revalidation or plan_branch_late_drift
+                or plan_branch_final_unavailable
+                or new_pr_during_revalidation
                 or plan_branch_unavailable or plan_branch_malformed):
-            stage = ("plan-stale-pr-base" if drift_during_revalidation
+            stage = ("plan-final-base-unavailable" if plan_branch_final_unavailable
+                     else "plan-late-base-drift" if plan_branch_late_drift
+                     else "plan-stale-pr-base" if drift_during_revalidation
                      else "plan-new-pr" if new_pr_during_revalidation
                      else "plan-base-unavailable" if plan_branch_unavailable
                      else "plan-base-malformed" if plan_branch_malformed
@@ -745,6 +775,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
 
             expected_status = "unavailable" if (
                 plan_branch_unavailable or plan_branch_malformed
+                or plan_branch_final_unavailable
             ) else "stale"
 
             def failed_candidate_recorded():
@@ -776,11 +807,17 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             if common_cause_group:
                 group = report["change_plan"]["suggested_groups"][0]
                 assert group["execution_authorized"] is False
-                assert group["execution_revalidation"]["status"] == "stale"
-                assert group["execution_revalidation"]["observed_base_sha"] == "d" * 40
+                assert group["execution_revalidation"]["status"] == expected_status
+                if plan_branch_final_unavailable:
+                    assert group["execution_revalidation"]["observed_base_sha"] is None
+                else:
+                    assert group["execution_revalidation"]["observed_base_sha"] == "d" * 40
                 assert report["summary"]["plan_blocked_prs"] == 2
                 assert len(list(root.glob(f"{stage}-parallel-inventory-*"))) >= 4
                 assert list(root.glob(f"{stage}-branch-*"))
+                if plan_branch_late_drift or plan_branch_final_unavailable:
+                    assert len(list(root.glob(f"{stage}-branch-*"))) >= 4
+                    assert (root / "plan-base-tip-advanced").exists()
                 assert not list(root.glob(f"{stage}-tracked-rebase-route-detail-*"))
                 assert not list(root.glob(f"{stage}-recovery-issue-*"))
                 assert not list(root.glob(f"{stage}-recovery-post-issue-inventory-*"))
@@ -808,10 +845,16 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
 
             candidate = report["change_plan"]["parallel_candidates"][0]
             assert candidate["execution_authorized"] is False
-            if stale_plan_base:
+            assert candidate["base_revalidation"]["status"] == expected_status
+            if stale_plan_base or plan_branch_late_drift:
                 assert candidate["base_revalidation"]["observed_branch_sha"] == "d" * 40
+            elif plan_branch_final_unavailable:
+                assert candidate["base_revalidation"]["observed_branch_sha"] is None
             else:
                 assert candidate["base_revalidation"]["observed_branch_sha"] is None
+            if plan_branch_late_drift or plan_branch_final_unavailable:
+                assert len(list(root.glob(f"{stage}-branch-*"))) >= 4
+                assert (root / "plan-base-tip-advanced").exists()
             assert report["summary"]["plan_blocked_prs"] == 2
             if drift_during_revalidation or new_pr_during_revalidation:
                 assert len(list(root.glob(f"{stage}-parallel-inventory-*"))) >= 3
@@ -1159,6 +1202,10 @@ if __name__ == "__main__":
             pool.submit(scenario, binary, parallel_candidate=True),
             pool.submit(scenario, binary, common_cause_group=True),
             pool.submit(scenario, binary, parallel_candidate=True, stale_plan_base=True),
+            pool.submit(scenario, binary, parallel_candidate=True,
+                        plan_branch_late_drift=True),
+            pool.submit(scenario, binary, parallel_candidate=True,
+                        plan_branch_final_unavailable=True, tracked_rebase_route=True),
             pool.submit(scenario, binary, parallel_candidate=True, stale_plan_base=True,
                         tracked_rebase_route=True),
             pool.submit(scenario, binary, parallel_candidate=True,
@@ -1167,6 +1214,10 @@ if __name__ == "__main__":
                         tracked_rebase_route=True),
             pool.submit(scenario, binary, common_cause_group=True,
                         stale_plan_base=True, tracked_rebase_route=True),
+            pool.submit(scenario, binary, common_cause_group=True,
+                        plan_branch_late_drift=True, tracked_rebase_route=True),
+            pool.submit(scenario, binary, common_cause_group=True,
+                        plan_branch_final_unavailable=True, tracked_rebase_route=True),
             pool.submit(scenario, binary, common_cause_group=True,
                         tracked_rebase_route=True,
                         plan_identity_drift={"field": "head_sha"}),

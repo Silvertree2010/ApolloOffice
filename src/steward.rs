@@ -947,8 +947,9 @@ async fn revalidate_change_plan(repo: &str, plan: &mut Value, prs: &[Value]) -> 
     }
 
     // Branch lookups are remote I/O. Require two matching complete PR
-    // inventories afterward so the plan is based on a stable identity view.
+    // inventories afterward, then recheck branch tips before verifying plans.
     let final_inventory = stable_inventory(repo).await;
+    let mut final_branch_observations = BTreeMap::<String, Result<Option<String>, ()>>::new();
     let mut blocked = BTreeSet::new();
     if let Some(groups) = plan["suggested_groups"].as_array_mut() {
         for group in groups {
@@ -956,32 +957,69 @@ async fn revalidate_change_plan(repo: &str, plan: &mut Value, prs: &[Value]) -> 
                 .as_str()
                 .unwrap_or("invalid_snapshot")
                 .to_string();
-            let (status, checked_identities) = if prior_status != "verified" {
-                (prior_status.as_str(), Vec::new())
+            let (status, checked_identities, final_base_sha) = if prior_status != "verified" {
+                (prior_status.as_str(), Vec::new(), None)
             } else {
                 match (&expected_inventory, &final_inventory) {
-                    (None, _) => ("invalid_snapshot", Vec::new()),
-                    (Some(_), Err(_)) => ("unavailable", Vec::new()),
-                    (Some(_), Ok(None)) => ("stale", Vec::new()),
-                    (Some(expected), Ok(Some(observed))) if expected != observed => {
-                        ("stale", suggested_group_checked_identities(group, observed))
-                    }
+                    (None, _) => ("invalid_snapshot", Vec::new(), None),
+                    (Some(_), Err(_)) => ("unavailable", Vec::new(), None),
+                    (Some(_), Ok(None)) => ("stale", Vec::new(), None),
+                    (Some(expected), Ok(Some(observed))) if expected != observed => (
+                        "stale",
+                        suggested_group_checked_identities(group, observed),
+                        None,
+                    ),
                     (Some(_), Ok(Some(observed))) => {
                         match suggested_group_identity_match(group, observed) {
-                            Some(true) => (
-                                "verified",
-                                suggested_group_checked_identities(group, observed),
-                            ),
-                            Some(false) => {
-                                ("stale", suggested_group_checked_identities(group, observed))
+                            Some(true) => {
+                                let checked = suggested_group_checked_identities(group, observed);
+                                let branch = group["common_base_snapshot"]["branch"]
+                                    .as_str()
+                                    .filter(|branch| !branch.trim().is_empty())
+                                    .map(str::to_owned);
+                                let expected_sha =
+                                    valid_git_sha(&group["common_base_snapshot"]["sha"])
+                                        .map(str::to_owned);
+                                match (branch, expected_sha) {
+                                    (Some(branch), Some(expected_sha)) => {
+                                        match base_branch_observation(
+                                            repo,
+                                            &branch,
+                                            &mut final_branch_observations,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(actual)) => (
+                                                if actual == expected_sha {
+                                                    "verified"
+                                                } else {
+                                                    "stale"
+                                                },
+                                                checked,
+                                                Some(actual),
+                                            ),
+                                            Ok(None) | Err(()) => ("unavailable", checked, None),
+                                        }
+                                    }
+                                    _ => ("invalid_snapshot", Vec::new(), None),
+                                }
                             }
-                            None => ("invalid_snapshot", Vec::new()),
+                            Some(false) => (
+                                "stale",
+                                suggested_group_checked_identities(group, observed),
+                                None,
+                            ),
+                            None => ("invalid_snapshot", Vec::new(), None),
                         }
                     }
                 }
             };
             group["execution_revalidation"]["status"] = json!(status);
             group["execution_revalidation"]["checked_identities"] = json!(checked_identities);
+            if prior_status == "verified" {
+                group["execution_revalidation"]["observed_base_sha"] =
+                    final_base_sha.map(Value::String).unwrap_or(Value::Null);
+            }
             if status != "verified" {
                 if let Some(numbers) = group["pull_requests"].as_array() {
                     blocked.extend(numbers.iter().filter_map(Value::as_i64));
@@ -995,23 +1033,56 @@ async fn revalidate_change_plan(repo: &str, plan: &mut Value, prs: &[Value]) -> 
                 .as_str()
                 .unwrap_or("invalid_snapshot")
                 .to_string();
-            let status = if prior_status != "verified" {
-                prior_status.as_str()
+            let (status, final_branch_sha) = if prior_status != "verified" {
+                (prior_status.as_str(), None)
             } else {
                 match (&expected_inventory, &final_inventory) {
-                    (None, _) => "invalid_snapshot",
-                    (Some(_), Err(_)) => "unavailable",
-                    (Some(_), Ok(None)) => "stale",
+                    (None, _) => ("invalid_snapshot", None),
+                    (Some(_), Err(_)) => ("unavailable", None),
+                    (Some(_), Ok(None)) => ("stale", None),
                     (Some(expected), Ok(Some(observed)))
                         if expected != observed
                             || !candidate_members_match_inventory(candidate, observed) =>
                     {
-                        "stale"
+                        ("stale", None)
                     }
-                    (Some(_), Ok(Some(_))) => "verified",
+                    (Some(_), Ok(Some(_))) => {
+                        let branch = candidate["common_base_snapshot"]["branch"]
+                            .as_str()
+                            .filter(|branch| !branch.trim().is_empty())
+                            .map(str::to_owned);
+                        let expected_sha = valid_git_sha(&candidate["common_base_snapshot"]["sha"])
+                            .map(str::to_owned);
+                        match (branch, expected_sha) {
+                            (Some(branch), Some(expected_sha)) => {
+                                match base_branch_observation(
+                                    repo,
+                                    &branch,
+                                    &mut final_branch_observations,
+                                )
+                                .await
+                                {
+                                    Ok(Some(actual)) => (
+                                        if actual == expected_sha {
+                                            "verified"
+                                        } else {
+                                            "stale"
+                                        },
+                                        Some(actual),
+                                    ),
+                                    Ok(None) | Err(()) => ("unavailable", None),
+                                }
+                            }
+                            _ => ("invalid_snapshot", None),
+                        }
+                    }
                 }
             };
             candidate["base_revalidation"]["status"] = json!(status);
+            if prior_status == "verified" {
+                candidate["base_revalidation"]["observed_branch_sha"] =
+                    final_branch_sha.map(Value::String).unwrap_or(Value::Null);
+            }
             if status != "verified" {
                 if let Some(members) = candidate["pull_requests"].as_array() {
                     blocked.extend(
