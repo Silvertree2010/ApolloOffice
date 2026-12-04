@@ -392,7 +392,16 @@ def block_provider_dispatch(root, env):
         env[f"APOLLO_OFFICE_{role}"] = str(provider)
 
 
-def assert_no_provider_dispatch(root, stage, context):
+def assert_no_provider_dispatch(root, stage, context, env):
+    unguarded_roles = [
+        role for role in ("claude", "codex", "opencode")
+        if env.get(f"APOLLO_OFFICE_{role.upper()}") != str(root / f"fake-{role}")
+        or not (root / f"fake-{role}").is_file()
+    ]
+    assert not unguarded_roles, (
+        f"{stage}: provider dispatch sentinels are not installed; "
+        f"roles={unguarded_roles}, context={context}"
+    )
     dispatched_roles = [
         role for role in ("claude", "codex", "opencode")
         if (root / f"{role}-dispatch").exists()
@@ -522,7 +531,10 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             rest.update(title="Unrelated fixture PR", body="")
             fixture["reject_mutations"] = True
         if (plan_identity_drift or fixture.get("stale_common_cause_base")
+                or stale_plan_base or drift_during_revalidation
                 or plan_branch_late_drift or plan_branch_final_unavailable
+                or new_pr_during_revalidation
+                or plan_branch_unavailable or plan_branch_malformed
                 or drop_recovery_case):
             fixture["reject_mutations"] = True
             block_provider_dispatch(root, env)
@@ -860,6 +872,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                         "final_unavailable": plan_branch_final_unavailable,
                         "tracked_rebase_route": tracked_rebase_route,
                     },
+                    env,
                 )
                 assert read_value(root, "steward:merge_attempt:o/r#1") is None
                 assert read_value(root, "steward:update:o/r#1") is None
@@ -904,6 +917,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "final_unavailable": plan_branch_final_unavailable,
                     "malformed": plan_branch_malformed,
                 },
+                env,
             )
             if drift_during_revalidation or new_pr_during_revalidation:
                 assert len(list(root.glob(f"{stage}-parallel-inventory-*"))) >= 3
