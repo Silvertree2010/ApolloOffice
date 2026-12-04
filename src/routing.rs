@@ -170,6 +170,41 @@ fn choose_history<'a>(preferred: &'a str, candidates: &[&'a str], rows: &[Value]
     best
 }
 
+/// Combine only proven syntactic aliases, preserving configured route labels.
+/// The SQL source already excludes duplicate first attempts per job.
+fn history_for_candidates(candidates: &[&str], rows: &[Value]) -> Vec<Value> {
+    candidates
+        .iter()
+        .filter_map(|&model| {
+            let identity = crate::prov::parse(model);
+            let mut attempts = 0_i64;
+            let mut accepted = 0_i64;
+            let mut latest_finished = 0_i64;
+            for row in rows {
+                let Some(route) = row["model"].as_str() else {
+                    continue;
+                };
+                if !support_subscription(route) || crate::prov::parse(route) != identity {
+                    continue;
+                }
+                let n = row["attempts"].as_i64()?;
+                let passed = row["accepted"].as_i64()?;
+                let finished = row["latest_finished"].as_i64()?;
+                if n <= 0 || passed < 0 || passed > n || finished <= 0 {
+                    return None;
+                }
+                attempts = attempts.checked_add(n)?;
+                accepted = accepted.checked_add(passed)?;
+                latest_finished = latest_finished.max(finished);
+            }
+            (attempts > 0).then(|| {
+                json!({"model":model,"attempts":attempts,"accepted":accepted,
+                    "latest_finished":latest_finished})
+            })
+        })
+        .collect()
+}
+
 /// Comparable first-pass author outcomes, not final merged-PR success.
 /// Ambiguous duplicate first attempts are excluded rather than double counted.
 fn author_history(a: &Ax, job: &crate::db::Job, at: i64) -> rusqlite::Result<Vec<Value>> {
@@ -218,7 +253,7 @@ pub fn adaptive_fixer(
     }
     let raw = a.db.kg("set");
     let reviewer = a.md("reviewer");
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<&str> = Vec::new();
     let mut excluded = Vec::new();
     for role in ["fixer", "big"] {
         if role == "big" && settings["big"] != true {
@@ -241,7 +276,16 @@ pub fn adaptive_fixer(
         };
         if let Some(reason) = blocker {
             excluded.push(json!({"role":role,"model":model,"reason":reason}));
-        } else if !candidates.contains(&model) {
+        } else if let Some(index) = candidates
+            .iter()
+            .position(|route| crate::prov::parse(route) == crate::prov::parse(model))
+        {
+            // Keep the preferred configured spelling without creating a
+            // second candidate for the same provider/model identity.
+            if model == preferred {
+                candidates[index] = model;
+            }
+        } else {
             candidates.push(model);
         }
     }
@@ -291,7 +335,10 @@ pub fn adaptive_fixer(
     } else {
         Ok(Vec::new())
     };
-    let samples = rows.as_ref().ok().map(Vec::as_slice).unwrap_or(&[]);
+    let samples = history_for_candidates(
+        &candidates,
+        rows.as_ref().ok().map(Vec::as_slice).unwrap_or(&[]),
+    );
     let previous = crate::prov::parse(job.d["author"].as_str().unwrap_or(""));
     let (selected, reason) = if round > 0 {
         if let Some(alternative) = candidates
@@ -308,7 +355,7 @@ pub fn adaptive_fixer(
     } else if complex {
         (baseline, "complex_configured_model")
     } else {
-        let best = choose_history(baseline, &candidates, samples);
+        let best = choose_history(baseline, &candidates, &samples);
         if best != baseline {
             (best, "historical_first_pass")
         } else if rows.is_err() {
@@ -319,7 +366,7 @@ pub fn adaptive_fixer(
     };
     Ok(Some(
         json!({"model":selected,"preferred":preferred,"reason":reason,
-        "samples":samples.iter().filter(|r|candidates.iter().any(|m|r["model"]==*m)).map(|row|{
+        "samples":samples.iter().map(|row|{
             let mut sample = row.clone();
             if let Some(finished) = row["latest_finished"].as_i64() {
                 sample["age_ms"] = json!(history_at.saturating_sub(finished));
@@ -1265,6 +1312,62 @@ mod adaptive_tests {
                 .unwrap()["model"],
             "codex:"
         );
+    }
+
+    #[test]
+    fn adaptive_history_combines_proven_aliases_and_keeps_preferred_spelling() {
+        let a = std::sync::Arc::new(App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = crate::db::now();
+        for (model, count, outcome) in [
+            ("codex:", 5, "rejected"),
+            ("sonnet", 3, "accepted"),
+            ("cc:sonnet", 2, "accepted"),
+            ("cc:opus", 5, "accepted"),
+        ] {
+            for _ in 0..count {
+                let id = a.db.jnew("o/r", 1, "fix", "fixture", "", "done", "", json!({}), None, 0.0);
+                a.db.run(
+                    "insert into fix_attempts(job,attempt,model,started,finished,outcome) values(?,1,?,?,?,?)",
+                    crate::pa![id, model.to_string(), at - 2000, at - 1000, outcome.to_string()],
+                );
+            }
+        }
+        let job = crate::db::Job::of(json!({"id":999,"repo":"o/r","kind":"fix","d":{}}));
+        a.db.ks(
+            "set",
+            &json!({"adaptive_routing":true,"big":true,
+                "md":{"fixer":"codex:","big":"cc:sonnet","reviewer":"cc:haiku"}}),
+        );
+        let decision = adaptive_fixer(&a, &job, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["model"], "cc:sonnet");
+        assert_eq!(decision["reason"], "historical_first_pass");
+        let samples = decision["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        let sonnet = samples.iter().find(|r| r["model"] == "cc:sonnet").unwrap();
+        assert_eq!(sonnet["attempts"], 5);
+        assert_eq!(sonnet["accepted"], 5);
+        assert_eq!(sonnet["latest_finished"], at - 1000);
+
+        a.db.ks(
+            "set",
+            &json!({"adaptive_routing":true,"big":true,
+                "md":{"fixer":"cc:sonnet","big":"sonnet","reviewer":"codex:"}}),
+        );
+        for preferred in ["cc:sonnet", "sonnet"] {
+            let decision = adaptive_fixer(&a, &job, preferred, false, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(decision["model"], preferred);
+            assert_eq!(decision["history_evaluated"], false);
+            assert_eq!(decision["samples"], json!([]));
+        }
     }
 
     #[test]
