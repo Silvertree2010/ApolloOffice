@@ -33,9 +33,11 @@ fn window(w: &Value, mins: u64) -> Option<Value> {
 fn parse_limits(response: &Value, at: i64) -> Result<Value, &'static str> {
     // Os outros limit_ids podem representar modelos ou funcionalidades
     // diferentes. Nunca apresentar esses limites como quota Codex geral.
-    let limits = response["rateLimitsByLimitId"]
-        .get("codex")
-        .unwrap_or(&response["rateLimits"]);
+    let buckets = &response["rateLimitsByLimitId"];
+    if !buckets.is_null() && !buckets.is_object() {
+        return Err("Mapa de limites Codex inválido");
+    }
+    let limits = buckets.get("codex").unwrap_or(&response["rateLimits"]);
     if !limits.is_object()
         || limits
             .get("limitId")
@@ -172,6 +174,82 @@ async fn write_rpc(input: &mut tokio::process::ChildStdin, v: Value) -> Result<(
     Ok(())
 }
 
+// Validate before Value normalizes duplicate object keys. Keep the same
+// JSON value domain and recursion limits as serde_json's normal parser.
+struct UniqueJson(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = UniqueJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(v)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(v)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(v)))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(v)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(UniqueJson(Value::Array(values)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, UniqueJson(value))) = map.next_entry::<String, UniqueJson>()? {
+                    if values.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate JSON object key"));
+                    }
+                }
+                Ok(UniqueJson(Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+/// Parse quota transport data without silently accepting duplicate keys.
+pub(crate) fn unique_json(raw: &str) -> serde_json::Result<Value> {
+    serde_json::from_str::<UniqueJson>(raw).map(|value| value.0)
+}
+
 /// Aguarda pelo ID RPC solicitado e ignora notificações intercalares.
 async fn answer(
     output: &mut BufReader<tokio::process::ChildStdout>,
@@ -201,8 +279,12 @@ async fn answer(
         }
         let line =
             std::str::from_utf8(&raw).map_err(|_| "Resposta Codex não contém UTF-8 válido")?;
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
+        let value = match unique_json(line) {
+            Ok(value) => value,
+            // Preserve compatibility with non-JSON diagnostic lines, but
+            // never skip an ambiguous JSON message and accept a later reply.
+            Err(_) if serde_json::from_str::<Value>(line).is_err() => continue,
+            Err(_) => return Err("Resposta Codex com chaves JSON ambíguas".into()),
         };
         if value["id"] == id {
             if !value["error"].is_null() {
@@ -404,6 +486,27 @@ mod tests {
     }
 
     #[test]
+    fn malformed_bucket_map_cannot_authorize_legacy_quota() {
+        let legacy = json!({"limitId":"codex",
+            "primary":{"usedPercent":10,"windowDurationMins":300}});
+        for invalid in [json!([]), json!("invalid"), json!(42), json!(false)] {
+            let raw = json!({"rateLimits":legacy,"rateLimitsByLimitId":invalid});
+            assert!(parse_limits(&raw, 100).is_err());
+        }
+        for valid in [Value::Null, json!({}), json!({"other":{}})] {
+            let raw = json!({"rateLimits":legacy,"rateLimitsByLimitId":valid});
+            assert_eq!(
+                parse_limits(&raw, 100).unwrap()["five_hour"]["remaining"],
+                90.0
+            );
+        }
+        assert_eq!(
+            parse_limits(&json!({"rateLimits":legacy}), 100).unwrap()["five_hour"]["remaining"],
+            90.0
+        );
+    }
+
+    #[test]
     fn rejects_invalid_or_absent_values_without_inventing_remaining() {
         for used in [json!(-1), json!(101), json!("50"), Value::Null] {
             let v = json!({"rateLimits":{"limitId":"codex","primary":{
@@ -452,6 +555,53 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"use
         assert_eq!(parsed["five_hour"]["remaining"], 88.0);
         assert_eq!(parsed["weekly"]["remaining"], 59.0);
         assert_eq!(parsed["five_hour"]["resets_at"], 1780000000);
+    }
+
+    #[test]
+    fn quota_json_rejects_duplicate_keys_before_normalization() {
+        for raw in [
+            r#"{"id":2,"id":1}"#,
+            r#"{"id":1,"id":2}"#,
+            r#"{"result":{"usedPercent":99,"usedPercent":1}}"#,
+            r#"{"result":{"usedPercent":1,"usedPercent":99}}"#,
+            r#"{"result":[{"opt":true,"\u006fpt":false}]}"#,
+        ] {
+            assert!(unique_json(raw).is_err());
+        }
+        let raw = r#"{"id":2,"result":{"a":[null,true,-1,1,1.5,"ok"],"b":{}}}"#;
+        assert_eq!(
+            unique_json(raw).unwrap(),
+            serde_json::from_str::<Value>(raw).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_rejects_ambiguous_quota_even_before_valid_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "apollo-codex-usage-duplicate-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let script = r#"#!/bin/sh
+IFS= read -r hello || exit 5
+printf '%s\n' '{"id":1,"result":{}}'
+IFS= read -r ready || exit 7
+IFS= read -r query || exit 9
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":99,"usedPercent":1,"windowDurationMins":300}}}}'
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":1,"windowDurationMins":300}}}}'
+"#;
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(4), request(path.to_str().unwrap()))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            result.unwrap_err(),
+            "Resposta Codex com chaves JSON ambíguas"
+        );
     }
 
     #[test]

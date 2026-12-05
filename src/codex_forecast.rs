@@ -151,7 +151,23 @@ fn update_history(
         .optional()?;
     let stored = match raw {
         Some(raw) => {
-            serde_json::from_str::<Value>(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?
+            let value =
+                crate::codex_usage::unique_json(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if !value.is_object()
+                || !value["reset_at"].as_i64().is_some_and(|at| at > 0)
+                || !value["samples"].is_array()
+                || value
+                    .get("observed_at")
+                    .is_some_and(|at| !at.as_i64().is_some_and(|at| at > 0))
+                || value.get("observed_used").is_some_and(|used| {
+                    !used
+                        .as_f64()
+                        .is_some_and(|n| n.is_finite() && (0.0..=100.0).contains(&n))
+                })
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            value
         }
         None => Value::Null,
     };
@@ -432,6 +448,53 @@ mod tests {
             assert_eq!(current["weekly_forecast"]["status"], "insufficient");
             assert_eq!(db.kg(KEY)["samples"], json!([[NOW, 40.0]]));
         }
+    }
+
+    #[test]
+    fn ambiguous_history_envelope_is_preserved_without_forecast() {
+        let db = Db::mem();
+        let reset = NOW + 24 * H;
+        for (at, used) in [(NOW - 2 * H, 20.0), (NOW - H, 30.0), (NOW, 40.0)] {
+            update(&db, &mut state(at, used, reset));
+        }
+        let saved = db.kg(KEY);
+        let reset_sec = reset / 1000;
+        for raw in [
+            "null".to_string(),
+            "[]".to_string(),
+            "{}".to_string(),
+            format!(r#"{{"reset_at":{reset_sec},"samples":[],"observed_at":"invalid"}}"#),
+            format!(r#"{{"reset_at":{reset_sec},"samples":[],"observed_used":101}}"#),
+            format!(
+                r#"{{"reset_at":{reset_sec},"samples":[],"samples":[[{},40]]}}"#,
+                NOW
+            ),
+            format!(
+                r#"{{"reset_at":{reset_sec},"samples":[],"observed_at":{},"observed_at":{}}}"#,
+                NOW + 2 * H,
+                NOW
+            ),
+        ] {
+            db.run(
+                "update kv set v=? where k=?",
+                crate::pa![raw.clone(), KEY.to_string()],
+            );
+            let mut next = state(NOW + H, 50.0, reset);
+            update(&db, &mut next);
+            assert_eq!(next["weekly_forecast"]["status"], "unavailable");
+            assert!(next["weekly_forecast"]["projected_exhaust_at"].is_null());
+            let retained: String =
+                db.0.lock()
+                    .unwrap()
+                    .query_row("select v from kv where k=?", [KEY], |row| row.get(0))
+                    .unwrap();
+            assert_eq!(retained, raw);
+        }
+        db.try_ks(KEY, &saved).unwrap();
+        let mut recovered = state(NOW + H, 50.0, reset);
+        update(&db, &mut recovered);
+        assert_eq!(recovered["weekly_forecast"]["status"], "at_risk");
+        assert_eq!(db.kg(KEY)["observed_at"], NOW + H);
     }
 
     #[test]
