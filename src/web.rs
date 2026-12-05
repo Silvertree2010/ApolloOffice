@@ -5206,10 +5206,10 @@ mod t {
 
     #[tokio::test]
     async fn wipe_preserves_uncertain_provider_usage_after_reopen() {
-        let root = std::env::temp_dir()
-            .join(format!("apollo-wipe-uncertain-{}", rand::random::<u64>()));
+        let root =
+            std::env::temp_dir().join(format!("apollo-wipe-uncertain-{}", rand::random::<u64>()));
         std::fs::create_dir(&root).unwrap();
-        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
         let database = root.join("office.db");
         let db = crate::db::Db::open(&database).unwrap();
         db.run("insert into rp(full) values('o/r')", pa![]);
@@ -5230,12 +5230,7 @@ mod t {
         drop(db);
 
         let reopened = crate::db::Db::open(&database).unwrap();
-        let a = std::sync::Arc::new(crate::app::App::new(
-            reopened,
-            root.clone(),
-            1,
-            "x".into(),
-        ));
+        let a = std::sync::Arc::new(crate::app::App::new(reopened, root.clone(), 1, "x".into()));
         assert!(crate::upd::idle(&a));
         assert_eq!(
             api(
@@ -5253,6 +5248,8 @@ mod t {
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
         assert_eq!(a.db.kg("set"), json!({"tokday":10,"budday":0}));
         assert_eq!(a.db.kg("man"), json!(true));
+        drop(a);
+        cleanup.cleanup().unwrap();
     }
 
     #[test]
