@@ -981,7 +981,7 @@ fn provider_admission_unpaused(c: &Connection) -> rusqlite::Result<()> {
         .optional()?;
     match raw.as_deref() {
         None => Ok(()),
-        Some(raw) if raw == "false" => Ok(()),
+        Some("false") => Ok(()),
         Some(_) => Err(rusqlite::Error::InvalidQuery),
     }
 }
