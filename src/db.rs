@@ -975,6 +975,17 @@ pub(crate) fn codex_job_classification(raw: &str) -> rusqlite::Result<bool> {
     }
 }
 
+fn provider_admission_unpaused(c: &Connection) -> rusqlite::Result<()> {
+    let raw: Option<String> = c
+        .query_row("select v from kv where k='man'", [], |row| row.get(0))
+        .optional()?;
+    match raw.as_deref() {
+        None => Ok(()),
+        Some(raw) if raw == "false" => Ok(()),
+        Some(_) => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 fn codex_background_pending(c: &Connection, except: Option<&str>) -> rusqlite::Result<bool> {
     c.query_row(
         "select exists(select 1 from cost where state='reserved'
@@ -1154,6 +1165,7 @@ impl Db {
         };
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        provider_admission_unpaused(&tx)?;
         if let Some(job) = receipt.job {
             let actual_repo: Option<String> = tx
                 .query_row("select repo from jobs where id=?", [job], |row| row.get(0))
@@ -1240,6 +1252,7 @@ impl Db {
         }
         check_class(&tx)?;
         check_background(&tx)?;
+        provider_admission_unpaused(&tx)?;
         tx.commit()?;
         if !provider_usage_row_matches(&c, &receipt, "reserved", false, [0; 4], None)? {
             return Err(rusqlite::Error::InvalidQuery);
@@ -6730,6 +6743,30 @@ mod strict_db_tests {
         );
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn durable_provider_admission_rechecks_manual_pause() {
+        let db = Db::mem();
+        let reserve = || {
+            db.reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
+        };
+        for raw in ["true", "null", "1", "{"] {
+            db.run("insert into kv(k,v) values('man',?) on conflict(k) do update set v=excluded.v", pa![raw.to_string()]);
+            assert!(reserve().is_err());
+            assert_eq!(db.try_n("select count(*) from cost", pa![]).unwrap(), 0);
+        }
+        db.ks("man", &json!(false));
+        db.run("create trigger pause_on_reservation after insert on cost begin update kv set v='true' where k='man'; end", pa![]);
+        assert!(reserve().is_err());
+        assert_eq!(db.try_n("select count(*) from cost", pa![]).unwrap(), 0);
+        assert_eq!(db.try_kg("man").unwrap(), Some(json!(false)));
+        db.run("drop trigger pause_on_reservation", pa![]);
+        let receipt = reserve().unwrap();
+        db.ks("man", &json!(true));
+        db.finish_provider_usage(&receipt, [0; 4], None, true)
+            .unwrap();
+        assert!(!db.codex_background_pending().unwrap());
     }
 
     #[test]

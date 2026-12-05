@@ -17,6 +17,16 @@ struct Ui;
 fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // An empty live worker inventory cannot prove that a reserved provider
+    // call has finished, particularly after an abrupt restart.
+    let pending: bool = tx.query_row(
+        "select exists(select 1 from cost where state='reserved')",
+        [],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.execute_batch(
         "delete from job_dependencies;
          delete from job_schedule;
@@ -3394,7 +3404,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if wipe_office_data(&a.db).is_err() {
                         return er(
                             StatusCode::CONFLICT,
-                            "data deletion failed; office remains paused",
+                            "data deletion blocked or failed; reconcile pending provider receipts before retrying; office remains paused",
                         );
                     }
                     a.host_ens.lock().unwrap().clear();
@@ -5149,6 +5159,10 @@ mod t {
         };
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert!(a.lv.lock().unwrap().w["fixer"].hold);
+        let receipt = a
+            .db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
+            .unwrap();
         let pause = api(
             &a,
             &Method::POST,
@@ -5161,6 +5175,16 @@ mod t {
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
         a.act.lock().unwrap().clear();
+        let before = a.db.try_all("select * from cost", pa![]).unwrap();
+        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(a.db.try_all("select * from cost", pa![]).unwrap(), before);
+        assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
+        assert!(a
+            .db
+            .reserve_provider_usage(None, String::new(), "guard".into(), "codex:".into(), true)
+            .is_err());
+        a.db.finish_provider_usage(&receipt, [0; 4], None, true)
+            .unwrap();
         assert_eq!(request().await.status(), StatusCode::OK);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 0);
         assert_eq!(a.db.kg("man"), json!(true));
