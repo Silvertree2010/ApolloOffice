@@ -923,6 +923,14 @@ const INVALID_DAILY_COST_SQL: &str = concat!(
     "or (state='reserved' and (tin<>0 or tcw<>0 or tcr<>0 or tout<>0 or usd is not null))"
 );
 
+// Wipe may erase only structurally valid, completed receipts.
+pub(crate) fn has_unresolved_provider_usage(c: &Connection) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "select exists(select 1 from cost where state in ('reserved','uncertain') or ({INVALID_DAILY_COST_SQL}))"
+    );
+    c.query_row(&sql, [], |row| row.get(0))
+}
+
 fn has_unsettled_daily_cost(c: &Connection, day: &str) -> rusqlite::Result<bool> {
     let malformed_sql =
         format!("select exists(select 1 from cost where day=? and ({INVALID_DAILY_COST_SQL}))");
