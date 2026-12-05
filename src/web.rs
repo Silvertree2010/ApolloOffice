@@ -1434,15 +1434,27 @@ fn state(a: &Ax) -> Value {
             pr_counts[status] = row["n"].clone();
         }
     }
-    let settings = a.set();
+    let settings = a.codex_background_settings();
     let mut codex_usage = a
         .codex_usage
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let at = now();
-    codex_usage["background_policy"] =
-        crate::codex_usage::background_status(&codex_usage, at, &settings);
+    codex_usage["background_policy"] = match settings {
+        Ok(settings) => {
+            let mut status = crate::codex_usage::background_status(&codex_usage, at, &settings);
+            status["policy_valid"] = json!(true);
+            status
+        }
+        Err(_) => {
+            let mut status = crate::codex_usage::background_status(&codex_usage, at, &json!({}));
+            status["reason"] = json!("policy_unavailable");
+            status["forecast_enabled"] = Value::Null;
+            status["policy_valid"] = json!(false);
+            status
+        }
+    };
     codex_usage["background_policy"]["slot_occupied"] = json!(a.codex_background_occupied());
     json!({
         "t": at, "v": crate::app::V,
