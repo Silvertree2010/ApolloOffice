@@ -424,3 +424,7 @@ Windows/Rust 1.100.1, commit funcional `16f52d463284239edffba2d424aca9a4954e3d5d
 ### KB-048 — separar falha de spawn local e resposta do fornecedor
 
 O texto de erro de OS inclui o caminho do executável; `429` ou texto de rede nesse caminho não são evidência de quota/rede. Só classificar respostas do fornecedor após spawn bem-sucedido. #438 preserva uso zero e lease quando não houve despacho; regressão determinística `missing-codex-429`, CI 47474521122 e pós-merge 47514101000 verdes. A causa exata da falha histórica #436 não foi observada no log. #439 valida inventário Hunter e host selecionado antes de reservas, distingue CI reiniciável de floor de conclusão; CI 47516250539 verde no HEAD incorporado da #435. #441 distingue sensor opcional ausente de observação inválida e prova preservação de reservas/job_schedule e retoma; pós-merge 47517044109 verde. F04.1/F04.2, F06.1 e F11.2 abertas.
+
+### F15.1 - verificar o estado real do diálogo
+
+Usar `overlay.hidden` antes e depois de cada clique; a presença no DOM não distingue aberto de oculto. Confirmar foco no diálogo antes de testar a sua devolução ao botão. Na #440, mutações isoladas do listener demonstraram que o teste deteta fecho interno indevido, ausência de fecho no fundo e ausência de reposição do foco em desktop e mobile. Os eventos sintéticos não validam a precisão do clique físico.

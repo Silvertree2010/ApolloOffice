@@ -211,10 +211,16 @@ class Handler(SimpleHTTPRequestHandler):
                "O filtro por projeto removeu indevidamente o projeto selecionado");
         repoFilter.value = "";
         repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
+        var reviewer = document.querySelector('#aoAgentList .ao-agent-row[data-role="reviewer"]');
+        assert(reviewer && reviewer.getClientRects().length > 0,
+               "O controlo visível do Reviewer não existe");
         fixer.focus();
         fixer.click();
         var overlay = document.getElementById("aoAgentOverlay");
         assert(overlay && !overlay.hidden, "O detalhe do agente não abriu");
+        var detailTitle = document.getElementById("aoDetailTitle");
+        assert(detailTitle && detailTitle.textContent.trim().toLowerCase() === "fixer",
+               "O primeiro detalhe não mostra o Fixer");
         assert(document.activeElement === overlay.querySelector(".ao-agent-dialog"),
                "O detalhe não recebeu foco");
         document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
@@ -226,6 +232,33 @@ class Handler(SimpleHTTPRequestHandler):
         document.getElementById("aoDetailClose").click();
         assert(overlay.hidden && document.activeElement === fixer,
                "O botão de fechar não restaurou o foco");
+        if (reviewer && overlay) {
+          reviewer.focus();
+          reviewer.click();
+          var dialog = overlay.querySelector(".ao-agent-dialog");
+          assert(!overlay.hidden && detailTitle && detailTitle.textContent.trim().toLowerCase() === "reviewer",
+                 "Ao mudar de agente, o detalhe não trocou do Fixer para o Reviewer");
+          assert(dialog && document.activeElement === dialog, "O diálogo do Reviewer não recebeu foco");
+          if (dialog) {
+            dialog.dispatchEvent(new KeyboardEvent("keydown", {
+              key: "Escape", bubbles: true, cancelable: true
+            }));
+          }
+          assert(overlay.hidden && document.activeElement === reviewer,
+                 "Escape não fechou o detalhe e devolveu o foco ao Reviewer");
+          reviewer.focus();
+          reviewer.click();
+          assert(!overlay.hidden && document.activeElement === dialog,
+                 "O detalhe do Reviewer não reabriu com foco no diálogo");
+          if (dialog) {
+            dialog.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+          }
+          assert(!overlay.hidden, "Um clique dentro do diálogo fechou o detalhe do Reviewer");
+          overlay.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+          assert(overlay.hidden, "Um clique no fundo não fechou o detalhe do Reviewer");
+          assert(document.activeElement === reviewer,
+                 "Um clique no fundo não devolveu o foco ao Reviewer");
+        }
       } else {
         assert(document.getElementById("aoMetricWorkers").textContent.includes("0 / 10"),
                "Um agente parado foi mostrado como ativo");
