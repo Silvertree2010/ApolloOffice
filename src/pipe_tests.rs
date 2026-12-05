@@ -3419,6 +3419,43 @@ mod t {
         assert!(admit(&a, "o/r", "local", fix));
     }
 
+    #[test]
+    fn hunter_completion_requires_exact_receipt_before_cleanup() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r",0,"hunt","fixture","","hunt","",json!({"h":"local"}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let job = a.db.jg(id).unwrap();
+        for trigger in [
+            "create trigger corrupt_finish before update of st on jobs when new.st='done' begin select raise(ignore); end",
+            "create trigger corrupt_finish after update of st on jobs when new.st='done' begin update jobs set why='wrong' where id=new.id; end",
+            "create trigger corrupt_finish after update of st on jobs when new.st='done' begin update jobs set d='{}' where id=new.id; end",
+            "create trigger corrupt_finish after update of st on jobs when new.st='done' begin insert or replace into kv(k,v) values('kill:'||new.id,'true'); end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(finish_hunter_tx(&a,&job,1).is_err());
+            let retained=a.db.jg(id).unwrap();
+            assert_eq!(retained.st,"hunt");
+            assert_eq!(retained.why,job.why);
+            assert_eq!(retained.d,job.d);
+            assert!(!cancellation_requested(&a.db,id).unwrap());
+            a.db.0.lock().unwrap().execute_batch("drop trigger corrupt_finish").unwrap();
+        }
+        a.db.jset(id,&[("d",json!({"changed":true}))]);
+        assert!(finish_hunter_tx(&a,&job,1).is_err());
+        a.db.jset(id,&[("d",job.d.clone())]);
+        a.db.try_ks(&format!("kill:{id}"),&json!(true)).unwrap();
+        assert!(!finish_hunter_tx(&a,&job,1).unwrap());
+        a.db.try_kd(&format!("kill:{id}")).unwrap();
+        assert!(finish_hunter_tx(&a,&job,2).is_err());
+        assert!(finish_hunter_tx(&a,&job,1).unwrap());
+        let done=a.db.jg(id).unwrap();
+        assert_eq!(done.st,"done");
+        assert_eq!(done.why,"1 bug(s) found");
+        assert_eq!(done.d,job.d);
+        assert!(finish_hunter_tx(&a,&job,0).is_err());
+        assert_eq!(a.db.jg(id).unwrap().why,done.why);
+    }
+
     #[tokio::test]
     async fn hunter_phase_requires_durable_authorized_transition_before_external_work() {
         let db = crate::db::Db::mem();

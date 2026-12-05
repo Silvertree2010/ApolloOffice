@@ -5782,6 +5782,49 @@ fn hunter_phase_admit_tx(a: &Ax, j: &mut Job) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
+fn finish_hunter_tx(a: &Ax, j: &Job, findings: i64) -> rusqlite::Result<bool> {
+    if j.id <= 0 || j.kind != "hunt" || !(0..=1).contains(&findings) || !j.d.is_object() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut connection = a.db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if cancellation_requested_on(&tx, j.id)? {
+        return Ok(false);
+    }
+    let (previous_t1, raw): (i64, String) = tx.query_row(
+        "select t1,d from jobs where id=?1 and repo=?2 and kind='hunt'
+         and num=?3 and title=?4 and url=?5 and why=?6 and pr is ?7 and t0=?8 and st='hunt'",
+        rusqlite::params![j.id,j.repo,j.num,j.title,j.url,j.why,j.pr,j.t0],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if data != j.d {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let at = previous_t1.max(now());
+    let reason = format!("{findings} bug(s) found");
+    if tx.execute(
+        "update jobs set st='done',why=?1,t1=?2 where id=?3 and st='hunt' and t1=?4 and d=?5",
+        rusqlite::params![reason,at,j.id,previous_t1,raw],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and kind='hunt'
+         and num=?3 and title=?4 and url=?5 and pr is ?6 and t0=?7 and st='done'
+         and why=?8 and t1=?9 and d=?10)",
+        rusqlite::params![j.id,j.repo,j.num,j.title,j.url,j.pr,j.t0,reason,at,raw],
+        |row| row.get(0),
+    )?;
+    if !retained || cancellation_requested_on(&tx, j.id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(true)
+}
+
 async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
     match hunter_phase_admit_tx(a, j) {
         Ok(true) => {}
@@ -6221,20 +6264,19 @@ async fn go(a: &Ax, id: i64, h: &str) {
             crate::quality::inspect(a, &mut j).await?;
             kill(a, &j)?;
             if j.kind == "hunt" {
-                let mut jj = j.clone();
-                let n = stage(a, &j, "hunter", || {
-                    let mut k = jj.clone();
-                    async move { hunt(a, &mut k).await }
+                let (jj, n) = stage(a, &j, "hunter", || {
+                    let mut k = j.clone();
+                    async move {
+                        let findings = hunt(a, &mut k).await?;
+                        Ok((k, findings))
+                    }
                 })
                 .await?;
-                jj = a.db.jg(id).unwrap_or(jj);
-                a.db.jset(
-                    id,
-                    &[
-                        ("st", json!("done")),
-                        ("why", json!(format!("{n} bug(s) found"))),
-                    ],
-                );
+                if !finish_hunter_tx(a, &jj, n)
+                    .map_err(|error| X::Defer(format!("Hunter: completion receipt unavailable: {error}")))?
+                {
+                    return drop("Hunter: job cancelled before completion");
+                }
                 clean(a, &jj).await;
                 return Err(X::Back(String::new()));
             }
