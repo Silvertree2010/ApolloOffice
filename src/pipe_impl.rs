@@ -5730,8 +5730,66 @@ fn hunter_finding_result(result: rusqlite::Result<crate::db::HunterFinding>) -> 
     }
 }
 
+fn hunter_phase_admit_tx(a: &Ax, j: &mut Job) -> rusqlite::Result<bool> {
+    if j.id <= 0 || j.kind != "hunt" || !j.d.is_object() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut connection = a.db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let authorized = |connection: &rusqlite::Connection| -> rusqlite::Result<bool> {
+        connection.query_row(
+            "select exists(select 1 from rp where full=? and on_=1 and hunt=1 and trim(ci)<>'')",
+            [&j.repo],
+            |row| row.get(0),
+        )
+    };
+    if cancellation_requested_on(&tx, j.id)? || !authorized(&tx)? {
+        return Ok(false);
+    }
+    let (state, previous_t1, raw): (String, i64, String) = tx.query_row(
+        "select st,t1,d from jobs where id=?1 and repo=?2 and kind='hunt'
+         and num=?3 and title=?4 and url=?5 and why=?6 and pr is ?7 and t0=?8",
+        rusqlite::params![j.id,j.repo,j.num,j.title,j.url,j.why,j.pr,j.t0],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    )?;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    // stage() can retry with the original ready snapshot after the first
+    // attempt already entered hunt. No terminal state can be reopened.
+    if !matches!(state.as_str(), "ready" | "hunt") || data != j.d {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let at = previous_t1.max(now());
+    if tx.execute(
+        "update jobs set st='hunt',t1=?1 where id=?2 and st=?3 and t1=?4 and d=?5",
+        rusqlite::params![at,j.id,state,previous_t1,raw],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and kind='hunt'
+         and num=?3 and title=?4 and url=?5 and why=?6 and pr is ?7 and t0=?8
+         and st='hunt' and t1=?9 and d=?10)",
+        rusqlite::params![j.id,j.repo,j.num,j.title,j.url,j.why,j.pr,j.t0,at,raw],
+        |row| row.get(0),
+    )?;
+    if !retained || !authorized(&tx)? || cancellation_requested_on(&tx, j.id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    j.st = "hunt".into();
+    crate::app::chg();
+    Ok(true)
+}
+
 async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
-    a.db.jset(j.id, &[("st", json!("hunt"))]);
+    match hunter_phase_admit_tx(a, j) {
+        Ok(true) => {}
+        Ok(false) => return drop("Hunter: repository authorization revoked or job cancelled"),
+        Err(error) => {
+            return Err(X::Defer(format!("Hunter: phase admission unavailable: {error}")));
+        }
+    }
     a.st("hunter", "work", Some(j.id), "");
     a.say(
         "hunter",
