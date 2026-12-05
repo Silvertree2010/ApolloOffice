@@ -17,10 +17,10 @@ struct Ui;
 fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // An empty live worker inventory cannot prove that a reserved provider
-    // call has finished, particularly after an abrupt restart.
+    // An empty live worker inventory cannot prove that an outstanding
+    // provider call has finished or that its usage has been reconciled.
     let pending: bool = tx.query_row(
-        "select exists(select 1 from cost where state='reserved')",
+        "select exists(select 1 from cost where state in ('reserved','uncertain'))",
         [],
         |row| row.get(0),
     )?;
@@ -5202,6 +5202,57 @@ mod t {
         assert_eq!(resume.await.status(), StatusCode::OK);
         assert!(!a.lv.lock().unwrap().o.man);
         assert!(!a.hold("fixer"));
+    }
+
+    #[tokio::test]
+    async fn wipe_preserves_uncertain_provider_usage_after_reopen() {
+        let root = std::env::temp_dir()
+            .join(format!("apollo-wipe-uncertain-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let database = root.join("office.db");
+        let db = crate::db::Db::open(&database).unwrap();
+        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.ks("set", &json!({"tokday":10,"budday":0}));
+        let receipt = db
+            .reserve_provider_usage(
+                None,
+                "o/r".into(),
+                "guard".into(),
+                "anthropic:fixture".into(),
+                false,
+            )
+            .unwrap();
+        db.finish_provider_usage(&receipt, [1, 0, 0, 0], None, false)
+            .unwrap();
+        let before = db.try_all("select * from cost", pa![]).unwrap();
+        db.ks("man", &json!(true));
+        drop(db);
+
+        let reopened = crate::db::Db::open(&database).unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            reopened,
+            root.clone(),
+            1,
+            "x".into(),
+        ));
+        assert!(crate::upd::idle(&a));
+        assert_eq!(
+            api(
+                &a,
+                &Method::POST,
+                "/api/danger",
+                "",
+                json!({"op":"wipe","sure":"delete"}),
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(a.db.try_all("select * from cost", pa![]).unwrap(), before);
+        assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
+        assert_eq!(a.db.kg("set"), json!({"tokday":10,"budday":0}));
+        assert_eq!(a.db.kg("man"), json!(true));
     }
 
     #[test]
