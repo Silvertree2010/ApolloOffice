@@ -5721,12 +5721,107 @@ fn hunter_findings(response: &Value) -> R<&[Value]> {
     Ok(rows)
 }
 
-fn hunter_finding_result(result: rusqlite::Result<crate::db::HunterFinding>) -> R<bool> {
-    match result {
-        Ok(crate::db::HunterFinding::Queued) => Ok(true),
-        Ok(crate::db::HunterFinding::Duplicate) => Ok(false),
-        Ok(crate::db::HunterFinding::Revoked) => drop("Hunter: repository or origin no longer authorized"),
-        Err(_) => Err(X::Defer("Hunter: could not persist finding".into())),
+fn hunter_result_count(j: &Job) -> rusqlite::Result<Option<i64>> {
+    if j.kind != "hunt" {
+        return Ok(None);
+    }
+    match j.d.get("hunter_result") {
+        None => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .filter(|count| (0..=1).contains(count))
+            .map(Some)
+            .ok_or(rusqlite::Error::InvalidQuery),
+    }
+}
+
+// Commit the guarded finding and its completion count together. A failure
+// must roll back both, not leave a queued finding without a result receipt.
+fn persist_hunter_result_tx(
+    a: &Ax,
+    j: &mut Job,
+    finding: Option<&Value>,
+) -> rusqlite::Result<Option<i64>> {
+    if j.kind != "hunt" || !j.d.is_object() || hunter_result_count(j)?.is_some() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut connection = a.db.0.lock().unwrap();
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let authorized = |connection: &rusqlite::Connection| -> rusqlite::Result<bool> {
+        connection.query_row(
+            "select exists(select 1 from rp where full=? and on_=1 and hunt=1 and trim(ci)<>'')",
+            [&j.repo],
+            |row| row.get(0),
+        )
+    };
+    if cancellation_requested_on(&tx, j.id)? || !authorized(&tx)? {
+        return Ok(None);
+    }
+    let (old_t1, raw): (i64, String) = tx.query_row(
+        "select t1,d from jobs where id=?1 and repo=?2 and kind='hunt' and st='hunt'
+         and num=?3 and title=?4 and url=?5 and why=?6 and pr is ?7 and t0=?8",
+        rusqlite::params![j.id,j.repo,j.num,j.title,j.url,j.why,j.pr,j.t0],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    if serde_json::from_str::<Value>(&raw).map_err(|_| rusqlite::Error::InvalidQuery)? != j.d {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let snapshot = |connection: &rusqlite::Connection, id: i64| -> rusqlite::Result<String> {
+        connection.query_row(
+            "select json_array(id,repo,num,kind,title,url,st,why,d,pr,prio,t0,t1) from jobs where id=?",
+            [id],
+            |row| row.get(0),
+        )
+    };
+    let queued = if let Some(data) = finding {
+        match crate::db::Db::queue_hunter_find_on(&tx, &j.repo, j.id, data)? {
+            crate::db::HunterFinding::Queued => {
+                let id = tx.last_insert_rowid();
+                Some((id, snapshot(&tx, id)?))
+            }
+            crate::db::HunterFinding::Duplicate => None,
+            crate::db::HunterFinding::Revoked => return Ok(None),
+        }
+    } else {
+        None
+    };
+    let count = i64::from(queued.is_some());
+    let mut next = j.d.clone();
+    next["hunter_result"] = json!(count);
+    let encoded = next.to_string();
+    let at = old_t1.max(now());
+    if tx.execute(
+        "update jobs set d=?1,t1=?2 where id=?3 and st='hunt' and t1=?4 and d=?5",
+        rusqlite::params![encoded,at,j.id,old_t1,raw],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and kind='hunt' and st='hunt'
+         and num=?3 and title=?4 and url=?5 and why=?6 and pr is ?7 and t0=?8 and d=?9 and t1=?10)",
+        rusqlite::params![j.id,j.repo,j.num,j.title,j.url,j.why,j.pr,j.t0,encoded,at],
+        |row| row.get(0),
+    )?;
+    if !retained || !authorized(&tx)? || cancellation_requested_on(&tx, j.id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if let Some((id, before)) = queued {
+        if snapshot(&tx, id)? != before {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    tx.commit()?;
+    j.d = next;
+    crate::app::chg();
+    Ok(Some(count))
+}
+
+fn persist_hunter_result(a: &Ax, j: &mut Job, finding: Option<&Value>) -> R<i64> {
+    match persist_hunter_result_tx(a, j, finding) {
+        Ok(Some(count)) => Ok(count),
+        Ok(None) => drop("Hunter: repository or origin no longer authorized or cancelled"),
+        Err(error) => Err(X::Defer(format!("Hunter: result receipt unavailable: {error}"))),
     }
 }
 
@@ -5791,21 +5886,26 @@ fn finish_hunter_tx(a: &Ax, j: &Job, findings: i64) -> rusqlite::Result<bool> {
     if cancellation_requested_on(&tx, j.id)? {
         return Ok(false);
     }
-    let (previous_t1, raw): (i64, String) = tx.query_row(
-        "select t1,d from jobs where id=?1 and repo=?2 and kind='hunt'
-         and num=?3 and title=?4 and url=?5 and why=?6 and pr is ?7 and t0=?8 and st='hunt'",
+    let (state, previous_t1, raw): (String, i64, String) = tx.query_row(
+        "select st,t1,d from jobs where id=?1 and repo=?2 and kind='hunt'
+         and num=?3 and title=?4 and url=?5 and why=?6 and pr is ?7 and t0=?8",
         rusqlite::params![j.id,j.repo,j.num,j.title,j.url,j.why,j.pr,j.t0],
-        |row| Ok((row.get(0)?,row.get(1)?)),
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     )?;
     let data: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if data != j.d {
+    let checkpoint = hunter_result_count(j)?;
+    if data != j.d
+        || !matches!(state.as_str(), "hunt" | "ready")
+        || (state == "ready" && checkpoint != Some(findings))
+        || checkpoint.is_some_and(|count| count != findings)
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let at = previous_t1.max(now());
     let reason = format!("{findings} bug(s) found");
     if tx.execute(
-        "update jobs set st='done',why=?1,t1=?2 where id=?3 and st='hunt' and t1=?4 and d=?5",
-        rusqlite::params![reason,at,j.id,previous_t1,raw],
+        "update jobs set st='done',why=?1,t1=?2 where id=?3 and st=?4 and t1=?5 and d=?6",
+        rusqlite::params![reason,at,j.id,state,previous_t1,raw],
     )? != 1
     {
         return Err(rusqlite::Error::InvalidQuery);
@@ -5881,8 +5981,9 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
         if fs.is_empty() { "sad" } else { "ok" },
     );
     if fs.is_empty() {
+        let count = persist_hunter_result(a, j, None)?;
         a.say("hunter", &format!("{}: nothing proven", j.repo), Some(j.id));
-        return Ok(0);
+        return Ok(count);
     }
     let g = crate::wk::guard(
         a,
@@ -5905,7 +6006,7 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
         Some(j.id),
     )
     .await?;
-    let mut n = 0;
+    let mut guarded = None;
     for (k, x) in fs.iter().enumerate() {
         let Some(injection)=g[&format!("h{k}")]["inj"].as_bool() else {
             return Err(X::Defer("Hunter: Guard verdict unavailable".into()));
@@ -5923,15 +6024,15 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
         }
         let data=json!({"ms":[md],"hunt":{"title":x["title"],"where":x["where"],"proof":x["proof"]},
             "title":x["title"],"body":format!("{}\n\nWhere: {}\nProof: {}",x["desc"].as_str().unwrap_or(""),x["where"].as_str().unwrap_or(""),x["proof"].as_str().unwrap_or("-"))});
-        let _transition = a.update_transition.lock().unwrap();
-        kill(a, j)?;
-        match hunter_finding_result(a.db.queue_hunter_find(&j.repo,j.id,&data))? {
-            true=>{
-                a.flow("hunter","guard",&j.repo);
-                n+=1;
-            }
-            false=>a.say("hunter","Exact active finding already queued; no duplicate task",Some(j.id)),
-        }
+        guarded = Some(data);
+    }
+    let _transition = a.update_transition.lock().unwrap();
+    kill(a, j)?;
+    let n = persist_hunter_result(a, j, guarded.as_ref())?;
+    if n > 0 {
+        a.flow("hunter", "guard", &j.repo);
+    } else if guarded.is_some() {
+        a.say("hunter", "Exact active finding already queued; no duplicate task", Some(j.id));
     }
     a.say(
         "hunter",
@@ -6187,13 +6288,29 @@ async fn go(a: &Ax, id: i64, h: &str) {
     let rs = j.d["rs"].as_bool().unwrap_or(false);
     let rpp = j.d["rp"].as_bool().unwrap_or(false);
     let initial_submit=j.st=="submit";
-    if (j.st != "submit" && !rs && !rpp) || j.h().is_empty() {
+    // A committed Hunter result needs only local finalization. Do not
+    // rewrite its host, prepare another checkout or call a provider.
+    let recovering_hunter = j.kind == "hunt" && j.d.get("hunter_result").is_some();
+    if !recovering_hunter && ((j.st != "submit" && !rs && !rpp) || j.h().is_empty()) {
         j.d["h"] = json!(h);
         a.db.jd(&j);
     }
     a.say("repro", &format!("[{h}] takes {}", j.tag()), Some(id));
     let r: R<()> = async {
         kill(a, &j)?;
+        if recovering_hunter {
+            let count = hunter_result_count(&j)
+                .map_err(|error| X::Defer(format!("Hunter: invalid result receipt: {error}")))?
+                .ok_or_else(|| X::Defer("Hunter: result receipt missing".into()))?;
+            if !finish_hunter_tx(a, &j, count)
+                .map_err(|error| X::Defer(format!("Hunter: completion receipt unavailable: {error}")))?
+            {
+                return drop("Hunter: job cancelled before completion");
+            }
+            // The original checkout may no longer be reserved by this lane.
+            // Finalize locally; a later normal preparation handles cleanup.
+            return Err(X::Back(String::new()));
+        }
         if j.kind == "mergecheck" {
             mergecheck(a, &mut j).await?;
             return Ok(());
