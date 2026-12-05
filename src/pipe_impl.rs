@@ -6970,6 +6970,31 @@ fn admission_quota_snapshot(
     )
 }
 
+// New review/rebase work shares half the configured lanes (minimum one).
+// Include ready jobs already reserved by another lane, not just running rows.
+fn review_lane_snapshot(
+    tx: &rusqlite::Connection,
+    reserved: &str,
+) -> rusqlite::Result<(i64, i64)> {
+    let invalid: i64 = tx.query_row(
+        "select count(*) from hs where typeof(on_)<>'integer' or on_ not in (0,1)
+         or typeof(ln)<>'integer' or ln not between 1 and 8",
+        [],
+        |row| row.get(0),
+    )?;
+    if invalid != 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.query_row(
+        "select (select coalesce(sum(ln),0) from hs where on_=1),
+         (select count(*) from jobs where kind in ('rebase','review')
+          and (st not in ('ready','done','drop','vet','park','approve')
+           or (st='ready' and id in (select value from json_each(?1)))))",
+        [reserved],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
 fn record_ci_admission(
     a: &Ax,
     repo: &str,
@@ -7043,6 +7068,15 @@ fn record_ci_admission(
     }
     let reserved = json!(reserved).to_string();
     let day_start = crate::db::day0();
+    let review_lanes = if !pinned && matches!(kind.as_str(), "review" | "rebase") {
+        let snapshot = review_lane_snapshot(&tx, &reserved)?;
+        if snapshot.1 >= (snapshot.0 / 2).max(1) {
+            return Ok(false);
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
     let quota = if !pinned && kind == "fix" {
         let snapshot = admission_quota_snapshot(&tx, repo, &reserved, day_start)?;
         let (max_open, max_daily, open, daily) = snapshot;
@@ -7098,6 +7132,11 @@ fn record_ci_admission(
         )?;
         if !retained || blocked(&tx)? || !not_cancelled(&tx)? || (!pinned && ci_marker_rows(&tx, repo, suffix)? != rows) {
             return Err(rusqlite::Error::InvalidQuery);
+        }
+        if let Some(snapshot) = review_lanes {
+            if review_lane_snapshot(&tx, &reserved)? != snapshot {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         }
         if let Some(snapshot) = quota {
             if admission_quota_snapshot(&tx, repo, &reserved, day_start)? != snapshot
@@ -7610,14 +7649,8 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<i64> {
         if j["kind"] == "hunt" && (!allow_hunt || a.hold("hunter") || crate::hunt_health::blocked(a, &r) || a.hunter_quota_blocked()) {
             continue;
         }
-        if !pin && (j["kind"] == "rebase" || j["kind"] == "review") {
-            let tl =
-                a.db.n("select coalesce(sum(ln),0) from hs where on_=1", pa![]);
-            let rr = a.db.n("select count(*) from jobs where kind in ('rebase','review') and st not in ('ready','done','drop','vet','park','approve')", pa![]);
-            if rr >= (tl / 2).max(1) {
-                continue;
-            }
-        }
+        // Review/rebase lane limits are enforced at final transactional
+        // admission, including ready reservations from competing lanes.
         if pin && d["h"].as_str().map(|x| x != h).unwrap_or(false) {
             continue;
         }
