@@ -7648,26 +7648,76 @@ fn repo_limit_reached(open: i64, daily: i64, max_open: i64, max_daily: i64) -> b
     (max_open > 0 && open >= max_open) || (max_daily > 0 && daily >= max_daily)
 }
 
-pub fn bl(a: &Ax, r: &str) -> i64 {
-    if ci_storage_pending(a, r) || !a.db.kg(&format!("cired:{r}")).is_null() {
-        return 0;
-    }
-    hosts(a)
-        .iter()
-        .filter(|h| {
-            h.on && a.net(&h.id)
-                && !h.skips(r)
-                && (h.dk || a.db.kg(&format!("cired:{r}@{}", h.id)).is_null())
-        })
-        .map(|h| h.ln)
-        .sum()
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixQueueScope {
+    Ready,
+    VetOrReady,
 }
 
-pub fn qn(a: &Ax, r: &str, sts: &str) -> i64 {
-    a.db.n(
-        &format!("select count(*) from jobs where repo=? and kind='fix' and st in ({sts})"),
-        pa![r.to_string()],
-    )
+pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
+    if ci_storage_pending(a, r)
+        || a.db
+            .try_kg(&format!("cired:{r}"))?
+            .is_some_and(|value| !value.is_null())
+    {
+        return Ok(0);
+    }
+    let mut lanes = 0_i64;
+    for host in crate::sh::try_hosts(a)? {
+        if !host.on || !a.net(&host.id) || host.skips(r) {
+            continue;
+        }
+        if !host.dk
+            && a.db
+                .try_kg(&format!("cired:{r}@{}", host.id))?
+                .is_some_and(|value| !value.is_null())
+        {
+            continue;
+        }
+        lanes = lanes
+            .checked_add(host.ln)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+    }
+    Ok(lanes)
+}
+
+pub fn qn(a: &Ax, r: &str, scope: FixQueueScope) -> rusqlite::Result<i64> {
+    let sql = match scope {
+        FixQueueScope::Ready => {
+            "select count(*) from jobs where repo=? and kind='fix' and st='ready'"
+        }
+        FixQueueScope::VetOrReady => {
+            "select count(*) from jobs where repo=? and kind='fix' and st in ('vet','ready')"
+        }
+    };
+    let queued = a.db.try_n(sql, pa![r.to_string()])?;
+    if queued < 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(queued)
+}
+
+pub fn fix_queue_capacity(
+    a: &Ax,
+    r: &str,
+    slots_per_lane: i64,
+) -> rusqlite::Result<i64> {
+    if slots_per_lane <= 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    bl(a, r)?
+        .checked_mul(slots_per_lane)
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+pub fn fix_queue_room(
+    a: &Ax,
+    r: &str,
+    slots_per_lane: i64,
+    scope: FixQueueScope,
+) -> rusqlite::Result<i64> {
+    let capacity = fix_queue_capacity(a, r, slots_per_lane)?;
+    Ok(capacity.saturating_sub(qn(a, r, scope)?).max(0))
 }
 
 fn hn(a: &Ax) -> rusqlite::Result<i64> {
@@ -7708,7 +7758,7 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
             .and_then(Value::as_i64)
             .filter(|count| *count >= 0)
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        let repo_lanes = bl(a, repo);
+        let repo_lanes = bl(a, repo)?;
         if repo_lanes < 0 {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -7816,18 +7866,20 @@ fn mk_hunt(a: &Ax) -> bool {
             pa![r.to_string(), d0],
         )
     };
-    let mut c: Vec<String> = rs
-        .into_iter()
-        .filter(|r| {
-            !crate::hunt_health::blocked(a, r)
-                && !act.contains(r)
-                && !on.iter().any(|x| x["repo"].as_str() == Some(r.as_str()))
-                && {
-                    let b = bl(a, r);
-                    b > 0 && qn(a, r, "'vet','ready'") < 4 * b
-                }
-        })
-        .collect();
+    let mut c = Vec::new();
+    for r in rs {
+        if crate::hunt_health::blocked(a, &r)
+            || act.contains(&r)
+            || on.iter().any(|job| job["repo"].as_str() == Some(r.as_str()))
+        {
+            continue;
+        }
+        match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
+            Ok(room) if room > 0 => c.push(r),
+            Ok(_) => {}
+            Err(error) => eprintln!("hunter repository capacity read failed for {r}: {error}"),
+        }
+    }
     let sc = |r: &str| (cnt(r) as f64 + 1.0) / hy(a, r);
     c.sort_by(|x, y| {
         sc(x)

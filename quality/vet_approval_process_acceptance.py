@@ -183,8 +183,13 @@ def wait_for(root, process, predicate, label, timeout=45, diagnostics=None):
                 f"log={(root / 'process.log').read_text(errors='replace')[-4000:]}; "
                 f"diagnostics={failure_details()}"
             )
-        if predicate():
-            return
+        try:
+            if predicate():
+                return
+        except ConnectionRefusedError:
+            # The daemon binds its API after startup; retry only this transient
+            # readiness race while the child remains alive.
+            pass
         time.sleep(0.1)
     raise AssertionError(
         f"Timeout during {label}; calls={len(list(root.glob(label.split('-')[0] + '-provider-invoked-*')))}; "

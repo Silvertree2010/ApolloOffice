@@ -3,7 +3,7 @@ use crate::app::{sl, Ax, R, X};
 use crate::db::{now, Job};
 use crate::net::need;
 use crate::pa;
-use crate::pipe::{bl, qn, rp};
+use crate::pipe::{fix_queue_capacity, fix_queue_room, rp, FixQueueScope};
 use crate::sh::{apip_unique, gh_input, ghj};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -513,7 +513,6 @@ async fn scout1(a: &Ax) -> R<()> {
         let fe = r["feat"].as_i64().unwrap_or(0) == 1;
         let sk = skl(r["skl"].as_str().unwrap_or(""));
         let r = r["full"].as_str().unwrap_or("").to_string();
-        let b = bl(a, &r);
         let iv = ivl(a, &r);
         let cooling_down = iv > 0
             && a.db
@@ -521,7 +520,13 @@ async fn scout1(a: &Ax) -> R<()> {
                 .as_i64()
                 .map(|t| now() - t < iv)
                 .unwrap_or(false);
-        let capacity = b > 0 && qn(a, &r, "'vet','ready'") < 4 * b;
+        let capacity = match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
+            Ok(room) => room > 0,
+            Err(error) => {
+                eprintln!("Scout repository capacity read failed for {r}: {error}");
+                false
+            }
+        };
         a.held("scout").await;
         a.st("scout", "work", None, "");
         // Idle polling applies a ticketed delta. Intake still requires a full
@@ -740,7 +745,13 @@ async fn scout1(a: &Ax) -> R<()> {
         }
         a.say("scout", &format!("{r}: {} new issues", nw.len()), None);
         for b in nw.chunks(15) {
-            let room = (4 * bl(a, &r) - qn(a, &r, "'vet','ready'")).max(0) as usize;
+            let room = match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
+                Ok(room) => usize::try_from(room).unwrap_or(usize::MAX),
+                Err(error) => {
+                    eprintln!("Scout repository capacity read failed for {r}: {error}");
+                    0
+                }
+            };
             if room == 0 {
                 break;
             }
@@ -814,10 +825,14 @@ async fn scout1(a: &Ax) -> R<()> {
             .await?;
             for i in pk {
                 let _transition = a.update_transition.lock().unwrap();
-                let capacity = 4 * bl(a, &r);
-                if capacity <= 0 {
-                    break;
-                }
+                let capacity = match fix_queue_capacity(a, &r, 4) {
+                    Ok(capacity) if capacity > 0 => capacity,
+                    Ok(_) => break,
+                    Err(error) => {
+                        eprintln!("Scout repository capacity read failed for {r}: {error}");
+                        break;
+                    }
+                };
                 let id = format!("{r}#{}", i["number"]);
                 let mut data = json!({
                     "source_updated_at": i["updatedAt"],
@@ -2188,10 +2203,23 @@ async fn vetl(a: Ax) {
             }
             let id = x["id"].as_i64().unwrap_or(0);
             let r = x["repo"].as_str().unwrap_or("").to_string();
-            if *fu
-                .entry(r.clone())
-                .or_insert_with(|| qn(&a, &r, "'ready'") >= 2 * bl(&a, &r))
-            {
+            let capacity_reached = if let Some(reached) = fu.get(&r) {
+                *reached
+            } else {
+                match fix_queue_room(&a, &r, 2, FixQueueScope::Ready) {
+                    Ok(room) => {
+                        let reached = room == 0;
+                        fu.insert(r.clone(), reached);
+                        reached
+                    }
+                    Err(error) => {
+                        eprintln!("Vet repository capacity read failed for {r}: {error}");
+                        candidate_read_error = true;
+                        continue;
+                    }
+                }
+            };
+            if capacity_reached {
                 continue;
             }
             match observe_vet_job(&a, id) {

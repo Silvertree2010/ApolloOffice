@@ -3222,6 +3222,58 @@ mod t {
     }
 
     #[test]
+    fn repository_fix_capacity_reads_propagate_database_errors() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::path::PathBuf::from("/tmp/apollo-fix-capacity-read-errors"),
+            1,
+            "apollo-office".into(),
+        ));
+
+        assert_eq!(bl(&a, "o/r").unwrap(), 2);
+        assert_eq!(fix_queue_room(&a, "o/r", 4, FixQueueScope::VetOrReady).unwrap(), 8);
+
+        a.db.run("update hs set ln='invalid' where id='local'", pa![]);
+        assert!(bl(&a, "o/r").is_err());
+        a.db.run("update hs set ln=2 where id='local'", pa![]);
+
+        a.db.run("drop table jobs", pa![]);
+        assert!(qn(&a, "o/r", FixQueueScope::VetOrReady).is_err());
+        assert!(fix_queue_room(&a, "o/r", 4, FixQueueScope::VetOrReady).is_err());
+
+        a.db.run("drop table hs", pa![]);
+        assert!(bl(&a, "o/r").is_err());
+
+        let held_db = crate::db::Db::mem();
+        held_db.ks("set", &json!({"hunters": 2}));
+        held_db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        held_db.run(
+            "insert into rp(full,ci,on_,hunt) values('o/r','cargo test',1,1)",
+            pa![],
+        );
+        let held_app = std::sync::Arc::new(crate::app::App::new(
+            held_db,
+            std::path::PathBuf::from("/tmp/apollo-hunter-lane-read-error"),
+            1,
+            "apollo-office".into(),
+        ));
+        held_app.db.run(
+            "insert into kv(k,v) values('cired:o/r','{')",
+            pa![],
+        );
+        assert_eq!(hn(&held_app).unwrap(), 2);
+        assert!(!mk_hunt(&held_app));
+        assert_eq!(
+            held_app
+                .db
+                .n("select count(*) from jobs where kind='hunt'", pa![]),
+            0
+        );
+    }
+
+    #[test]
     fn hunter_creation_fails_closed_when_capacity_inventory_errors() {
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"hunters": 2}));
