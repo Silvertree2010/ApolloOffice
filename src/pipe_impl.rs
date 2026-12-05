@@ -1607,7 +1607,15 @@ async fn verify(a: &Ax, j: &mut Job, f: &Value) -> R<String> {
 }
 
 fn try_slot(a: &Ax, h: &str, restartable: bool) -> bool {
-    let cap = crate::resources::ci_capacity(a,h,ho(a,h).map(|x|x.ci).unwrap_or(1),restartable) as usize;
+    let configured = match crate::sh::try_ho(a, h) {
+        Ok(Some(host)) if host.on || !restartable => host.ci,
+        // Existing non-restartable work retains a completion floor, not a
+        // new restartable admission based on missing or invalid configuration.
+        _ if !restartable => 1,
+        _ => return false,
+    };
+    let cap = crate::resources::ci_capacity(a,h,configured,restartable) as usize;
+    if cap == 0 {return false;}
     let mut slots=a.sem.lock().unwrap();
     let n=slots.entry(h.to_string()).or_insert(0);
     if *n>=cap {return false;}
@@ -7400,8 +7408,13 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     if a.host_setup.lock().unwrap().contains(host) {
         return false;
     }
-    let Some(host_config) = ho(a, host).filter(|config| config.on) else {
-        return false;
+    let host_config = match crate::sh::try_ho(a, host) {
+        Ok(Some(config)) if config.on => config,
+        Ok(_) => return false,
+        Err(error) => {
+            eprintln!("host admission configuration unavailable for {host}: {error}");
+            return false;
+        }
     };
     if !matches!(
         a.db.try_n(
@@ -7725,7 +7738,7 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
         return Ok(0);
     }
     let cap = crate::resources::hunter_cap(a,a.set()["hunters"].as_i64().unwrap_or(2).clamp(0,12));
-    let l = hosts(a)
+    let l = crate::sh::try_hosts(a)?
         .iter()
         .filter(|h| h.on && a.net(&h.id))
         .try_fold(0_i64, |total, host| {

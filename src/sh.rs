@@ -500,6 +500,21 @@ pub fn try_hosts(a: &App) -> rusqlite::Result<Vec<Ho>> {
     Ok(hosts)
 }
 
+pub fn try_ho(a: &App, id: &str) -> rusqlite::Result<Option<Ho>> {
+    let rows = a.db.try_all("select * from hs where id=?", pa![id.to_string()])?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => {
+            let host = Ho::try_of(row)?;
+            if host.id != id {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(Some(host))
+        }
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 pub fn ho(a: &App, id: &str) -> Option<Ho> {
     a.db.one("select * from hs where id=?", pa![id.to_string()])
         .map(|v| Ho::of(&v))
