@@ -24,6 +24,29 @@ TRACKED_REBASE_VIEW_FIELDS = (
 )
 
 
+def revoke_fixture_merge_policy(root, record):
+    """Publish the gate marker only after the revocation is durable."""
+    with closing(db_connection(root)) as db, db:
+        db.execute("begin immediate")
+        policy = db.execute(
+            "select auto_merge,merge_activation from rp where full='o/r'"
+        ).fetchone()
+        if policy is None or policy[0] not in (0, 1):
+            raise AssertionError("fixture merge policy unavailable")
+        if policy[0] == 1:
+            changed = db.execute(
+                "update rp set auto_merge=0 where full='o/r' and auto_merge=1"
+            ).rowcount
+            after = db.execute(
+                "select auto_merge,merge_activation from rp where full='o/r'"
+            ).fetchone()
+            if changed != 1 or after is None or after[0] != 0 or after[1] == policy[1]:
+                raise AssertionError("fixture failed to revoke an active merge policy")
+        # A concurrent reader may have committed the same revocation already.
+        # The database, not the marker, is the one-time source of truth.
+    record("final-identity-gate")
+
+
 def github():
     root = Path(os.environ["STEWARD_FIXTURE"])
     args = sys.argv[2:]
@@ -136,16 +159,7 @@ def github():
             elif stage == "late-base":
                 detail["base"]["sha"] = "d" * 40
             else:
-                with closing(db_connection(root)) as db, db:
-                    # Serialize the one-time revocation with competing readers.
-                    db.execute("begin immediate")
-                    if not list(root.glob(f"{stage}-final-identity-gate-*")):
-                        changed = db.execute(
-                            "update rp set auto_merge=0 where full='o/r' and auto_merge=1"
-                        ).rowcount
-                        if changed != 1:
-                            raise AssertionError("fixture failed to revoke an active merge policy")
-                        record("final-identity-gate")
+                revoke_fixture_merge_policy(root, record)
                 return out(detail)
             record("final-identity-gate")
         return out(detail)
