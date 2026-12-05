@@ -1176,7 +1176,8 @@ mod quota_reservation_tests {
     fn durable_codex_slot_is_visible_to_admission_and_releases_after_settlement() {
         let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
         a.db.ks("set", &json!({"tokday":0,"budday":0}));
-        let receipt = a.db
+        let receipt = a
+            .db
             .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
             .unwrap();
         assert_eq!(
@@ -1185,10 +1186,20 @@ mod quota_reservation_tests {
         );
         assert!(a.reserve_codex_background("codex:", true).is_err());
         assert!(!a.codex_background_occupied());
-        assert!(a.reserve_codex_background("codex:", false).unwrap().is_none());
-        assert!(a.reserve_codex_background("cc:sonnet", true).unwrap().is_none());
-        a.db.finish_provider_usage(&receipt, [0; 4], None, true).unwrap();
-        assert!(a.reserve_codex_background("codex:", true).unwrap().is_some());
+        assert!(a
+            .reserve_codex_background("codex:", false)
+            .unwrap()
+            .is_none());
+        assert!(a
+            .reserve_codex_background("cc:sonnet", true)
+            .unwrap()
+            .is_none());
+        a.db.finish_provider_usage(&receipt, [0; 4], None, true)
+            .unwrap();
+        assert!(a
+            .reserve_codex_background("codex:", true)
+            .unwrap()
+            .is_some());
         a.db.run("alter table cost rename to unavailable_cost", crate::pa![]);
         assert_eq!(
             a.codex_background_policy_reason("codex:"),
@@ -1197,7 +1208,10 @@ mod quota_reservation_tests {
         assert!(a.reserve_codex_background("codex:", true).is_err());
         assert!(!a.codex_background_occupied());
         a.db.run("alter table unavailable_cost rename to cost", crate::pa![]);
-        assert!(a.reserve_codex_background("codex:", true).unwrap().is_some());
+        assert!(a
+            .reserve_codex_background("codex:", true)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

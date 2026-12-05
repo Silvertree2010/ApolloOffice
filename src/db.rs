@@ -6757,24 +6757,50 @@ mod strict_db_tests {
         c.execute(
             "insert into cost(t,day,repo,w,md,sub,attempt,state,usage_complete)
              values(?,?,?,?,?,1,?,'reserved',0)",
-            rusqlite::params![receipt.at, receipt.day, receipt.repo, receipt.worker, receipt.model, receipt.attempt],
-        ).unwrap();
+            rusqlite::params![
+                receipt.at,
+                receipt.day,
+                receipt.repo,
+                receipt.worker,
+                receipt.model,
+                receipt.attempt
+            ],
+        )
+        .unwrap();
         init(&mut c).unwrap();
         init(&mut c).unwrap();
         let db = Db(Arc::new(Mutex::new(c)));
         db.ks("set", &json!({"tokday":0,"budday":0}));
         assert!(db.codex_background_pending().unwrap());
         assert!(db
-            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:new".into(), true)
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "hunter".into(),
+                "codex:new".into(),
+                true
+            )
             .is_err());
         assert!(db
-            .reserve_provider_usage(None, String::new(), "reviewer".into(), "codex:new".into(), true)
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "reviewer".into(),
+                "codex:new".into(),
+                true
+            )
             .is_ok());
         db.finish_provider_usage(&receipt, [0; 4], None, true)
             .unwrap();
         assert!(!db.codex_background_pending().unwrap());
         assert!(db
-            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:new".into(), true)
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "hunter".into(),
+                "codex:new".into(),
+                true
+            )
             .is_ok());
     }
 
