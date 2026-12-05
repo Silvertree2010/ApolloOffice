@@ -2289,6 +2289,49 @@ mod t {
         assert!(hunter_findings(&json!({"finds":[valid.clone(),valid]})).is_err());
     }
 
+    #[test]
+    fn review_lane_reservations_fail_closed_and_preserve_existing_work() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ln,on_) values('local',2,1),('other',1,0)", pa![]);
+        db.run("insert into rp(full,ci,on_) values('o/a','true',1),('o/b','true',1)", pa![]);
+        let first = db.jnew("o/a",1,"review","first","","ready","",json!({}),None,0.0);
+        let second = db.jnew("o/b",2,"rebase","second","","ready","",json!({}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+
+        assert!(admit(&a,"o/a","local",first));
+        assert!(!admit(&a,"o/b","local",second));
+        assert!(a.lk.lock().unwrap().contains(&first));
+        assert!(!a.lk.lock().unwrap().contains(&second));
+        assert_eq!(a.db.n("select count(*) from job_schedule where job=? and admitted_at>0",pa![second]),0);
+
+        a.lk.lock().unwrap().remove(&first);
+        a.act.lock().unwrap().remove("o/a local");
+        a.db.jset(first,&[("st",json!("done"))]);
+        // A malformed inventory must not be interpreted as a free slot.
+        a.db.run("update hs set ln='invalid' where id='other'",pa![]);
+        assert!(!admit(&a,"o/b","local",second));
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert!(a.act.lock().unwrap().is_empty());
+        a.db.run("update hs set ln=1 where id='other'",pa![]);
+
+        // A silent mutation during receipt persistence invalidates the
+        // capacity decision and rolls back both the receipt and mutation.
+        a.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger mutate_review_lanes after insert on job_schedule
+             when new.job={second} begin update hs set ln=4 where id='local'; end;
+             create trigger mutate_review_lanes_update after update of admitted_at on job_schedule
+             when new.job={second} begin update hs set ln=4 where id='local'; end;"
+        )).unwrap();
+        assert!(!admit(&a,"o/b","local",second));
+        assert_eq!(a.db.n("select ln from hs where id='local'",pa![]),2);
+        assert_eq!(a.db.n("select count(*) from job_schedule where job=? and admitted_at>0",pa![second]),0);
+        assert!(a.lk.lock().unwrap().is_empty());
+        a.db.run("drop trigger mutate_review_lanes",pa![]);
+        a.db.run("drop trigger mutate_review_lanes_update",pa![]);
+        assert!(admit(&a,"o/b","local",second));
+        assert!(a.lk.lock().unwrap().contains(&second));
+    }
+
     #[tokio::test]
     async fn picker_balances_repositories_without_overriding_manual_p0() {
         let db=crate::db::Db::mem();
