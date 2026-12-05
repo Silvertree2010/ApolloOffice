@@ -19,12 +19,7 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // An empty live worker inventory cannot prove that an outstanding
     // provider call has finished or that its usage has been reconciled.
-    let pending: bool = tx.query_row(
-        "select exists(select 1 from cost where state in ('reserved','uncertain'))",
-        [],
-        |row| row.get(0),
-    )?;
-    if pending {
+    if crate::db::has_unresolved_provider_usage(&tx)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.execute_batch(
@@ -5249,6 +5244,48 @@ mod t {
         assert_eq!(a.db.kg("set"), json!({"tokday":10,"budday":0}));
         assert_eq!(a.db.kg("man"), json!(true));
         drop(a);
+        cleanup.cleanup().unwrap();
+    }
+
+    #[test]
+    fn wipe_rejects_malformed_receipts_across_connections() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-wipe-integrity-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let database = root.join("office.db");
+        let writer = crate::db::Db::open(&database).unwrap();
+        let reader = crate::db::Db::open(&database).unwrap();
+        writer.run("insert into rp(full) values('o/r')", pa![]);
+        writer.run(
+            "insert into cost(state,usage_complete,tin) values('settled',0,1)",
+            pa![],
+        );
+        let before = writer.try_all("select * from cost", pa![]).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(wipe_office_data(&reader).is_err());
+        assert_eq!(reader.try_all("select * from cost", pa![]).unwrap(), before);
+        assert_eq!(reader.n("select count(*) from rp", pa![]), 1);
+
+        for value in ["-1", "null"] {
+            writer.run(
+                &format!("update cost set usage_complete=1,tin={value}"),
+                pa![],
+            );
+            let before = writer.try_all("select * from cost", pa![]).unwrap();
+            assert!(wipe_office_data(&reader).is_err());
+            assert_eq!(reader.try_all("select * from cost", pa![]).unwrap(), before);
+            assert_eq!(reader.n("select count(*) from rp", pa![]), 1);
+        }
+
+        // Synthetic fixture correction only; never settle real uncertain usage.
+        writer.run("update cost set usage_complete=1,tin=1", pa![]);
+        wipe_office_data(&reader).unwrap();
+        assert_eq!(writer.n("select count(*) from cost", pa![]), 0);
+        assert_eq!(writer.n("select count(*) from rp", pa![]), 0);
+        assert_eq!(writer.kg("man"), json!(true));
+        drop(reader);
+        drop(writer);
         cleanup.cleanup().unwrap();
     }
 
