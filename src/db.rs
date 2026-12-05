@@ -7344,9 +7344,22 @@ mod hunter_duplicate_tests {
             assert_eq!(db.try_n("select count(*) from jobs where id=100 and st='hunt'", vec![]).unwrap(), 1);
             db.0.lock().unwrap().execute_batch("drop trigger corrupt_find").unwrap();
         }
-        assert_eq!(db.queue_hunter_find("o/r", 100, &data).unwrap(), HunterFinding::Queued);
-        assert_eq!(db.queue_hunter_find("o/r", 100, &data).unwrap(), HunterFinding::Duplicate);
-        assert_eq!(db.try_n("select count(*) from jobs where kind='fix' and st='vet'", vec![]).unwrap(), 1);
+        assert_eq!(
+            db.queue_hunter_find("o/r", 100, &data).unwrap(),
+            HunterFinding::Queued
+        );
+        assert_eq!(
+            db.queue_hunter_find("o/r", 100, &data).unwrap(),
+            HunterFinding::Duplicate
+        );
+        assert_eq!(
+            db.try_n(
+                "select count(*) from jobs where kind='fix' and st='vet'",
+                vec![]
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]
