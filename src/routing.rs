@@ -993,7 +993,8 @@ mod adaptive_tests {
     use super::*;
 
     fn persisted_job(a: &Ax, data: Value) -> crate::db::Job {
-        let id = a.db.jnew("o/r", 1, "fix", "fixture", "", "ready", "", data, None, 0.0);
+        let id =
+            a.db.jnew("o/r", 1, "fix", "fixture", "", "ready", "", data, None, 0.0);
         a.db.jg(id).unwrap()
     }
 
