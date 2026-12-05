@@ -3414,6 +3414,51 @@ mod t {
     }
 
     #[tokio::test]
+    async fn hunter_result_reconciliation_needs_no_worker_and_preserves_retry_and_cancellation() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)",pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let make = |state: &str| a.db.jnew("o/r",0,"hunt","fixture","",state,"",json!({"h":"missing-host","hunter_result":1}),None,0.0);
+        let due=make("ready");
+        let orphan=make("hunt");
+        let assigned=make("hunt");
+        let deferred=make("ready");
+        let cancelled=make("ready");
+        let invalid=make("ready");
+        a.db.jset(invalid,&[("d",json!({"hunter_result":2}))]);
+        a.lk.lock().unwrap().insert(assigned);
+        a.db.run("insert into job_schedule(job,retry_after) values(?,?)",pa![deferred,now().saturating_add(60_000)]);
+        a.db.try_ks(&format!("kill:{cancelled}"),&json!(true)).unwrap();
+        a.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_result_completion before update of st on jobs when old.id={due} and new.st='done' begin select raise(ignore); end"
+        )).unwrap();
+        // One failed row must not stop another committed result.
+        assert_eq!(settle_hunter_results(&a).unwrap(),1);
+        assert_eq!(a.db.jg(orphan).unwrap().st,"done");
+        assert_eq!(a.db.jg(due).unwrap().st,"ready");
+        a.db.0.lock().unwrap().execute_batch("drop trigger ignore_result_completion").unwrap();
+        assert_eq!(settle_hunter_results(&a).unwrap(),1);
+        assert_eq!(a.db.jg(due).unwrap().why,"1 bug(s) found");
+        assert_eq!(a.db.jg(due).unwrap().h(),"missing-host");
+        assert_eq!(a.db.jg(assigned).unwrap().st,"hunt");
+        assert_eq!(a.db.jg(deferred).unwrap().st,"ready");
+        assert_eq!(a.db.jg(cancelled).unwrap().st,"ready");
+        assert_eq!(a.db.jg(invalid).unwrap().st,"ready");
+        assert_eq!(settle_queued_cancellations(&a).unwrap(),1);
+        assert_eq!(a.db.jg(cancelled).unwrap().st,"drop");
+        // Even when a worker becomes available, committed receipts are not
+        // dispatched to it. Only the reconciliation pass can settle them.
+        a.db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)",pa![]);
+        a.lk.lock().unwrap().remove(&assigned);
+        a.db.run("update job_schedule set retry_after=0 where job=?",pa![deferred]);
+        assert_eq!(pick(&a,"local",true).await,None);
+        assert_eq!(settle_hunter_results(&a).unwrap(),2);
+        assert_eq!(settle_hunter_results(&a).unwrap(),0);
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert!(a.act.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn hunter_result_and_finding_commit_together_and_recover_without_provider() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)",pa![]);

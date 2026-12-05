@@ -5901,6 +5901,20 @@ fn finish_hunter_tx(a: &Ax, j: &Job, findings: i64) -> rusqlite::Result<bool> {
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    if checkpoint.is_some() {
+        let eligible: bool = tx.query_row(
+            "select coalesce((select retry_after from job_schedule where job=?1),0)<=?2
+             and not exists(select 1 from job_dependencies dep where dep.job=?1
+               and not exists(select 1 from jobs prior join prs p
+                 on p.repo=prior.repo and p.num=prior.pr
+                 where prior.id=dep.prerequisite and prior.st='done' and p.st='merged'))",
+            rusqlite::params![j.id,now()],
+            |row| row.get(0),
+        )?;
+        if !eligible {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
     let at = previous_t1.max(now());
     let reason = format!("{findings} bug(s) found");
     if tx.execute(
@@ -7859,6 +7873,11 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<i64> {
         let id = j["id"].as_i64().unwrap_or(0);
         let r = j["repo"].as_str().unwrap_or("").to_string();
         let d = &j["d"];
+        // Durable Hunter results are reconciled locally by lanes(), not
+        // assigned a worker or subjected to a new provider reservation.
+        if j["kind"] == "hunt" && d.get("hunter_result").is_some() {
+            continue;
+        }
         if !matches!(a.db.schedule_eligible(id,&r,now()),Ok(true)) || crate::ai::rbud(a,Some(id)).is_some() {
             continue;
         }
@@ -8380,10 +8399,58 @@ fn settle_queued_cancellations(a: &Ax) -> rusqlite::Result<usize> {
     Ok(settled.len())
 }
 
+// Local-only reconciliation requires no checkout, worker or provider.
+// Serialize against admission and skip jobs still owned by an active lane.
+fn settle_hunter_results(a: &Ax) -> rusqlite::Result<usize> {
+    let _transition = a.update_transition.lock().unwrap();
+    if a.drain.load(std::sync::atomic::Ordering::SeqCst) || crate::upd::manually_paused(a) {
+        return Ok(0);
+    }
+    let assigned = a.lk.lock().unwrap().clone();
+    let rows = a.db.try_all(
+        "select j.* from jobs j left join job_schedule s on s.job=j.id
+         where j.kind='hunt' and j.st in ('ready','hunt')
+         and json_type(j.d,'$.hunter_result') is not null
+         and coalesce(s.retry_after,0)<=?
+         and not exists(select 1 from job_dependencies dep where dep.job=j.id
+           and not exists(select 1 from jobs prior join prs p
+             on p.repo=prior.repo and p.num=prior.pr
+             where prior.id=dep.prerequisite and prior.st='done' and p.st='merged'))
+         order by j.id",
+        pa![now()],
+    )?;
+    let mut settled = 0;
+    for row in rows {
+        let j = Job::of(row);
+        if assigned.contains(&j.id) {
+            continue;
+        }
+        let count = match hunter_result_count(&j) {
+            Ok(Some(count)) => count,
+            _ => {
+                eprintln!("Hunter result receipt invalid for job {}", j.id);
+                continue;
+            }
+        };
+        match finish_hunter_tx(a, &j, count) {
+            Ok(true) => settled += 1,
+            Ok(false) => {}
+            Err(error) => eprintln!("Hunter result reconciliation unavailable for job {}: {error}", j.id),
+        }
+    }
+    if settled > 0 {
+        crate::app::schedule_wake();
+    }
+    Ok(settled)
+}
+
 pub async fn lanes(a: Ax) {
     loop {
         if let Err(error) = settle_queued_cancellations(&a) {
             eprintln!("queued cancellation settlement unavailable: {error}");
+        }
+        if let Err(error) = settle_hunter_results(&a) {
+            eprintln!("Hunter result inventory unavailable: {error}");
         }
         for x in hosts(&a) {
             if !x.on {
