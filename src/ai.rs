@@ -1741,6 +1741,26 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         assert!(app.codex_background_occupied());
         drop(occupied);
 
+        // A persisted reservation is authoritative even when the process-local
+        // permit is free (for example after reopening the database).
+        let durable = app
+            .db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
+            .unwrap();
+        assert!(matches!(
+            ask1(&app, request.clone()).await,
+            Err(X::Lim(reason)) if reason.contains("durable background slot occupied")
+        ));
+        assert!(!marker.exists());
+        assert!(!app.codex_background_occupied());
+        assert_eq!(
+            app.db.try_n("select count(*) from cost", vec![]).unwrap(),
+            1
+        );
+        app.db
+            .finish_provider_usage(&durable, [0; 4], None, true)
+            .unwrap();
+
         app.db.ks("set", &json!({"codex_hunt_reserve_percent":65}));
         let blocked_by_manual_reserve = ask1(&app, request.clone()).await;
         assert!(matches!(

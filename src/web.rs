@@ -1455,7 +1455,18 @@ fn state(a: &Ax) -> Value {
             status
         }
     };
-    codex_usage["background_policy"]["slot_occupied"] = json!(a.codex_background_occupied());
+    let durable_slot = a.db.codex_background_pending();
+    let policy = &mut codex_usage["background_policy"];
+    policy["slot_occupied"] =
+        json!(a.codex_background_occupied() || matches!(&durable_slot, Ok(true)));
+    policy["durable_slot_occupied"] = json!(durable_slot.as_ref().ok());
+    if policy["reason"].is_null() {
+        policy["reason"] = match durable_slot {
+            Ok(true) => json!("durable_slot_occupied"),
+            Ok(false) => Value::Null,
+            Err(_) => json!("durable_slot_unavailable"),
+        };
+    }
     json!({
         "t": at, "v": crate::app::V,
         "codex_usage": codex_usage,
