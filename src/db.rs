@@ -4110,8 +4110,26 @@ impl Db {
     /// after a completed/dropped candidate remain eligible for human triage.
     /// The originating hunt must still be active and authorized. A revoked
     /// policy has its own outcome, distinct from duplicates and database errors.
+    #[cfg(test)]
     pub fn queue_hunter_find(
         &self,
+        repo: &str,
+        hunt_id: i64,
+        data: &Value,
+    ) -> rusqlite::Result<HunterFinding> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = Self::queue_hunter_find_on(&tx, repo, hunt_id, data)?;
+        tx.commit()?;
+        if result == HunterFinding::Queued {
+            crate::app::chg();
+        }
+        Ok(result)
+    }
+
+    /// The caller owns an IMMEDIATE transaction, including any result receipt.
+    pub(crate) fn queue_hunter_find_on(
+        tx: &rusqlite::Transaction<'_>,
         repo: &str,
         hunt_id: i64,
         data: &Value,
@@ -4135,8 +4153,6 @@ impl Db {
         }
         let display = title.chars().take(200).collect::<String>();
         let t = now();
-        let mut c = self.0.lock().unwrap();
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let authorized = |connection: &Connection| -> rusqlite::Result<bool> {
             connection.query_row(
                 "select exists(select 1 from rp join jobs j on j.repo=rp.full
@@ -4146,7 +4162,7 @@ impl Db {
                 |row| row.get(0),
             )
         };
-        if !authorized(&tx)? {
+        if !authorized(tx)? {
             return Ok(HunterFinding::Revoked);
         }
         let duplicates = |connection: &Connection| -> rusqlite::Result<i64> {
@@ -4159,7 +4175,7 @@ impl Db {
                 |row| row.get(0),
             )
         };
-        if duplicates(&tx)? > 0 {
+        if duplicates(tx)? > 0 {
             return Ok(HunterFinding::Duplicate);
         }
         let url = format!("https://github.com/{repo}");
@@ -4180,11 +4196,9 @@ impl Db {
             rusqlite::params![id, repo, display, url, raw, t],
             |row| row.get(0),
         )?;
-        if id <= 0 || !retained || !authorized(&tx)? || duplicates(&tx)? != 1 {
+        if id <= 0 || !retained || !authorized(tx)? || duplicates(tx)? != 1 {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        tx.commit()?;
-        crate::app::chg();
         Ok(HunterFinding::Queued)
     }
 

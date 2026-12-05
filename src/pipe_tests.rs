@@ -3059,27 +3059,21 @@ mod t {
     fn hunter_revocation_is_terminal_but_database_failure_is_retryable() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,hunt,ci) values('o/r',1,'true')", pa![]);
-        db.run(
-            "insert into jobs(id,repo,kind,st) values(100,'o/r','hunt','hunt')",
-            pa![],
-        );
+        let first = db.jnew("o/r",0,"hunt","first","","hunt","",json!({}),None,0.0);
+        let second = db.jnew("o/r",0,"hunt","second","","hunt","",json!({}),None,0.0);
+        let third = db.jnew("o/r",0,"hunt","third","","hunt","",json!({}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
         let data = json!({"title":"Bug","body":"reproduction","hunt":{"where":"src/lib.rs","proof":"failed test"}});
-        assert!(hunter_finding_result(db.queue_hunter_find("o/r", 100, &data)).unwrap());
-        assert!(!hunter_finding_result(db.queue_hunter_find("o/r", 100, &data)).unwrap());
-        db.run("update rp set hunt=0 where full='o/r'", pa![]);
-        assert!(matches!(
-            hunter_finding_result(db.queue_hunter_find("o/r", 100, &data)),
-            Err(X::Drop(_))
-        ));
-        assert_eq!(
-            db.n("select count(*) from jobs where kind='fix'", pa![]),
-            1
-        );
-        db.run("drop table rp", pa![]);
-        assert!(matches!(
-            hunter_finding_result(db.queue_hunter_find("o/r", 100, &data)),
-            Err(X::Defer(_))
-        ));
+        let mut j1 = a.db.jg(first).unwrap();
+        let mut j2 = a.db.jg(second).unwrap();
+        let mut j3 = a.db.jg(third).unwrap();
+        assert_eq!(persist_hunter_result(&a,&mut j1,Some(&data)).unwrap(),1);
+        assert_eq!(persist_hunter_result(&a,&mut j2,Some(&data)).unwrap(),0);
+        a.db.run("update rp set hunt=0 where full='o/r'", pa![]);
+        assert!(matches!(persist_hunter_result(&a,&mut j3,Some(&data)),Err(X::Drop(_))));
+        assert_eq!(a.db.try_n("select count(*) from jobs where kind='fix'",pa![]).unwrap(),1);
+        a.db.run("drop table rp", pa![]);
+        assert!(matches!(persist_hunter_result(&a,&mut j3,Some(&data)),Err(X::Defer(_))));
     }
 
     #[tokio::test]
@@ -3417,6 +3411,43 @@ mod t {
         a.db.run("update hs set ln=2 where id='local'", pa![]);
         assert!(hn(&a).is_ok());
         assert!(admit(&a, "o/r", "local", fix));
+    }
+
+    #[tokio::test]
+    async fn hunter_result_and_finding_commit_together_and_recover_without_provider() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)",pa![]);
+        let id = db.jnew("o/r",0,"hunt","fixture","","hunt","",json!({"h":"unavailable-original-host"}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut j = a.db.jg(id).unwrap();
+        let data = json!({"title":"Bug","body":"reproduction","hunt":{"where":"src/lib.rs","proof":"failed test"}});
+        for trigger in [
+            "create trigger corrupt_result before update of d on jobs when old.kind='hunt' begin select raise(ignore); end",
+            "create trigger corrupt_result after update of d on jobs when old.kind='hunt' begin update jobs set st='drop' where kind='fix'; end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(persist_hunter_result_tx(&a,&mut j,Some(&data)).is_err());
+            assert_eq!(a.db.try_n("select count(*) from jobs where kind='fix'",pa![]).unwrap(),0);
+            assert!(hunter_result_count(&a.db.jg(id).unwrap()).unwrap().is_none());
+            assert!(hunter_result_count(&j).unwrap().is_none());
+            a.db.0.lock().unwrap().execute_batch("drop trigger corrupt_result").unwrap();
+        }
+        assert_eq!(persist_hunter_result_tx(&a,&mut j,Some(&data)).unwrap(),Some(1));
+        assert_eq!(hunter_result_count(&j).unwrap(),Some(1));
+        assert_eq!(a.db.try_n("select count(*) from jobs where kind='fix' and st='vet'",pa![]).unwrap(),1);
+        a.db.0.lock().unwrap().execute_batch("create trigger ignore_finish before update of st on jobs when new.st='done' begin select raise(ignore); end").unwrap();
+        assert!(finish_hunter_tx(&a,&j,1).is_err());
+        a.db.0.lock().unwrap().execute_batch("drop trigger ignore_finish").unwrap();
+        recover(&a).unwrap();
+        assert_eq!(a.db.jg(id).unwrap().st,"ready");
+        // No host configuration or provider fixture exists. Recovery must
+        // finish from the receipt, not enter prep or call an external model.
+        go(&a,id,"different-host").await;
+        let done = a.db.jg(id).unwrap();
+        assert_eq!(done.st,"done");
+        assert_eq!(done.why,"1 bug(s) found");
+        assert_eq!(done.h(),"unavailable-original-host");
+        assert_eq!(a.db.try_n("select count(*) from jobs where kind='fix'",pa![]).unwrap(),1);
     }
 
     #[test]
