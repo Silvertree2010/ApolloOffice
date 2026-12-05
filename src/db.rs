@@ -1180,10 +1180,9 @@ impl Db {
         let check_background = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<()> {
             if crate::prov::parse(&receipt.model).0 == "codex"
                 && receipt.codex_background != Some(false)
+                && codex_background_pending(tx, Some(&receipt.attempt))?
             {
-                if codex_background_pending(tx, Some(&receipt.attempt))? {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
+                return Err(rusqlite::Error::InvalidQuery);
             }
             Ok(())
         };
