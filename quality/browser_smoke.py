@@ -246,6 +246,18 @@ class Handler(SimpleHTTPRequestHandler):
           }
           assert(overlay.hidden && document.activeElement === reviewer,
                  "Escape não fechou o detalhe e devolveu o foco ao Reviewer");
+          reviewer.focus();
+          reviewer.click();
+          assert(!overlay.hidden && document.activeElement === dialog,
+                 "O detalhe do Reviewer não reabriu com foco no diálogo");
+          if (dialog) {
+            dialog.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+          }
+          assert(!overlay.hidden, "Um clique dentro do diálogo fechou o detalhe do Reviewer");
+          overlay.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+          assert(overlay.hidden, "Um clique no fundo não fechou o detalhe do Reviewer");
+          assert(document.activeElement === reviewer,
+                 "Um clique no fundo não devolveu o foco ao Reviewer");
         }
       } else {
         assert(document.getElementById("aoMetricWorkers").textContent.includes("0 / 10"),

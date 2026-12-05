@@ -410,3 +410,7 @@ A cobertura de paginação de comentários/reviews é transversal: inventariar c
 ### KB-046 — reconhecer causa comum apenas por headings explícitos
 
 Para agrupar candidatos, aceitar uma allowlist pequena de headings de causa (`Cause`, `Root Cause`, `Underlying Cause`) e continuar a exigir uma secção única, delimitada, não fenced e fingerprint exato do texto normalizado. Títulos fora da lista ou secções duplicadas não classificam causa. A acceptance de processo deve confirmar plano advisory, revalidação da base e sentinelas ativos antes de alegar zero fecho de issues, jobs, dispatch ou mutações. Em `f28043e7c62e7047334ae16caf92644a893a6dba`, Windows/Rust passou os testes focados, a suite 687/0/1 ignorado, E2E 2/2, instance lock 1/1, Rustfmt, Clippy, release e Node 146/146; `py_compile` passou. A acceptance processual Linux-only e CI do HEAD exato estão pendentes. Windows `quality`/`adapters/opencode` não são PASS. Manter F10.2 aberta até prova processual e CI integral.
+
+### F15.1 - verificar o estado real do diálogo
+
+Usar `overlay.hidden` antes e depois de cada clique; a presença no DOM não distingue aberto de oculto. Confirmar foco no diálogo antes de testar a sua devolução ao botão. Na #440, mutações isoladas do listener demonstraram que o teste deteta fecho interno indevido, ausência de fecho no fundo e ausência de reposição do foco em desktop e mobile. Os eventos sintéticos não validam a precisão do clique físico.
