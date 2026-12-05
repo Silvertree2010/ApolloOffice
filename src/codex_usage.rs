@@ -33,9 +33,11 @@ fn window(w: &Value, mins: u64) -> Option<Value> {
 fn parse_limits(response: &Value, at: i64) -> Result<Value, &'static str> {
     // Os outros limit_ids podem representar modelos ou funcionalidades
     // diferentes. Nunca apresentar esses limites como quota Codex geral.
-    let limits = response["rateLimitsByLimitId"]
-        .get("codex")
-        .unwrap_or(&response["rateLimits"]);
+    let buckets = &response["rateLimitsByLimitId"];
+    if !buckets.is_null() && !buckets.is_object() {
+        return Err("Mapa de limites Codex inválido");
+    }
+    let limits = buckets.get("codex").unwrap_or(&response["rateLimits"]);
     if !limits.is_object()
         || limits
             .get("limitId")
@@ -401,6 +403,27 @@ mod tests {
         let mut malformed_id = legacy;
         malformed_id["limitId"] = json!(42);
         assert!(parse_limits(&json!({"rateLimits":malformed_id}), 100).is_err());
+    }
+
+    #[test]
+    fn malformed_bucket_map_cannot_authorize_legacy_quota() {
+        let legacy = json!({"limitId":"codex",
+            "primary":{"usedPercent":10,"windowDurationMins":300}});
+        for invalid in [json!([]), json!("invalid"), json!(42), json!(false)] {
+            let raw = json!({"rateLimits":legacy,"rateLimitsByLimitId":invalid});
+            assert!(parse_limits(&raw, 100).is_err());
+        }
+        for valid in [Value::Null, json!({}), json!({"other":{}})] {
+            let raw = json!({"rateLimits":legacy,"rateLimitsByLimitId":valid});
+            assert_eq!(
+                parse_limits(&raw, 100).unwrap()["five_hour"]["remaining"],
+                90.0
+            );
+        }
+        assert_eq!(
+            parse_limits(&json!({"rateLimits":legacy}), 100).unwrap()["five_hour"]["remaining"],
+            90.0
+        );
     }
 
     #[test]
