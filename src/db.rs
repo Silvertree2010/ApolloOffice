@@ -975,6 +975,16 @@ pub(crate) fn codex_job_classification(raw: &str) -> rusqlite::Result<bool> {
     }
 }
 
+fn codex_background_pending(c: &Connection, except: Option<&str>) -> rusqlite::Result<bool> {
+    c.query_row(
+        "select exists(select 1 from cost where state='reserved'
+         and (?1 is null or attempt is not ?1)
+         and (codex_background=1 or (codex_background is null and substr(md,1,6)='codex:')))",
+        [except],
+        |row| row.get(0),
+    )
+}
+
 fn provider_usage_row_matches(
     c: &Connection,
     receipt: &ProviderUsageReceipt,
@@ -1099,6 +1109,10 @@ impl Db {
         self.reserve_provider_usage_checked(job, repo, worker, model, subscription, None)
     }
 
+    pub(crate) fn codex_background_pending(&self) -> rusqlite::Result<bool> {
+        codex_background_pending(&self.0.lock().unwrap(), None)
+    }
+
     pub(crate) fn reserve_provider_usage_checked(
         &self,
         job: Option<i64>,
@@ -1167,13 +1181,7 @@ impl Db {
             if crate::prov::parse(&receipt.model).0 == "codex"
                 && receipt.codex_background != Some(false)
             {
-                let occupied: bool = tx.query_row(
-                    "select exists(select 1 from cost where state='reserved' and attempt is not ?
-                     and (codex_background=1 or (codex_background is null and substr(md,1,6)='codex:')))",
-                    [&receipt.attempt],
-                    |row| row.get(0),
-                )?;
-                if occupied {
+                if codex_background_pending(tx, Some(&receipt.attempt))? {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
             }
@@ -6726,13 +6734,64 @@ mod strict_db_tests {
     }
 
     #[test]
+    fn codex_background_migration_preserves_unclassified_reservations() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c.execute_batch(
+            "drop index cost_codex_background_slot;
+             alter table cost drop column codex_background;
+             pragma user_version=15;",
+        )
+        .unwrap();
+        let receipt = ProviderUsageReceipt {
+            attempt: "legacy-attempt".into(),
+            at: now(),
+            day: day(),
+            job: None,
+            repo: String::new(),
+            worker: "hunter".into(),
+            model: "codex:legacy".into(),
+            subscription: true,
+            codex_background: None,
+        };
+        c.execute(
+            "insert into cost(t,day,repo,w,md,sub,attempt,state,usage_complete)
+             values(?,?,?,?,?,1,?,'reserved',0)",
+            rusqlite::params![receipt.at, receipt.day, receipt.repo, receipt.worker, receipt.model, receipt.attempt],
+        ).unwrap();
+        init(&mut c).unwrap();
+        init(&mut c).unwrap();
+        let db = Db(Arc::new(Mutex::new(c)));
+        db.ks("set", &json!({"tokday":0,"budday":0}));
+        assert!(db.codex_background_pending().unwrap());
+        assert!(db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:new".into(), true)
+            .is_err());
+        assert!(db
+            .reserve_provider_usage(None, String::new(), "reviewer".into(), "codex:new".into(), true)
+            .is_ok());
+        db.finish_provider_usage(&receipt, [0; 4], None, true)
+            .unwrap();
+        assert!(!db.codex_background_pending().unwrap());
+        assert!(db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:new".into(), true)
+            .is_ok());
+    }
+
+    #[test]
     fn codex_background_slot_survives_reopen_and_preserves_foreground() {
         let root = std::env::temp_dir().join(format!(
             "apollo-codex-durable-slot-{}",
             hex::encode(rand::random::<[u8; 8]>()),
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
         let path = root.join("office.db");
         let first = Db::open(&path).unwrap();
         first.ks("set", &json!({"tokday":0,"budday":0}));
@@ -6759,10 +6818,22 @@ mod strict_db_tests {
             .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:c".into(), true)
             .is_err());
         let priority = db
-            .reserve_provider_usage(None, String::new(), "reviewer".into(), "codex:c".into(), true)
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "reviewer".into(),
+                "codex:c".into(),
+                true,
+            )
             .unwrap();
         let other = db
-            .reserve_provider_usage(None, String::new(), "hunter".into(), "cc:sonnet".into(), true)
+            .reserve_provider_usage(
+                None,
+                String::new(),
+                "hunter".into(),
+                "cc:sonnet".into(),
+                true,
+            )
             .unwrap();
         assert_eq!(priority.codex_background, Some(false));
         assert_eq!(other.codex_background, None);
@@ -6783,10 +6854,12 @@ mod strict_db_tests {
             .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:d".into(), true)
             .unwrap();
         db.finish_provider_usage(&next, [0; 4], None, true).unwrap();
-        db.finish_provider_usage(&priority, [0; 4], None, true).unwrap();
-        db.finish_provider_usage(&other, [0; 4], None, true).unwrap();
+        db.finish_provider_usage(&priority, [0; 4], None, true)
+            .unwrap();
+        db.finish_provider_usage(&other, [0; 4], None, true)
+            .unwrap();
         drop(db);
-        cleanup.cleanup().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -672,8 +672,15 @@ impl App {
         let Ok(settings) = self.codex_background_settings() else {
             return Some("policy_unavailable");
         };
-        let usage = self.codex_usage.lock().unwrap_or_else(|e| e.into_inner());
-        crate::codex_usage::background_reason(&usage, now(), &settings)
+        let reason = {
+            let usage = self.codex_usage.lock().unwrap_or_else(|e| e.into_inner());
+            crate::codex_usage::background_reason(&usage, now(), &settings)
+        };
+        reason.or_else(|| match self.db.codex_background_pending() {
+            Ok(true) => Some("durable_slot_occupied"),
+            Ok(false) => None,
+            Err(_) => Some("durable_slot_unavailable"),
+        })
     }
 
     fn codex_background_reason(&self, model: &str) -> Option<&'static str> {
@@ -686,6 +693,12 @@ impl App {
             }
             Some("policy_unavailable") => {
                 Some("Codex background quota policy unavailable; waiting for recovery")
+            }
+            Some("durable_slot_occupied") => {
+                Some("Codex durable background slot occupied; waiting for receipt reconciliation")
+            }
+            Some("durable_slot_unavailable") => {
+                Some("Codex durable background slot unavailable; waiting for database recovery")
             }
             _ => None,
         }
@@ -1157,6 +1170,34 @@ mod quota_reservation_tests {
             .unwrap()
             .is_some());
         assert!(!a.codex_background_occupied());
+    }
+
+    #[test]
+    fn durable_codex_slot_is_visible_to_admission_and_releases_after_settlement() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        a.db.ks("set", &json!({"tokday":0,"budday":0}));
+        let receipt = a.db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
+            .unwrap();
+        assert_eq!(
+            a.codex_background_policy_reason("codex:"),
+            Some("durable_slot_occupied")
+        );
+        assert!(a.reserve_codex_background("codex:", true).is_err());
+        assert!(!a.codex_background_occupied());
+        assert!(a.reserve_codex_background("codex:", false).unwrap().is_none());
+        assert!(a.reserve_codex_background("cc:sonnet", true).unwrap().is_none());
+        a.db.finish_provider_usage(&receipt, [0; 4], None, true).unwrap();
+        assert!(a.reserve_codex_background("codex:", true).unwrap().is_some());
+        a.db.run("alter table cost rename to unavailable_cost", crate::pa![]);
+        assert_eq!(
+            a.codex_background_policy_reason("codex:"),
+            Some("durable_slot_unavailable")
+        );
+        assert!(a.reserve_codex_background("codex:", true).is_err());
+        assert!(!a.codex_background_occupied());
+        a.db.run("alter table unavailable_cost rename to cost", crate::pa![]);
+        assert!(a.reserve_codex_background("codex:", true).unwrap().is_some());
     }
 
     #[test]
