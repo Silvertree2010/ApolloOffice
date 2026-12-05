@@ -17,6 +17,16 @@ struct Ui;
 fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // An empty live worker inventory cannot prove that an outstanding
+    // provider call has finished or that its usage has been reconciled.
+    let pending: bool = tx.query_row(
+        "select exists(select 1 from cost where state in ('reserved','uncertain'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.execute_batch(
         "delete from job_dependencies;
          delete from job_schedule;
@@ -3394,7 +3404,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if wipe_office_data(&a.db).is_err() {
                         return er(
                             StatusCode::CONFLICT,
-                            "data deletion failed; office remains paused",
+                            "data deletion blocked or failed; reconcile pending provider receipts before retrying; office remains paused",
                         );
                     }
                     a.host_ens.lock().unwrap().clear();
@@ -5149,6 +5159,10 @@ mod t {
         };
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert!(a.lv.lock().unwrap().w["fixer"].hold);
+        let receipt = a
+            .db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
+            .unwrap();
         let pause = api(
             &a,
             &Method::POST,
@@ -5161,6 +5175,16 @@ mod t {
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
         a.act.lock().unwrap().clear();
+        let before = a.db.try_all("select * from cost", pa![]).unwrap();
+        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(a.db.try_all("select * from cost", pa![]).unwrap(), before);
+        assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
+        assert!(a
+            .db
+            .reserve_provider_usage(None, String::new(), "guard".into(), "codex:".into(), true)
+            .is_err());
+        a.db.finish_provider_usage(&receipt, [0; 4], None, true)
+            .unwrap();
         assert_eq!(request().await.status(), StatusCode::OK);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 0);
         assert_eq!(a.db.kg("man"), json!(true));
@@ -5178,6 +5202,54 @@ mod t {
         assert_eq!(resume.await.status(), StatusCode::OK);
         assert!(!a.lv.lock().unwrap().o.man);
         assert!(!a.hold("fixer"));
+    }
+
+    #[tokio::test]
+    async fn wipe_preserves_uncertain_provider_usage_after_reopen() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-wipe-uncertain-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let database = root.join("office.db");
+        let db = crate::db::Db::open(&database).unwrap();
+        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.ks("set", &json!({"tokday":10,"budday":0}));
+        let receipt = db
+            .reserve_provider_usage(
+                None,
+                "o/r".into(),
+                "guard".into(),
+                "anthropic:fixture".into(),
+                false,
+            )
+            .unwrap();
+        db.finish_provider_usage(&receipt, [1, 0, 0, 0], None, false)
+            .unwrap();
+        let before = db.try_all("select * from cost", pa![]).unwrap();
+        db.ks("man", &json!(true));
+        drop(db);
+
+        let reopened = crate::db::Db::open(&database).unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(reopened, root.clone(), 1, "x".into()));
+        assert!(crate::upd::idle(&a));
+        assert_eq!(
+            api(
+                &a,
+                &Method::POST,
+                "/api/danger",
+                "",
+                json!({"op":"wipe","sure":"delete"}),
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(a.db.try_all("select * from cost", pa![]).unwrap(), before);
+        assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
+        assert_eq!(a.db.kg("set"), json!({"tokday":10,"budday":0}));
+        assert_eq!(a.db.kg("man"), json!(true));
+        drop(a);
+        cleanup.cleanup().unwrap();
     }
 
     #[test]
