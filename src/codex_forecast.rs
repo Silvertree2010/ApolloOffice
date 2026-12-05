@@ -151,8 +151,8 @@ fn update_history(
         .optional()?;
     let stored = match raw {
         Some(raw) => {
-            let value = crate::codex_usage::unique_json(&raw)
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let value =
+                crate::codex_usage::unique_json(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
             if !value.is_object()
                 || !value["reset_at"].as_i64().is_some_and(|at| at > 0)
                 || !value["samples"].is_array()
@@ -465,20 +465,29 @@ mod tests {
             "{}".to_string(),
             format!(r#"{{"reset_at":{reset_sec},"samples":[],"observed_at":"invalid"}}"#),
             format!(r#"{{"reset_at":{reset_sec},"samples":[],"observed_used":101}}"#),
-            format!(r#"{{"reset_at":{reset_sec},"samples":[],"samples":[[{},40]]}}"#, NOW),
-            format!(r#"{{"reset_at":{reset_sec},"samples":[],"observed_at":{},"observed_at":{}}}"#, NOW + 2 * H, NOW),
+            format!(
+                r#"{{"reset_at":{reset_sec},"samples":[],"samples":[[{},40]]}}"#,
+                NOW
+            ),
+            format!(
+                r#"{{"reset_at":{reset_sec},"samples":[],"observed_at":{},"observed_at":{}}}"#,
+                NOW + 2 * H,
+                NOW
+            ),
         ] {
-            db.run("update kv set v=? where k=?", crate::pa![raw.clone(), KEY.to_string()]);
+            db.run(
+                "update kv set v=? where k=?",
+                crate::pa![raw.clone(), KEY.to_string()],
+            );
             let mut next = state(NOW + H, 50.0, reset);
             update(&db, &mut next);
             assert_eq!(next["weekly_forecast"]["status"], "unavailable");
             assert!(next["weekly_forecast"]["projected_exhaust_at"].is_null());
-            let retained: String = db
-                .0
-                .lock()
-                .unwrap()
-                .query_row("select v from kv where k=?", [KEY], |row| row.get(0))
-                .unwrap();
+            let retained: String =
+                db.0.lock()
+                    .unwrap()
+                    .query_row("select v from kv where k=?", [KEY], |row| row.get(0))
+                    .unwrap();
             assert_eq!(retained, raw);
         }
         db.try_ks(KEY, &saved).unwrap();
