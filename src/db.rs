@@ -4229,7 +4229,8 @@ impl Db {
         Ok(Some(id))
     }
 
-    // Column order deliberately mirrors the jobs table.
+    // Test fixture insert; production callers use typed transactional operations.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "Typed insert mirrors the existing jobs schema"

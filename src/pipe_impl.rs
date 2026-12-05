@@ -6927,18 +6927,24 @@ fn deferred_delay(j:&mut Job,initial_submit:bool,was_resume:bool,was_prep:bool)-
     (30_000 * (1_i64 << (n-1))).min(300_000)
 }
 
-fn checkout_target(a:&Ax,host:&str)->String {
-    if let Some(target)=docker_cache_target(a,host) {return target;}
-    ho(a,host).map(|h|format!("raw:{}",h.ssh.trim())).unwrap_or_else(||format!("unknown:{host}"))
+fn checkout_target_for(configured: &crate::sh::Ho) -> String {
+    docker_cache_target_for(configured)
+        .unwrap_or_else(|| format!("raw:{}", configured.ssh.trim()))
+}
+
+fn checkout_target(a:&Ax,host:&str)->rusqlite::Result<String> {
+    let configured = crate::sh::try_ho(a, host)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok(checkout_target_for(&configured))
 }
 
 fn deferred_checkout_available(a:&Ax,repo:&str,host:&str,id:i64)->bool {
-    let target=checkout_target(a,host);
+    let Ok(target) = checkout_target(a, host) else { return false; };
     let rows=a.db.try_all("select id,json_extract(d,'$.h') host from jobs
         where repo=? and id<>? and st in ('ready','submit')
         and json_extract(d,'$.deferred_checkpoint') in ('verified','prep','submit')",
         pa![repo.to_string(),id]);
-    rows.is_ok_and(|rows|rows.iter().all(|r|r["host"].as_str().is_some_and(|h|checkout_target(a,h)!=target)))
+    // Missing or malformed host configuration cannot prove distinct checkouts.
+    rows.is_ok_and(|rows|rows.iter().all(|r|r["host"].as_str().is_some_and(|h|checkout_target(a,h).is_ok_and(|other| other!=target))))
 }
 
 // Existing maximum of five attempts; persist a bounded cooldown between them.
@@ -7522,8 +7528,8 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
         return false;
     }
     let claim = format!("{repo} {host}");
-    let target=checkout_target(a,host);
-    if active.iter().any(|entry|entry.split_once(' ').is_some_and(|(r,h)|r==repo && checkout_target(a,h)==target)) || locked.contains(&id) {
+    let target=checkout_target_for(&host_config);
+    if active.iter().any(|entry|entry.split_once(' ').is_none_or(|(r,h)|r==repo && !checkout_target(a,h).is_ok_and(|other|other!=target))) || locked.contains(&id) {
         return false;
     }
     // Hunter and Fixer share a repository checkout, even across hosts.
