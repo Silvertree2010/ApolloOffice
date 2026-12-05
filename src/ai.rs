@@ -468,15 +468,44 @@ fn owner_admission(a: &Ax, job: Option<i64>, repo: Option<&str>) -> R<()> {
     Ok(())
 }
 
+// A missing or malformed job cannot prove that a new Codex call is
+// foreground work. Read the actual payload instead of Job::of defaults.
+fn codex_low_priority(a: &Ax, o: &Ask) -> R<bool> {
+    if crate::prov::parse(&o.md).0 != "codex" {
+        return Ok(false);
+    }
+    if o.w == "hunter" {
+        return Ok(true);
+    }
+    if !matches!(o.w, "fixer" | "repro") {
+        return Ok(false);
+    }
+    let Some(id) = o.job else {
+        return Ok(false);
+    };
+    let unavailable = || X::Defer("Codex work classification unavailable".into());
+    let raw: String = a
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .query_row("select d from jobs where id=?", [id], |row| row.get(0))
+        .map_err(|_| unavailable())?;
+    let payload: Value = serde_json::from_str(&raw).map_err(|_| unavailable())?;
+    let data = payload.as_object().ok_or_else(unavailable)?;
+    match data.get("opt") {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(unavailable),
+    }
+}
+
 pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     owner_admission(a, o.job, o.repo.as_deref())?;
     crate::routing::validate(a, &o.md)?;
     if let Some(reason) = a.provider_limit(&o.md) {
         return Err(X::Lim(reason));
     }
-    let low_priority = o.w == "hunter"
-        || (matches!(o.w, "fixer" | "repro")
-            && o.job.and_then(|id| a.db.jg(id)).is_some_and(|j| j.opt()));
+    let low_priority = codex_low_priority(a, &o)?;
     let _codex_background = a.reserve_codex_background(&o.md, low_priority)?;
     if crate::routing::enabled(a) && crate::routing::is_free(&o.md) {
         o.t = o.t.min(240);
@@ -1517,6 +1546,39 @@ mod t {
             Ok(Err(X::Defer(reason))) if reason == "provider job context unavailable"
         ));
         assert_eq!(a.db.kg(key), cooldown);
+    }
+
+    #[test]
+    fn codex_work_classification_rejects_unreadable_or_ambiguous_jobs() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let id = a.db.jnew(
+            "o/r", 0, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+        );
+        let mut request = Ask::new("fixer", "codex:".into(), "fixture".into(), "go".into());
+        request.job = Some(id);
+        assert!(!codex_low_priority(&a, &request).unwrap());
+        a.db.jset(id, &[("d", json!({"opt":true}))]);
+        assert!(codex_low_priority(&a, &request).unwrap());
+        for raw in ["{", "null", "[]", "{\"opt\":\"true\"}", "{\"opt\":null}"] {
+            a.db.run("update jobs set d=? where id=?", crate::pa![raw.to_string(), id]);
+            assert!(matches!(codex_low_priority(&a, &request), Err(X::Defer(_))));
+            assert!(!a.codex_background_occupied());
+        }
+        a.db.jset(id, &[("d", json!({"opt":false}))]);
+        assert!(!codex_low_priority(&a, &request).unwrap());
+        request.job = Some(id + 100);
+        assert!(matches!(codex_low_priority(&a, &request), Err(X::Defer(_))));
+        request.job = Some(id);
+        a.db.run("alter table jobs rename to unavailable_jobs", crate::pa![]);
+        assert!(matches!(codex_low_priority(&a, &request), Err(X::Defer(_))));
+        a.db.run("alter table unavailable_jobs rename to jobs", crate::pa![]);
+        assert!(!codex_low_priority(&a, &request).unwrap());
+        assert_eq!(a.db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
     }
 
     #[cfg(unix)]
