@@ -5,7 +5,7 @@ use crate::pa;
 use crate::sh::{gh, ghj, hb, hbid, ho, hosts, hx, hxl, q, Out};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const RND: u64 = 2;
 const CIT: u64 = 150 * 60;
@@ -7115,6 +7115,280 @@ fn record_ci_admission(
     .unwrap_or(Ok(false))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct LockedJob {
+    id: i64,
+    repo: String,
+    kind: String,
+}
+
+fn locked_job_snapshot(
+    db: &crate::db::Db,
+    locked: &HashSet<i64>,
+) -> rusqlite::Result<Vec<LockedJob>> {
+    if locked.is_empty() {
+        return Ok(Vec::new());
+    }
+    if locked.iter().any(|id| *id <= 0) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let ids = serde_json::to_string(&locked.iter().copied().collect::<Vec<_>>())
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let rows = db.try_all(
+        "select id,repo,kind from jobs where id in (select value from json_each(?)) order by id",
+        pa![ids],
+    )?;
+    let mut observed = HashSet::with_capacity(locked.len());
+    let mut snapshot = Vec::with_capacity(locked.len());
+    for row in rows {
+        let id = row["id"]
+            .as_i64()
+            .filter(|id| locked.contains(id))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if !observed.insert(id) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let repo = row["repo"]
+            .as_str()
+            .filter(|repo| !repo.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let kind = row["kind"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+        if !matches!(kind, "fix" | "review" | "rebase" | "mergecheck" | "hunt") {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        snapshot.push(LockedJob {
+            id,
+            repo: repo.to_owned(),
+            kind: kind.to_owned(),
+        });
+    }
+    if observed.len() != locked.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(snapshot)
+}
+
+fn permits_locked_job_admission(
+    db: &crate::db::Db,
+    locked: &HashSet<i64>,
+    repo: &str,
+    is_hunt: bool,
+    active_repo: bool,
+    hunter_limit: i64,
+) -> rusqlite::Result<bool> {
+    if !is_hunt && !active_repo {
+        return Ok(true);
+    }
+    let snapshot = locked_job_snapshot(db, locked)?;
+    let active_hunts = snapshot.iter().filter(|job| job.kind == "hunt").count() as i64;
+    if is_hunt && active_hunts >= hunter_limit {
+        return Ok(false);
+    }
+    if active_repo
+        && (is_hunt
+            || snapshot
+                .iter()
+                .any(|job| job.repo == repo && job.kind == "hunt"))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod locked_job_admission_tests {
+    use super::{
+        admit, locked_job_snapshot, permits_locked_job_admission, LockedJob,
+    };
+    use crate::db::Db;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    fn new_job(db: &Db, repo: &str, kind: &str) -> i64 {
+        db.jnew(repo, 0, kind, "fixture", "", "hunt", "", serde_json::json!({}), None, 0.0)
+    }
+
+    fn new_hunt_admission() -> (Arc<crate::app::App>, i64) {
+        let db = Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1)",
+            crate::pa![],
+        );
+        db.run(
+            "insert into rp(full,ci,on_,hunt,maxo,maxd) values('o/r','true',1,1,0,0)",
+            crate::pa![],
+        );
+        let app = Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        app.db.ks("set", &serde_json::json!({"hunters":2}));
+        let candidate = app.db.jnew(
+            "o/r",
+            0,
+            "hunt",
+            "fixture",
+            "",
+            "ready",
+            "",
+            serde_json::json!({}),
+            None,
+            0.0,
+        );
+        (app, candidate)
+    }
+
+    #[test]
+    fn hunter_and_shared_checkout_limits_use_a_complete_locked_snapshot() {
+        let db = Db::mem();
+        let hunt_id = new_job(&db, "o/r", "hunt");
+        let fix_id = new_job(&db, "o/other", "fix");
+        let locked = [hunt_id, fix_id].into_iter().collect::<HashSet<_>>();
+
+        let mut snapshot = locked_job_snapshot(&db, &locked).unwrap();
+        snapshot.sort_by_key(|job| job.id);
+        assert_eq!(
+            snapshot,
+            vec![
+                LockedJob {
+                    id: hunt_id,
+                    repo: "o/r".into(),
+                    kind: "hunt".into(),
+                },
+                LockedJob {
+                    id: fix_id,
+                    repo: "o/other".into(),
+                    kind: "fix".into(),
+                },
+            ]
+        );
+        assert!(!permits_locked_job_admission(
+            &db, &locked, "o/r", true, false, 1
+        )
+        .unwrap());
+        assert!(!permits_locked_job_admission(
+            &db, &locked, "o/r", false, true, 5
+        )
+        .unwrap());
+        assert!(permits_locked_job_admission(
+            &db,
+            &locked,
+            "o/other",
+            false,
+            true,
+            5
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn locked_snapshot_rejects_missing_and_unknown_jobs() {
+        let db = Db::mem();
+        let missing = [42].into_iter().collect::<HashSet<_>>();
+        assert!(locked_job_snapshot(&db, &missing).is_err());
+
+        let unknown_id = new_job(&db, "o/r", "unknown");
+        let unknown = [unknown_id].into_iter().collect::<HashSet<_>>();
+        assert!(locked_job_snapshot(&db, &unknown).is_err());
+    }
+
+    #[test]
+    fn database_read_errors_block_locked_admission() {
+        let db = Db::mem();
+        let id = new_job(&db, "o/r", "hunt");
+        db.run("drop table jobs", crate::pa![]);
+        let locked = [id].into_iter().collect::<HashSet<_>>();
+
+        assert!(db.jg(id).is_none());
+        assert!(locked_job_snapshot(&db, &locked).is_err());
+        assert!(permits_locked_job_admission(&db, &locked, "o/r", true, false, 2).is_err());
+    }
+
+    #[test]
+    fn production_admission_rejects_an_incomplete_locked_inventory_without_reserving() {
+        let (control, control_candidate) = new_hunt_admission();
+        assert!(admit(&control, "o/r", "local", control_candidate));
+
+        for invalid in ["missing", "unknown"] {
+            let (app, candidate) = new_hunt_admission();
+            let locked_id = if invalid == "missing" {
+                42
+            } else {
+                new_job(&app.db, "o/other", "unknown")
+            };
+            app.lk.lock().unwrap().insert(locked_id);
+
+            assert!(!admit(&app, "o/r", "local", candidate), "{invalid}");
+            assert_eq!(
+                app.db.try_n(
+                    "select count(*) from job_schedule where job=?",
+                    crate::pa![candidate]
+                ),
+                Ok(0),
+                "{invalid}"
+            );
+            assert!(app.act.lock().unwrap().is_empty(), "{invalid}");
+            let locked = app.lk.lock().unwrap();
+            assert_eq!(locked.len(), 1, "{invalid}");
+            assert!(locked.contains(&locked_id), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn production_admission_blocks_a_shared_checkout_owned_by_a_locked_hunter() {
+        let db = Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1),('other','fixture-other',2,0,1)",
+            crate::pa![],
+        );
+        db.run(
+            "insert into rp(full,ci,on_,hunt,maxo,maxd) values('o/r','true',1,1,0,0)",
+            crate::pa![],
+        );
+        let hunter = new_job(&db, "o/r", "hunt");
+        let candidate = db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            serde_json::json!({}),
+            None,
+            0.0,
+        );
+        let app = Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        app.act.lock().unwrap().insert("o/r other".into());
+        app.lk.lock().unwrap().insert(hunter);
+
+        assert!(!admit(&app, "o/r", "local", candidate));
+        assert_eq!(
+            app.db.try_n(
+                "select count(*) from job_schedule where job=?",
+                crate::pa![candidate]
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            app.act.lock().unwrap().iter().cloned().collect::<Vec<_>>(),
+            vec!["o/r other"]
+        );
+        let locked = app.lk.lock().unwrap();
+        assert_eq!(locked.len(), 1);
+        assert!(locked.contains(&hunter));
+        assert!(!locked.contains(&candidate));
+    }
+}
+
 // Atomically reserve work against updates, cache maintenance and other lanes.
 pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     let _transition = a.update_transition.lock().unwrap();
@@ -7190,26 +7464,25 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     if active.iter().any(|entry|entry.split_once(' ').is_some_and(|(r,h)|r==repo && checkout_target(a,h)==target)) || locked.contains(&id) {
         return false;
     }
-    if is_hunt
-        && locked
-            .iter()
-            .filter(|other_id| a.db.jg(**other_id).is_some_and(|job| job.kind == "hunt"))
-            .count() as i64
-            >= hunter_limit
-    {
-        return false;
-    }
     // Hunter and Fixer share a repository checkout, even across hosts.
     let active_repo = active
         .iter()
         .any(|entry| entry.split_once(' ').is_some_and(|(r, _)| r == repo));
-    if active_repo
-        && (is_hunt
-            || locked.iter().any(|other_id| {
-                a.db.jg(*other_id)
-                    .is_some_and(|job| job.repo == repo && job.kind == "hunt")
-            }))
-    {
+    let permitted = match permits_locked_job_admission(
+        &a.db,
+        &locked,
+        repo,
+        is_hunt,
+        active_repo,
+        hunter_limit,
+    ) {
+        Ok(permitted) => permitted,
+        Err(error) => {
+            eprintln!("scheduler locked-job inventory unavailable: {error}");
+            return false;
+        }
+    };
+    if !permitted {
         return false;
     }
     // Do not trust the earlier async pick decision. Persist admission and
