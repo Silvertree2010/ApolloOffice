@@ -6752,7 +6752,10 @@ mod strict_db_tests {
             db.reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
         };
         for raw in ["true", "null", "1", "{"] {
-            db.run("insert into kv(k,v) values('man',?) on conflict(k) do update set v=excluded.v", pa![raw.to_string()]);
+            db.run(
+                "insert into kv(k,v) values('man',?) on conflict(k) do update set v=excluded.v",
+                pa![raw.to_string()],
+            );
             assert!(reserve().is_err());
             assert_eq!(db.try_n("select count(*) from cost", pa![]).unwrap(), 0);
         }
