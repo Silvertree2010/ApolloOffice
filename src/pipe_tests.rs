@@ -2266,6 +2266,44 @@ mod t {
     }
 
     #[test]
+    fn unknown_checkout_identity_blocks_admission_until_restored() {
+        let db=crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1),('other','remote',2,0,1)",pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,0,0),('o/s','true',1,0,0)",pa![]);
+        let pending=db.jnew("o/r",1,"fix","waiting","","ready","",json!({"h":"other","rs":true,"deferred_checkpoint":"verified"}),None,0.0);
+        let candidate=db.jnew("o/r",2,"fix","candidate","","ready","",json!({}),None,0.0);
+        let independent=db.jnew("o/s",1,"fix","independent","","ready","",json!({}),None,0.0);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        assert!(deferred_checkout_available(&a,"o/r","local",candidate));
+        a.db.run("update hs set ln='invalid' where id='other'",pa![]);
+        assert!(!admit(&a,"o/r","local",candidate));
+        a.db.run("delete from hs where id='other'",pa![]);
+        assert!(!admit(&a,"o/r","local",candidate));
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert!(a.act.lock().unwrap().is_empty());
+        assert_eq!(a.db.n("select count(*) from job_schedule where job=? and admitted_at>0",pa![candidate]),0);
+        assert!(admit(&a,"o/s","local",independent));
+        a.lk.lock().unwrap().remove(&independent);
+        a.act.lock().unwrap().remove("o/s local");
+
+        // Active reservations with an unknown checkout must also block.
+        a.db.jset(pending,&[("st",json!("fix"))]);
+        a.act.lock().unwrap().insert("o/r other".into());
+        a.lk.lock().unwrap().insert(pending);
+        assert!(!admit(&a,"o/r","local",candidate));
+        assert!(a.lk.lock().unwrap().contains(&pending));
+        assert!(!a.lk.lock().unwrap().contains(&candidate));
+        assert_eq!(a.db.n("select count(*) from job_schedule where job=? and admitted_at>0",pa![candidate]),0);
+
+        // Recovering a distinct checkout restores admission, without
+        // terminating the already active work or changing its receipt.
+        a.db.run("insert into hs(id,ssh,ln,dk,on_) values('other','remote',2,0,1)",pa![]);
+        assert!(admit(&a,"o/r","local",candidate));
+        assert!(a.lk.lock().unwrap().contains(&pending));
+        assert!(a.lk.lock().unwrap().contains(&candidate));
+    }
+
+    #[test]
     fn recovered_fix_in_ask_mode_needs_owner_approval() {
         let db=crate::db::Db::mem();
         db.run("insert into rp(full,mode) values('o/r','ask')",pa![]);
