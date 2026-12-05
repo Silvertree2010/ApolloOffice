@@ -635,11 +635,13 @@ impl App {
     pub(crate) fn codex_background_settings(&self) -> rusqlite::Result<Value> {
         let settings = self.db.try_kg("set")?.unwrap_or_else(|| json!({}));
         if !settings.is_object()
-            || settings.get("codex_hunt_reserve_percent").is_some_and(|value| {
-                !value
-                    .as_f64()
-                    .is_some_and(|n| n.is_finite() && (0.0..=100.0).contains(&n))
-            })
+            || settings
+                .get("codex_hunt_reserve_percent")
+                .is_some_and(|value| {
+                    !value
+                        .as_f64()
+                        .is_some_and(|n| n.is_finite() && (0.0..=100.0).contains(&n))
+                })
             || settings
                 .get("codex_forecast_deferral")
                 .is_some_and(|value| !value.is_boolean())
@@ -1046,9 +1048,16 @@ mod quota_reservation_tests {
             "five_hour":{"remaining":60,"resets_at":t/1000+3600}
         });
         // Legacy absence permits the usual default, not an invented reserve.
-        assert!(a.reserve_codex_background("codex:", true).unwrap().is_some());
-        a.db.try_ks("set", &json!({"codex_hunt_reserve_percent":80})).unwrap();
-        assert_eq!(a.codex_background_policy_reason("codex:"), Some("measured_reserve"));
+        assert!(a
+            .reserve_codex_background("codex:", true)
+            .unwrap()
+            .is_some());
+        a.db.try_ks("set", &json!({"codex_hunt_reserve_percent":80}))
+            .unwrap();
+        assert_eq!(
+            a.codex_background_policy_reason("codex:"),
+            Some("measured_reserve")
+        );
         for malformed in [
             json!(null),
             json!([]),
@@ -1058,23 +1067,39 @@ mod quota_reservation_tests {
             json!({"codex_forecast_deferral":"true"}),
         ] {
             a.db.try_ks("set", &malformed).unwrap();
-            assert_eq!(a.codex_background_policy_reason("codex:"), Some("policy_unavailable"));
+            assert_eq!(
+                a.codex_background_policy_reason("codex:"),
+                Some("policy_unavailable")
+            );
             assert!(a.reserve_codex_background("codex:", true).is_err());
             assert!(!a.codex_background_occupied());
-            assert!(a.reserve_codex_background("codex:", false).unwrap().is_none());
-            assert!(a.reserve_codex_background("cc:sonnet", true).unwrap().is_none());
+            assert!(a
+                .reserve_codex_background("codex:", false)
+                .unwrap()
+                .is_none());
+            assert!(a
+                .reserve_codex_background("cc:sonnet", true)
+                .unwrap()
+                .is_none());
         }
         a.db.run("update kv set v='{' where k='set'", crate::pa![]);
         assert!(a.reserve_codex_background("codex:", true).is_err());
         assert!(!a.codex_background_occupied());
         a.db.run("alter table kv rename to unavailable_kv", crate::pa![]);
-        assert_eq!(a.codex_background_policy_reason("codex:"), Some("policy_unavailable"));
+        assert_eq!(
+            a.codex_background_policy_reason("codex:"),
+            Some("policy_unavailable")
+        );
         assert!(a.reserve_codex_background("codex:", true).is_err());
         assert!(!a.codex_background_occupied());
         a.db.run("alter table unavailable_kv rename to kv", crate::pa![]);
         a.db.run("delete from kv where k='set'", crate::pa![]);
-        a.db.try_ks("set", &json!({"codex_hunt_reserve_percent":10})).unwrap();
-        assert!(a.reserve_codex_background("codex:", true).unwrap().is_some());
+        a.db.try_ks("set", &json!({"codex_hunt_reserve_percent":10}))
+            .unwrap();
+        assert!(a
+            .reserve_codex_background("codex:", true)
+            .unwrap()
+            .is_some());
         assert!(!a.codex_background_occupied());
     }
 
