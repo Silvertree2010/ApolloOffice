@@ -3419,6 +3419,42 @@ mod t {
         assert!(admit(&a, "o/r", "local", fix));
     }
 
+    #[tokio::test]
+    async fn hunter_phase_requires_durable_authorized_transition_before_external_work() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)", pa![]);
+        let id = db.jnew("o/r",0,"hunt","fixture","","ready","",json!({}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut job = a.db.jg(id).unwrap();
+        for trigger in [
+            "create trigger corrupt_phase before update of st on jobs when new.st='hunt' begin select raise(ignore); end",
+            "create trigger corrupt_phase after update of st on jobs when new.st='hunt' begin update jobs set d='{}' where id=new.id; update jobs set st='drop' where id=new.id; end",
+            "create trigger corrupt_phase after update of st on jobs when new.st='hunt' begin update rp set hunt=0 where full=new.repo; end",
+            "create trigger corrupt_phase after update of st on jobs when new.st='hunt' begin insert or replace into kv(k,v) values('kill:'||new.id,'true'); end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(matches!(hunt(&a,&mut job).await,Err(X::Defer(_))));
+            assert_eq!(job.st,"ready");
+            assert_eq!(a.db.jg(id).unwrap().st,"ready");
+            assert_eq!(a.db.try_n("select hunt from rp where full='o/r'",pa![]).unwrap(),1);
+            assert!(!cancellation_requested(&a.db,id).unwrap());
+            a.db.0.lock().unwrap().execute_batch("drop trigger corrupt_phase").unwrap();
+        }
+        a.db.run("update rp set hunt=0 where full='o/r'",pa![]);
+        assert!(matches!(hunt(&a,&mut job).await,Err(X::Drop(_))));
+        a.db.run("update rp set hunt=1 where full='o/r'",pa![]);
+        a.db.jset(id,&[("d",json!({"changed":true}))]);
+        assert!(hunter_phase_admit_tx(&a,&mut job).is_err());
+        job=a.db.jg(id).unwrap();
+        assert!(hunter_phase_admit_tx(&a,&mut job).unwrap());
+        assert_eq!(job.st,"hunt");
+        assert_eq!(a.db.jg(id).unwrap().st,"hunt");
+        assert!(hunter_phase_admit_tx(&a,&mut job).unwrap());
+        a.db.jset(id,&[("st",json!("done"))]);
+        assert!(hunter_phase_admit_tx(&a,&mut job).is_err());
+        assert_eq!(a.db.jg(id).unwrap().st,"done");
+    }
+
     #[test]
     fn hunter_creation_requires_durable_unique_job_and_current_policy() {
         let db = crate::db::Db::mem();
