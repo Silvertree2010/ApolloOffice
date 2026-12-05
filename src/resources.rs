@@ -30,13 +30,15 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
     if !telemetry_fresh(telemetry, at) {
         return (nominal.min(1), "telemetry_unavailable");
     }
-    let total = telemetry["mem"][0]
-        .as_f64()
-        .filter(|v| v.is_finite() && *v > 0.0);
-    let free = telemetry["mem"][1]
-        .as_f64()
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    let memory = total.zip(free).filter(|(t, f)| f <= t);
+    let memory = telemetry["mem"].as_array().and_then(|values| {
+        if values.len() != 2 {
+            return None;
+        }
+        let total = values[0].as_f64()?;
+        let free = values[1].as_f64()?;
+        (total.is_finite() && free.is_finite() && total > 0.0 && free >= 0.0 && free <= total)
+            .then_some((total, free))
+    });
     let temp = telemetry["temp"]
         .as_f64()
         .filter(|v| (0.0..=130.0).contains(v));
@@ -74,6 +76,13 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
     }
     if memory.is_none() || cpu.is_none() || load.is_none() {
         return (nominal.min(1), "telemetry_incomplete");
+    }
+    // Optional sensors may be absent on supported hosts. An explicitly
+    // malformed observation is different: do not infer full headroom from it.
+    if (!telemetry["disk"].is_null() && disk.is_none())
+        || (!telemetry["temp"].is_null() && temp.is_none())
+    {
+        return (nominal.min(1), "telemetry_invalid");
     }
     // Balanced leaves headroom for interactive work before hard pressure.
     // Performance may use the configured ceiling until the shared hard limits.
@@ -240,6 +249,35 @@ mod tests {
         assert!(!crate::pipe::admit(&a, "o/c", "local", third));
         assert_eq!(a.act.lock().unwrap().len(), 2);
 
+        // Malformed or pressured samples cannot increase admitted work.
+        let running = a.act.lock().unwrap().clone();
+        let locked = a.lk.lock().unwrap().clone();
+        for (field, value, reason) in [
+            ("mem", json!([16000, 8000, 0]), "telemetry_incomplete"),
+            ("mem", json!([16000, 100]), "critical_pressure"),
+            ("load", json!(12), "cpu_load"),
+            ("disk", json!([100, 0]), "disk_critical"),
+            ("disk", json!([100, -1]), "telemetry_invalid"),
+            ("temp", json!(131), "telemetry_invalid"),
+        ] {
+            let mut sample =
+                json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60});
+            sample[field] = value;
+            a.lv.lock().unwrap().hst.insert("local".into(), sample);
+            assert!(!crate::pipe::admit(&a, "o/c", "local", third), "{field}");
+            assert_eq!(*a.act.lock().unwrap(), running);
+            assert_eq!(*a.lk.lock().unwrap(), locked);
+            assert_eq!(a.db.jg(third).unwrap().st, "ready");
+            assert_eq!(
+                a.db.n(
+                    "select count(*) from job_schedule where job=? and admitted_at>0",
+                    crate::pa![third]
+                ),
+                0
+            );
+            assert_eq!(status(&a)["hosts"][0]["reason"], reason);
+        }
+
         // Recovery uses the same scheduler admission path, without restart.
         a.lv.lock().unwrap().hst.insert(
             "local".into(),
@@ -330,8 +368,9 @@ mod tests {
             capacity("performance", 4, &hw, at - 1),
             (1, "telemetry_unavailable")
         );
+        hw["disk"] = Value::Null;
+        assert_eq!(capacity("performance", 4, &hw, at), (4, "profile"));
         for invalid in [
-            Value::Null,
             json!([100]),
             json!([100, 0, 0]),
             json!([0, 0]),
@@ -340,7 +379,10 @@ mod tests {
             json!([100, "0"]),
         ] {
             hw["disk"] = invalid;
-            assert_eq!(capacity("performance", 4, &hw, at), (4, "profile"));
+            assert_eq!(
+                capacity("performance", 4, &hw, at),
+                (1, "telemetry_invalid")
+            );
         }
         hw["disk"] = json!([100, 0]);
         hw["mem"][1] = json!(100);
