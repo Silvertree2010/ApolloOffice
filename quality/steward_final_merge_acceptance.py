@@ -419,7 +419,8 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
              common_cause_group=False,
              new_pr_during_revalidation=False, plan_branch_unavailable=False,
              plan_branch_malformed=False, tracked_rebase_route=False,
-             plan_identity_drift=None, drop_recovery_case=None):
+             plan_identity_drift=None, drop_recovery_case=None,
+             cause_heading_alias=False, cause_plan_only=False):
     with acceptance_directory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -475,8 +476,9 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 "files": [{"path": "src/peer.rs"}],
             }
             if common_cause_group:
+                cause_heading = "Root Cause" if cause_heading_alias else "Cause"
                 peer_detail["body"] = (
-                    "Closes #10002\n\n## Cause\n"
+                    f"Closes #10002\n\n## {cause_heading}\n"
                     "A MISSING workspace scope lets another tenant write\ncredentials.\n\n"
                     "## Fix\nReject writes outside the workspace."
                 )
@@ -530,6 +532,11 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             fixture["drop_recovery_case"] = drop_recovery_case
             rest.update(title="Unrelated fixture PR", body="")
             fixture["reject_mutations"] = True
+        if cause_plan_only:
+            if not common_cause_group or not cause_heading_alias:
+                raise AssertionError("cause plan-only acceptance requires the Root Cause alias")
+            fixture["reject_mutations"] = True
+            block_provider_dispatch(root, env)
         if (plan_identity_drift or fixture.get("stale_common_cause_base")
                 or stale_plan_base or drift_during_revalidation
                 or plan_branch_late_drift or plan_branch_final_unavailable
@@ -559,7 +566,11 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             holds["watcher"] = False
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(holds),))
             db.execute("update hs set on_=0")
-            db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
+            db.execute(
+                "insert into rp(full,on_,hunt,iss,auto_merge,local_merge) "
+                "values('o/r',1,0,0,?,0)",
+                (int(not cause_plan_only),),
+            )
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
             if tracked_rebase_route:
                 tracked_snapshot = {
@@ -717,6 +728,76 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "F10: stable complete PR inventory allowed automatic drop recovery",
                     flush=True,
                 )
+            return
+
+        if cause_plan_only:
+            stage = "cause-alias-plan-only"
+            (root / "stage").write_text(stage)
+
+            def cause_group_revalidated():
+                report = read_value(root, "steward:o/r") or {}
+                groups = report.get("change_plan", {}).get("suggested_groups", [])
+                return (
+                    len(groups) == 1
+                    and groups[0].get("pull_requests") == [1, 2]
+                    and groups[0].get("semantic_common_cause")
+                    == "cause_statement_match_candidate"
+                    and groups[0].get("execution_revalidation", {}).get("status")
+                    == "verified"
+                    and report.get("summary", {}).get("plan_blocked_prs") == 0
+                    and len(list(root.glob(f"{stage}-parallel-inventory-*"))) >= 4
+                    and len(list(root.glob(f"{stage}-branch-*"))) >= 2
+                )
+
+            with running(binary, root, env) as process:
+                wait_for(root, process, cause_group_revalidated,
+                         "read-only common-cause alias plan")
+                report = read_value(root, "steward:o/r")
+                group = report["change_plan"]["suggested_groups"][0]
+                identities = group["observed_identities"]
+                evidence = group["common_cause_evidence"]
+                assert group["suggestion"] == "review_together"
+                assert len(evidence) == 1
+                assert evidence[0]["pull_requests"] == [1, 2]
+                assert evidence[0]["method"] == "normalized_markdown_cause_section_match"
+                assert evidence[0]["fingerprint"].startswith("sha256:")
+                assert (
+                    group["evidence"][0]["matching_cause_statement_sha256"]
+                    == evidence[0]["fingerprint"]
+                )
+                assert group["common_base_snapshot"] == {"branch": "main", "sha": BASE}
+                assert group["execution_revalidation"]["checked_identities"] == identities
+                assert group["issues_auto_closed"] is False
+                assert group["execution_authorized"] is False
+                assert report["read_only"] is True and report["merge_enabled"] is False
+                assert report["summary"]["suggested_groups"] == 1
+                assert report["summary"]["parallel_candidates"] == 0
+                assert (
+                    "A missing workspace scope lets another tenant write credentials."
+                    not in json.dumps(report)
+                )
+                assert_no_provider_dispatch(root, stage, {"cause_heading_alias": "Root Cause"}, env)
+                assert not list(root.glob(f"{stage}-mutation-*"))
+                assert not list(root.glob(f"{stage}-unexpected-mutation-*"))
+                assert not list(root.glob(f"{stage}-tracked-rebase-route-detail-*"))
+                assert not (root / "merged").exists()
+                assert read_value(root, "steward:merge_attempt:o/r#1") is None
+                assert read_value(root, "steward:merged:o/r#1") is None
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                    assert db.execute(
+                        "select st from prs where repo='o/r' and num=1"
+                    ).fetchone() == ("open",)
+                    assert db.execute(
+                        "select count(*) from cost where state in ('reserved','uncertain')"
+                    ).fetchone() == (0,)
+                    assert db.execute(
+                        "select count(*) from tok where tin<>0 or tout<>0"
+                    ).fetchone() == (0,)
+            print(
+                "F10: explicit Root Cause alias produced a verified read-only group; no issue closure, job, provider dispatch or mutation",
+                flush=True,
+            )
             return
 
         if plan_identity_drift:
@@ -1264,6 +1345,8 @@ if __name__ == "__main__":
             pool.submit(scenario, binary, negative_group="local"),
             pool.submit(scenario, binary, parallel_candidate=True),
             pool.submit(scenario, binary, common_cause_group=True),
+            pool.submit(scenario, binary, common_cause_group=True,
+                        cause_heading_alias=True, cause_plan_only=True),
             pool.submit(scenario, binary, parallel_candidate=True, stale_plan_base=True),
             pool.submit(scenario, binary, parallel_candidate=True,
                         plan_branch_late_drift=True),

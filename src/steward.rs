@@ -413,6 +413,14 @@ fn common_base(prs: &[Value], members: &[usize]) -> Option<Value> {
         .then(|| json!({"branch":branch,"sha":sha}))
 }
 
+const CAUSE_SECTION_HEADINGS: [&str; 3] = ["Cause", "Root Cause", "Underlying Cause"];
+
+fn is_cause_section_heading(heading: &str) -> bool {
+    CAUSE_SECTION_HEADINGS
+        .iter()
+        .any(|candidate| heading.eq_ignore_ascii_case(candidate))
+}
+
 fn cause_statement_fingerprint(pr: &Value) -> Option<String> {
     if pr["isDraft"] != false || pr["reviewDecision"] != "APPROVED" || check_state(pr) != "aprovado"
     {
@@ -451,7 +459,7 @@ fn cause_statement_fingerprint(pr: &Value) -> Option<String> {
             .strip_prefix("## ")
             .filter(|_| !trimmed.starts_with("###"))
         {
-            if heading.trim().eq_ignore_ascii_case("Cause") {
+            if is_cause_section_heading(heading.trim()) {
                 cause_count += 1;
                 if cause_count != 1 {
                     return None;
@@ -2400,10 +2408,7 @@ mod tests {
         let mut first = sample(31, "src/first.rs", "301");
         let mut second = sample(32, "src/second.rs", "302");
         first["body"] = json!(body("301", cause));
-        second["body"] = json!(body(
-            "302",
-            "A MISSING ownership check lets a foreign workspace write\ncredentials."
-        ));
+        second["body"] = json!("Fixes #302\n\n## Root Cause\nA MISSING ownership check lets a foreign workspace write\ncredentials.\n\n## Fix\nReject writes outside the workspace.\n\n## Verified\nRegression test passes.");
         assert!(cause_statement_fingerprint(&first).is_some());
 
         let plan = change_plan(&[first.clone(), second.clone()]);
@@ -2567,6 +2572,35 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cause_fingerprint_accepts_only_allowlisted_explicit_headings() {
+        let statement = "A missing ownership check lets a foreign workspace write credentials.";
+        let mut pr = sample(31, "src/first.rs", "301");
+        let body = |heading: &str| {
+            format!(
+                "Fixes #301\n\n## {heading}\n{statement}\n\n## Fix\nReject writes outside the workspace."
+            )
+        };
+        pr["body"] = json!(body("Cause"));
+        let expected = cause_statement_fingerprint(&pr);
+        assert!(expected.is_some());
+
+        for heading in ["Root Cause", "Underlying Cause", "rOoT cAuSe"] {
+            pr["body"] = json!(body(heading));
+            assert_eq!(cause_statement_fingerprint(&pr), expected);
+        }
+
+        for heading in ["Common Cause", "Primary Cause"] {
+            pr["body"] = json!(body(heading));
+            assert!(cause_statement_fingerprint(&pr).is_none());
+        }
+
+        pr["body"] = json!(format!(
+            "Fixes #301\n\n## Cause\n{statement}\n\n## Root Cause\n{statement}\n\n## Fix\nReject writes outside the workspace."
+        ));
+        assert!(cause_statement_fingerprint(&pr).is_none());
     }
 
     #[test]
