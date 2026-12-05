@@ -6731,7 +6731,8 @@ pub fn recover(a: &Ax) -> rusqlite::Result<()> {
     };
     let mut expected = Vec::new();
     for (id, st, kd, raw) in jobs {
-        let mut d: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        // Never normalize ambiguous approval, classification or retry evidence.
+        let mut d = crate::codex_usage::unique_json(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
         if !d.is_object() {
             return Err(rusqlite::Error::InvalidQuery);
         }

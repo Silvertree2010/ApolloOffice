@@ -1119,6 +1119,63 @@ mod t {
     }
 
     #[test]
+    fn startup_recovery_rejects_duplicate_job_evidence_without_releasing_receipts() {
+        let db = crate::db::Db::mem();
+        db.0.lock().unwrap().execute_batch(
+            "insert into rp(full,bud) values('o/r',0);
+             insert into prs(repo,num,st) values('o/r',1,'open');
+             insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at,analysis_ticket)
+             values('o/r',1,'head','t',2,600000,'pending-ticket');
+             insert into jobs(id,repo,st,kind,d) values
+             (1,'o/r','fix','fix','{}'),
+             (2,'o/r','submit','fix','{}');",
+        ).unwrap();
+        db.ks("set", &json!({"tokday":0,"budday":0}));
+        let receipt = db.reserve_provider_usage(
+            None, String::new(), "hunter".into(), "codex:".into(), true,
+        ).unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, std::env::temp_dir(), 1, "x".into(),
+        ));
+        let retry = a.db.try_all("select * from watcher_retry", vec![]).unwrap();
+        let costs = a.db.try_all("select * from cost", vec![]).unwrap();
+        for raw in [
+            r#"{"ap":false,"ap":true}"#,
+            r#"{"ap":true,"ap":false}"#,
+            r#"{"ap":false,"\u0061p":true}"#,
+            r#"{"opt":true,"opt":false}"#,
+            r#"{"opt":false,"opt":true}"#,
+            r#"{"ci_infra_attempts":2,"ci_infra_attempts":0}"#,
+            r#"{"proof":{"ok":false,"ok":true}}"#,
+        ] {
+            a.db.run("update jobs set d=? where id=2", pa![raw.to_string()]);
+            let before = a.db.try_all("select * from jobs order by id", vec![]).unwrap();
+            assert!(recover(&a).is_err(), "{raw}");
+            assert_eq!(a.db.try_all("select * from jobs order by id", vec![]).unwrap(), before);
+            assert_eq!(a.db.try_all("select * from watcher_retry", vec![]).unwrap(), retry);
+            assert_eq!(a.db.try_all("select * from cost", vec![]).unwrap(), costs);
+            assert!(a.db.codex_background_pending().unwrap());
+        }
+        a.db.run(
+            "update jobs set d=? where id=2",
+            pa![json!({"ap":true,"h":"local","br":"fix/2"}).to_string()],
+        );
+        recover(&a).unwrap();
+        assert_eq!(a.db.jg(1).unwrap().st, "ready");
+        assert_eq!(a.db.jg(2).unwrap().st, "submit");
+        assert_eq!(a.db.jg(2).unwrap().d["ap"], true);
+        let mut expected = retry;
+        expected[0]["analysis_ticket"] = Value::Null;
+        assert_eq!(a.db.try_all("select * from watcher_retry", vec![]).unwrap(), expected);
+        assert_eq!(a.db.try_all("select * from cost", vec![]).unwrap(), costs);
+        assert!(a.db.codex_background_pending().unwrap());
+        recover(&a).unwrap();
+        assert_eq!(a.db.try_all("select * from cost", vec![]).unwrap(), costs);
+        a.db.finish_provider_usage(&receipt, [0; 4], None, true).unwrap();
+        assert!(!a.db.codex_background_pending().unwrap());
+    }
+
+    #[test]
     fn startup_recovery_rolls_back_mutated_ci_debt_or_preserved_submission() {
         let db = crate::db::Db::mem();
         db.0.lock().unwrap().execute_batch(
