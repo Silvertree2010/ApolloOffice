@@ -4177,6 +4177,58 @@ impl Db {
         })
     }
 
+    /// Queue a Hunter only after the repository policy and unique live job
+    /// have been checked under a write transaction. Confirm the exact row
+    /// before advertising work to the scheduler.
+    pub(crate) fn queue_hunter(&self, repo: &str) -> rusqlite::Result<Option<i64>> {
+        let title = format!("Hunt for bugs in {repo}");
+        let url = format!("https://github.com/{repo}");
+        let t = now();
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let eligible = |connection: &Connection| -> rusqlite::Result<bool> {
+            connection.query_row(
+                "select count(*)=1 from rp where full=? and on_=1 and hunt=1 and trim(ci)<>''",
+                [repo],
+                |row| row.get(0),
+            )
+        };
+        let live = |connection: &Connection| -> rusqlite::Result<i64> {
+            connection.query_row(
+                "select count(*) from jobs where repo=? and kind='hunt' and st not in ('done','drop','park')",
+                [repo],
+                |row| row.get(0),
+            )
+        };
+        if !eligible(&tx)? || live(&tx)? != 0 {
+            return Ok(None);
+        }
+        if tx.execute(
+            "insert into jobs(repo,num,kind,title,url,st,why,d,pr,prio,t0,t1)
+             values(?1,0,'hunt',?2,?3,'ready','hunter slot','{}',null,99,?4,?4)",
+            rusqlite::params![repo, title, url, t],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let id = tx.last_insert_rowid();
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and num=0 and kind='hunt'
+             and title=?3 and url=?4 and st='ready' and why='hunter slot' and d='{}'
+             and pr is null and prio=99 and t0=?5 and t1=?5)",
+            rusqlite::params![id, repo, title, url, t],
+            |row| row.get(0),
+        )?;
+        if id <= 0 || !retained || !eligible(&tx)? || live(&tx)? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        drop(c);
+        crate::app::chg();
+        crate::app::schedule_wake();
+        Ok(Some(id))
+    }
+
     // Column order deliberately mirrors the jobs table.
     #[expect(
         clippy::too_many_arguments,
