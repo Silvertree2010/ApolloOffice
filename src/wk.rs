@@ -3,7 +3,7 @@ use crate::app::{sl, Ax, R, X};
 use crate::db::{now, Job};
 use crate::net::need;
 use crate::pa;
-use crate::pipe::{bl, qn, rp};
+use crate::pipe::{fix_queue_capacity, fix_queue_room, rp, FixQueueScope};
 use crate::sh::{apip_unique, gh_input, ghj};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -513,7 +513,6 @@ async fn scout1(a: &Ax) -> R<()> {
         let fe = r["feat"].as_i64().unwrap_or(0) == 1;
         let sk = skl(r["skl"].as_str().unwrap_or(""));
         let r = r["full"].as_str().unwrap_or("").to_string();
-        let b = bl(a, &r);
         let iv = ivl(a, &r);
         let cooling_down = iv > 0
             && a.db
@@ -521,7 +520,13 @@ async fn scout1(a: &Ax) -> R<()> {
                 .as_i64()
                 .map(|t| now() - t < iv)
                 .unwrap_or(false);
-        let capacity = b > 0 && qn(a, &r, "'vet','ready'") < 4 * b;
+        let capacity = match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
+            Ok(room) => room > 0,
+            Err(error) => {
+                eprintln!("Scout repository capacity read failed for {r}: {error}");
+                false
+            }
+        };
         a.held("scout").await;
         a.st("scout", "work", None, "");
         // Idle polling applies a ticketed delta. Intake still requires a full
@@ -740,7 +745,13 @@ async fn scout1(a: &Ax) -> R<()> {
         }
         a.say("scout", &format!("{r}: {} new issues", nw.len()), None);
         for b in nw.chunks(15) {
-            let room = (4 * bl(a, &r) - qn(a, &r, "'vet','ready'")).max(0) as usize;
+            let room = match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
+                Ok(room) => usize::try_from(room).unwrap_or(usize::MAX),
+                Err(error) => {
+                    eprintln!("Scout repository capacity read failed for {r}: {error}");
+                    0
+                }
+            };
             if room == 0 {
                 break;
             }
@@ -814,10 +825,14 @@ async fn scout1(a: &Ax) -> R<()> {
             .await?;
             for i in pk {
                 let _transition = a.update_transition.lock().unwrap();
-                let capacity = 4 * bl(a, &r);
-                if capacity <= 0 {
-                    break;
-                }
+                let capacity = match fix_queue_capacity(a, &r, 4) {
+                    Ok(capacity) if capacity > 0 => capacity,
+                    Ok(_) => break,
+                    Err(error) => {
+                        eprintln!("Scout repository capacity read failed for {r}: {error}");
+                        break;
+                    }
+                };
                 let id = format!("{r}#{}", i["number"]);
                 let mut data = json!({
                     "source_updated_at": i["updatedAt"],
@@ -1043,6 +1058,62 @@ fn vet_scheduler_candidates_sql() -> String {
          order by vet_valid desc,
            case when json_valid(d) then json_extract(d,'$.vt') is not null else 1 end,t1"
     )
+}
+
+fn read_vet_scheduler_candidates(db: &crate::db::Db) -> rusqlite::Result<Vec<Value>> {
+    db.try_all(&vet_scheduler_candidates_sql(), pa![])
+}
+
+struct VetRunState {
+    job: Job,
+    next_error_count: i64,
+}
+
+fn read_vet_job_after_run(db: &crate::db::Db, id: i64) -> rusqlite::Result<Option<VetRunState>> {
+    let query = format!("select *, {VET_RAW_TEXT_FIELDS_SQL} from jobs where id=?");
+    let rows = db.try_all(&query, pa![id])?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    if rows.len() != 1 || !vet_raw_text_fields_valid(row) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let valid_pr = match row.get("pr") {
+        Some(Value::Null) => true,
+        Some(value) => value.as_i64().is_some(),
+        None => false,
+    };
+    let job = Job::of(row.clone());
+    if job.id != id
+        || row["id"].as_i64() != Some(id)
+        || row["num"].as_i64() != Some(job.num)
+        || row["t0"].as_i64() != Some(job.t0)
+        || row["repo"].as_str() != Some(job.repo.as_str())
+        || row["kind"].as_str() != Some(job.kind.as_str())
+        || row["title"].as_str() != Some(job.title.as_str())
+        || row["url"].as_str() != Some(job.url.as_str())
+        || row["st"].as_str() != Some(job.st.as_str())
+        || row["why"].as_str() != Some(job.why.as_str())
+        || !row["d"].is_object()
+        || !valid_pr
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let error_count = match job.d.get("vt") {
+        None => 0,
+        Some(value) => value
+            .as_i64()
+            .filter(|value| *value >= 0)
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+    };
+    let next_error_count = error_count
+        .checked_add(1)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok(Some(VetRunState {
+        job,
+        next_error_count,
+    }))
 }
 
 fn vet_store_deferred(context: &str, error: impl std::fmt::Display) -> X {
@@ -2113,21 +2184,51 @@ async fn vetl(a: Ax) {
         a.held("vet").await;
         let mut n = None;
         let mut fu = std::collections::HashMap::new();
-        let candidates = vet_scheduler_candidates_sql();
-        for x in a.db.all(&candidates, pa![]) {
+        let candidates = match read_vet_scheduler_candidates(&a.db) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                eprintln!("Vet candidate inventory read failed: {error}");
+                let no_active_jobs = a.vtk.lock().unwrap().is_empty();
+                if no_active_jobs {
+                    a.st("vet", "idle", None, "err");
+                }
+                sl(30_000).await;
+                continue;
+            }
+        };
+        let mut candidate_read_error = false;
+        for x in candidates {
             if !vet_candidate_is_eligible(&x) {
                 continue;
             }
             let id = x["id"].as_i64().unwrap_or(0);
             let r = x["repo"].as_str().unwrap_or("").to_string();
-            if *fu
-                .entry(r.clone())
-                .or_insert_with(|| qn(&a, &r, "'ready'") >= 2 * bl(&a, &r))
-            {
+            let capacity_reached = if let Some(reached) = fu.get(&r) {
+                *reached
+            } else {
+                match fix_queue_room(&a, &r, 2, FixQueueScope::Ready) {
+                    Ok(room) => {
+                        let reached = room == 0;
+                        fu.insert(r.clone(), reached);
+                        reached
+                    }
+                    Err(error) => {
+                        eprintln!("Vet repository capacity read failed for {r}: {error}");
+                        candidate_read_error = true;
+                        continue;
+                    }
+                }
+            };
+            if capacity_reached {
                 continue;
             }
-            if !matches!(observe_vet_job(&a, id), Ok(Some(_))) {
-                continue;
+            match observe_vet_job(&a, id) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(_) => {
+                    candidate_read_error = true;
+                    continue;
+                }
             }
             if admit_vet(&a, id) {
                 n = Some(id);
@@ -2137,13 +2238,27 @@ async fn vetl(a: Ax) {
         a.lv.lock().unwrap().o.vn = a.vtk.lock().unwrap().len();
         let Some(id) = n else {
             if a.vtk.lock().unwrap().is_empty() {
-                a.st("vet", "idle", None, "");
+                a.st(
+                    "vet",
+                    "idle",
+                    None,
+                    if candidate_read_error { "err" } else { "" },
+                );
             }
             sl(30_000).await;
             continue;
         };
         let r = vet1(&a, id).await;
-        if let Some(j) = a.db.jg(id) {
+        let mut result_read_error = false;
+        let current_job = match read_vet_job_after_run(&a.db, id) {
+            Ok(job) => job,
+            Err(error) => {
+                eprintln!("Vet result state read failed for job {id}: {error}");
+                result_read_error = true;
+                None
+            }
+        };
+        if let Some(j) = current_job.as_ref().map(|state| &state.job) {
             if j.st == "drop" {
                 a.say("vet", &format!("{} dropped: {}", j.tag(), j.why), Some(id));
             }
@@ -2151,8 +2266,9 @@ async fn vetl(a: Ax) {
         if let Err(x) = r {
             a.say("vet", &errm(&x), Some(id));
             if !matches!(x, X::Lim(_) | X::Net(_) | X::Defer(_)) {
-                if let Some(j) = a.db.jg(id) {
-                    let vt = j.d["vt"].as_i64().unwrap_or(0) + 1;
+                if let Some(state) = current_job.as_ref() {
+                    let j = &state.job;
+                    let vt = state.next_error_count;
                     if vt >= 3 {
                         a.db.jset(
                             id,
@@ -2178,6 +2294,10 @@ async fn vetl(a: Ax) {
         }
         a.vtk.lock().unwrap().remove(&id);
         a.lv.lock().unwrap().o.vn = a.vtk.lock().unwrap().len();
+        let no_active_jobs = a.vtk.lock().unwrap().is_empty();
+        if result_read_error && no_active_jobs {
+            a.st("vet", "idle", None, "err");
+        }
     }
 }
 
@@ -4701,7 +4821,7 @@ mod t {
             "update jobs set url=cast(x'FF' as text) where id=3",
             crate::pa![],
         );
-        let candidates = db.all(&vet_scheduler_candidates_sql(), crate::pa![]);
+        let candidates = read_vet_scheduler_candidates(&db).unwrap();
         assert_eq!(candidates[1]["vet_valid"], 1);
         assert_eq!(candidates[1]["vet_snapshot_valid"], 1);
         assert!(vet_raw_text_fields_valid(&candidates[1]));
@@ -4722,6 +4842,51 @@ mod t {
         assert!(matches!(observe_vet_job(&a, 3), Err(X::Defer(_))));
         assert_eq!(a.db.n("select count(*) from ev", crate::pa![]), 0);
         assert!(a.lv.lock().unwrap().fl.is_empty());
+    }
+
+    #[test]
+    fn vet_scheduler_database_reads_distinguish_absence_from_failure() {
+        let db = crate::db::Db::mem();
+        assert!(read_vet_scheduler_candidates(&db).unwrap().is_empty());
+        assert!(read_vet_job_after_run(&db, i64::MAX).unwrap().is_none());
+
+        let id = db.run(
+            "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1)
+             values(?,?,?,?,?,?,?,?,?,?,?)",
+            crate::pa![
+                "o/r".to_string(),
+                1_i64,
+                "fix".to_string(),
+                "fixture".to_string(),
+                "https://github.com/o/r/issues/1".to_string(),
+                "vet".to_string(),
+                "".to_string(),
+                "{}".to_string(),
+                0.0,
+                1_i64,
+                1_i64
+            ],
+        );
+        assert!(id > 0);
+        let job = read_vet_job_after_run(&db, id).unwrap().unwrap();
+        assert_eq!(job.job.id, id);
+        assert_eq!(job.job.st, "vet");
+        assert_eq!(job.next_error_count, 1);
+        assert_eq!(read_vet_scheduler_candidates(&db).unwrap().len(), 1);
+
+        db.run(
+            "update jobs set d=? where id=?",
+            crate::pa!["{\"vt\":\"bad\"}".to_string(), id],
+        );
+        assert!(read_vet_job_after_run(&db, id).is_err());
+        db.run("update jobs set d='{}' where id=?", crate::pa![id]);
+
+        db.0.lock()
+            .unwrap()
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE jobs")
+            .unwrap();
+        assert!(read_vet_scheduler_candidates(&db).is_err());
+        assert!(read_vet_job_after_run(&db, id).is_err());
     }
 
     #[test]

@@ -792,6 +792,38 @@ mod t {
         assert!(a.lk.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn restartable_ci_rejects_unavailable_or_invalid_host_capacity() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ci,on_) values('fixture-ci',2,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let host = "fixture-ci";
+        assert!(try_slot(&a, host, true));
+        assert_eq!(a.sem.lock().unwrap().get(host), Some(&1));
+        a.db.run("update hs set ci='invalid' where id='fixture-ci'", pa![]);
+        assert!(!try_slot(&a, host, true));
+        assert_eq!(a.sem.lock().unwrap().get(host), Some(&1));
+        a.db.run("update hs set ci=2,on_=0 where id='fixture-ci'", pa![]);
+        assert!(!try_slot(&a, host, true));
+        assert!(!try_slot(&a, "missing-host", true));
+        a.db.run("alter table hs rename to fixture_hosts", pa![]);
+        assert!(!try_slot(&a, host, true));
+        assert_eq!(a.sem.lock().unwrap().get(host), Some(&1));
+        unslot(&a, host);
+        // Existing non-restartable work may still complete at the floor.
+        assert!(try_slot(&a, host, false));
+        unslot(&a, host);
+        a.db.run("alter table fixture_hosts rename to hs", pa![]);
+        a.db.run("update hs set on_=1 where id='fixture-ci'", pa![]);
+        assert!(try_slot(&a, host, true));
+        unslot(&a, host);
+    }
+
     #[tokio::test]
     async fn saturated_ci_slot_wait_observes_cancellation_and_capacity_release() {
         let db = crate::db::Db::mem();
@@ -3190,7 +3222,7 @@ mod t {
             1,
             "apollo-office".into(),
         ));
-        assert_eq!(hn(&a), 2, "without fixes both lanes may hunt");
+        assert_eq!(hn(&a).unwrap(), 2, "without fixes both lanes may hunt");
         a.db.jnew(
             "o/r",
             0,
@@ -3203,7 +3235,7 @@ mod t {
             None,
             0.0,
         );
-        assert_eq!(hn(&a), 1, "a single ready fix must reserve only one lane");
+        assert_eq!(hn(&a).unwrap(), 1, "a single ready fix must reserve only one lane");
         let uncovered = a.db.jnew(
             "o/r",
             1,
@@ -3216,9 +3248,146 @@ mod t {
             None,
             0.0,
         );
-        assert_eq!(hn(&a), 0, "a ready fix excluded from hf needs another lane");
+        assert_eq!(hn(&a).unwrap(), 0, "a ready fix excluded from hf needs another lane");
         a.db.run("update jobs set st='fix' where id=?", pa![uncovered]);
-        assert_eq!(hn(&a), 0, "a distinct active fix still needs capacity");
+        assert_eq!(hn(&a).unwrap(), 0, "a distinct active fix still needs capacity");
+    }
+
+    #[test]
+    fn repository_fix_capacity_reads_propagate_database_errors() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::path::PathBuf::from("/tmp/apollo-fix-capacity-read-errors"),
+            1,
+            "apollo-office".into(),
+        ));
+
+        assert_eq!(bl(&a, "o/r").unwrap(), 2);
+        assert_eq!(fix_queue_room(&a, "o/r", 4, FixQueueScope::VetOrReady).unwrap(), 8);
+
+        a.db.run("update hs set ln='invalid' where id='local'", pa![]);
+        assert!(bl(&a, "o/r").is_err());
+        a.db.run("update hs set ln=2 where id='local'", pa![]);
+
+        a.db.run("drop table jobs", pa![]);
+        assert!(qn(&a, "o/r", FixQueueScope::VetOrReady).is_err());
+        assert!(fix_queue_room(&a, "o/r", 4, FixQueueScope::VetOrReady).is_err());
+
+        a.db.run("drop table hs", pa![]);
+        assert!(bl(&a, "o/r").is_err());
+
+        let held_db = crate::db::Db::mem();
+        held_db.ks("set", &json!({"hunters": 2}));
+        held_db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        held_db.run(
+            "insert into rp(full,ci,on_,hunt) values('o/r','cargo test',1,1)",
+            pa![],
+        );
+        let held_app = std::sync::Arc::new(crate::app::App::new(
+            held_db,
+            std::path::PathBuf::from("/tmp/apollo-hunter-lane-read-error"),
+            1,
+            "apollo-office".into(),
+        ));
+        held_app.db.run(
+            "insert into kv(k,v) values('cired:o/r','{')",
+            pa![],
+        );
+        assert_eq!(hn(&held_app).unwrap(), 2);
+        assert!(!mk_hunt(&held_app));
+        assert_eq!(
+            held_app
+                .db
+                .n("select count(*) from jobs where kind='hunt'", pa![]),
+            0
+        );
+    }
+
+    #[test]
+    fn hunter_and_fix_admission_reject_invalid_host_inventory() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 2}));
+        db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        assert_eq!(hn(&a).unwrap(), 2);
+        a.db.run("update hs set ln='invalid' where id='local'", pa![]);
+        assert!(hn(&a).is_err());
+        assert!(!mk_hunt(&a));
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        a.db.run("alter table hs rename to fixture_hosts", pa![]);
+        assert!(hn(&a).is_err());
+        assert!(!mk_hunt(&a));
+        a.db.run("alter table fixture_hosts rename to hs", pa![]);
+        let hunt = a.db.jnew("o/r", 0, "hunt", "hunt", "", "ready", "", json!({}), None, 0.0);
+        let fix = a.db.jnew("o/r", 1, "fix", "fix", "", "ready", "", json!({}), None, 0.0);
+        assert!(!admit(&a, "o/r", "local", hunt));
+        assert!(!admit(&a, "o/r", "local", fix));
+        assert!(a.act.lock().unwrap().is_empty());
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
+        a.db.run("update hs set ln=2 where id='local'", pa![]);
+        assert!(hn(&a).is_ok());
+        assert!(admit(&a, "o/r", "local", fix));
+    }
+
+    #[test]
+    fn hunter_creation_fails_closed_when_capacity_inventory_errors() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 2}));
+        db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        db.run(
+            "insert into rp(full,ci,on_,hunt) values('o/r','cargo test',1,1)",
+            pa![],
+        );
+        let invalid = db.jnew(
+            "o/other",
+            0,
+            "fix",
+            "ready fix",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        db.run("update jobs set d='{' where id=?", pa![invalid]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::path::PathBuf::from("/tmp/apollo-hunter-capacity-error-test"),
+            1,
+            "apollo-office".into(),
+        ));
+
+        assert!(hn(&a).is_err());
+        assert!(!mk_hunt(&a));
+        assert_eq!(a.db.n("select count(*) from jobs where kind='hunt'", pa![]), 0);
+
+        let hunt = a.db.jnew(
+            "o/r",
+            0,
+            "hunt",
+            "existing hunt",
+            "https://github.com/o/r",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        assert!(!admit(&a, "o/r", "local", hunt));
+        assert!(a.act.lock().unwrap().is_empty());
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert_eq!(a.db.jg(hunt).unwrap().st, "ready");
+        assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
     }
 
     #[test]
@@ -3232,7 +3401,7 @@ mod t {
             1,
             "apollo-office".into(),
         ));
-        assert_eq!(hn(&a), 1);
+        assert_eq!(hn(&a).unwrap(), 1);
         a.db.jnew(
             "o/r",
             0,
@@ -3245,7 +3414,7 @@ mod t {
             None,
             0.0,
         );
-        assert_eq!(hn(&a), 0);
+        assert_eq!(hn(&a).unwrap(), 0);
     }
 
     #[test]
@@ -3274,7 +3443,7 @@ mod t {
             1,
             "apollo-office".into(),
         ));
-        assert_eq!(hn(&a), 2);
+        assert_eq!(hn(&a).unwrap(), 2);
         a.db.jnew(
             "o/enabled",
             1,
@@ -3287,7 +3456,7 @@ mod t {
             Some(42),
             -5.0,
         );
-        assert_eq!(hn(&a), 1);
+        assert_eq!(hn(&a).unwrap(), 1);
         a.db.jnew(
             "o/disabled",
             1,
@@ -3301,13 +3470,13 @@ mod t {
             -5.0,
         );
         assert_eq!(
-            hn(&a),
+            hn(&a).unwrap(),
             1,
             "a disabled repository must not reserve another lane"
         );
         a.db.run("update jobs set st='review' where kind='mergecheck'", pa![]);
         assert_eq!(
-            hn(&a),
+            hn(&a).unwrap(),
             1,
             "an enabled running recheck keeps its lane reservation"
         );
@@ -3315,7 +3484,7 @@ mod t {
             "update jobs set st='done' where repo='o/enabled' and kind='mergecheck'",
             pa![],
         );
-        assert_eq!(hn(&a), 2, "a disabled recheck must not suppress hunting");
+        assert_eq!(hn(&a).unwrap(), 2, "a disabled recheck must not suppress hunting");
     }
 
     #[test]

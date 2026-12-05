@@ -427,6 +427,55 @@ impl Ho {
             cpu: v["cpu"].as_i64().unwrap_or(0).max(0),
         }
     }
+
+    fn try_of(v: &Value) -> rusqlite::Result<Ho> {
+        let invalid = || rusqlite::Error::InvalidQuery;
+        let id = v
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(invalid)?
+            .to_string();
+        let ssh = v
+            .get("ssh")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let flag = |key| match v.get(key).and_then(Value::as_i64) {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(invalid()),
+        };
+        let bounded_int = |key, min, max| match v.get(key).and_then(Value::as_i64) {
+            Some(value) if (min..=max).contains(&value) => Ok(value),
+            _ => Err(invalid()),
+        };
+        let no = v
+            .get("no")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?
+            .split([',', ' '])
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty())
+            .collect();
+        let cpu = v
+            .get("cpu")
+            .and_then(Value::as_i64)
+            .filter(|cpu| *cpu >= 0)
+            .ok_or_else(invalid)?;
+
+        Ok(Ho {
+            id,
+            ssh,
+            dk: flag("dk")?,
+            ln: bounded_int("ln", 1, 8)?,
+            ci: bounded_int("ci", 1, 8)?,
+            gb: bounded_int("gb", 5, i64::MAX)?,
+            on: flag("on_")?,
+            no,
+            cpu,
+        })
+    }
 }
 
 pub fn hosts(a: &App) -> Vec<Ho> {
@@ -434,6 +483,37 @@ pub fn hosts(a: &App) -> Vec<Ho> {
         .iter()
         .map(Ho::of)
         .collect()
+}
+
+pub fn try_hosts(a: &App) -> rusqlite::Result<Vec<Ho>> {
+    let rows =
+        a.db.try_all("select * from hs order by id='local' desc, id", pa![])?;
+    let mut ids = std::collections::HashSet::with_capacity(rows.len());
+    let mut hosts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let host = Ho::try_of(&row)?;
+        if !ids.insert(host.id.clone()) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        hosts.push(host);
+    }
+    Ok(hosts)
+}
+
+pub fn try_ho(a: &App, id: &str) -> rusqlite::Result<Option<Ho>> {
+    let rows =
+        a.db.try_all("select * from hs where id=?", pa![id.to_string()])?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => {
+            let host = Ho::try_of(row)?;
+            if host.id != id {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(Some(host))
+        }
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 pub fn ho(a: &App, id: &str) -> Option<Ho> {
