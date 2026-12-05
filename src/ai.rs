@@ -788,7 +788,14 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
         err.into_inner().unwrap(),
         crate::sh::last(&r.e, 500)
     );
-    let result = claude_result(txt, &er, terminal.into_inner().unwrap(), r.c);
+    let result = if spawned {
+        claude_result(txt, &er, terminal.into_inner().unwrap(), r.c)
+    } else {
+        Err(X::E(format!(
+            "claude process could not start: {}",
+            crate::sh::head(er.trim(), 300)
+        )))
+    };
     if spawned {
         if !usage.complete {
             if let Err(error) = &result {
@@ -988,7 +995,14 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
         err.into_inner().unwrap(),
         crate::sh::last(&r.e, 500)
     );
-    let result = codex_result(txt, &er, terminal.into_inner().unwrap(), r.c);
+    let result = if spawned {
+        codex_result(txt, &er, terminal.into_inner().unwrap(), r.c)
+    } else {
+        Err(X::E(format!(
+            "codex process could not start: {}",
+            crate::sh::head(er.trim(), 300)
+        )))
+    };
     if spawned {
         if !usage.complete {
             if let Err(error) = &result {
@@ -1740,7 +1754,9 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             &json!({"tokday":100,"budday":0,"codex_hunt_reserve_percent":0}),
         );
         app.db.ks(key, &cooldown);
-        let missing_executable = directory.join("missing-codex");
+        // A path containing an HTTP status must not classify an OS spawn
+        // failure as a provider quota response.
+        let missing_executable = directory.join("missing-codex-429");
         {
             let _missing_codex_env = crate::test_support::EnvVarGuard::set(
                 "APOLLO_OFFICE_CODEX",
