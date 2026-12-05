@@ -3190,7 +3190,7 @@ mod t {
             1,
             "apollo-office".into(),
         ));
-        assert_eq!(hn(&a), 2, "without fixes both lanes may hunt");
+        assert_eq!(hn(&a).unwrap(), 2, "without fixes both lanes may hunt");
         a.db.jnew(
             "o/r",
             0,
@@ -3203,7 +3203,7 @@ mod t {
             None,
             0.0,
         );
-        assert_eq!(hn(&a), 1, "a single ready fix must reserve only one lane");
+        assert_eq!(hn(&a).unwrap(), 1, "a single ready fix must reserve only one lane");
         let uncovered = a.db.jnew(
             "o/r",
             1,
@@ -3216,9 +3216,61 @@ mod t {
             None,
             0.0,
         );
-        assert_eq!(hn(&a), 0, "a ready fix excluded from hf needs another lane");
+        assert_eq!(hn(&a).unwrap(), 0, "a ready fix excluded from hf needs another lane");
         a.db.run("update jobs set st='fix' where id=?", pa![uncovered]);
-        assert_eq!(hn(&a), 0, "a distinct active fix still needs capacity");
+        assert_eq!(hn(&a).unwrap(), 0, "a distinct active fix still needs capacity");
+    }
+
+    #[test]
+    fn hunter_creation_fails_closed_when_capacity_inventory_errors() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 2}));
+        db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        db.run(
+            "insert into rp(full,ci,on_,hunt) values('o/r','cargo test',1,1)",
+            pa![],
+        );
+        let invalid = db.jnew(
+            "o/other",
+            0,
+            "fix",
+            "ready fix",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        db.run("update jobs set d='{' where id=?", pa![invalid]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::path::PathBuf::from("/tmp/apollo-hunter-capacity-error-test"),
+            1,
+            "apollo-office".into(),
+        ));
+
+        assert!(hn(&a).is_err());
+        assert!(!mk_hunt(&a));
+        assert_eq!(a.db.n("select count(*) from jobs where kind='hunt'", pa![]), 0);
+
+        let hunt = a.db.jnew(
+            "o/r",
+            0,
+            "hunt",
+            "existing hunt",
+            "https://github.com/o/r",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        assert!(!admit(&a, "o/r", "local", hunt));
+        assert!(a.act.lock().unwrap().is_empty());
+        assert!(a.lk.lock().unwrap().is_empty());
+        assert_eq!(a.db.jg(hunt).unwrap().st, "ready");
+        assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
     }
 
     #[test]
@@ -3232,7 +3284,7 @@ mod t {
             1,
             "apollo-office".into(),
         ));
-        assert_eq!(hn(&a), 1);
+        assert_eq!(hn(&a).unwrap(), 1);
         a.db.jnew(
             "o/r",
             0,
@@ -3245,7 +3297,7 @@ mod t {
             None,
             0.0,
         );
-        assert_eq!(hn(&a), 0);
+        assert_eq!(hn(&a).unwrap(), 0);
     }
 
     #[test]
@@ -3274,7 +3326,7 @@ mod t {
             1,
             "apollo-office".into(),
         ));
-        assert_eq!(hn(&a), 2);
+        assert_eq!(hn(&a).unwrap(), 2);
         a.db.jnew(
             "o/enabled",
             1,
@@ -3287,7 +3339,7 @@ mod t {
             Some(42),
             -5.0,
         );
-        assert_eq!(hn(&a), 1);
+        assert_eq!(hn(&a).unwrap(), 1);
         a.db.jnew(
             "o/disabled",
             1,
@@ -3301,13 +3353,13 @@ mod t {
             -5.0,
         );
         assert_eq!(
-            hn(&a),
+            hn(&a).unwrap(),
             1,
             "a disabled repository must not reserve another lane"
         );
         a.db.run("update jobs set st='review' where kind='mergecheck'", pa![]);
         assert_eq!(
-            hn(&a),
+            hn(&a).unwrap(),
             1,
             "an enabled running recheck keeps its lane reservation"
         );
@@ -3315,7 +3367,7 @@ mod t {
             "update jobs set st='done' where repo='o/enabled' and kind='mergecheck'",
             pa![],
         );
-        assert_eq!(hn(&a), 2, "a disabled recheck must not suppress hunting");
+        assert_eq!(hn(&a).unwrap(), 2, "a disabled recheck must not suppress hunting");
     }
 
     #[test]

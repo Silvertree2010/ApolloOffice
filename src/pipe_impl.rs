@@ -7442,7 +7442,17 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     ) || crate::hunt_health::blocked(a, repo) || a.hunter_quota_blocked()) {
         return false;
     }
-    let hunter_limit = if is_hunt { hn(a) } else { 0 };
+    let hunter_limit = if is_hunt {
+        match hn(a) {
+            Ok(limit) => limit,
+            Err(error) => {
+                eprintln!("hunter capacity inventory unavailable for {repo}: {error}");
+                return false;
+            }
+        }
+    } else {
+        0
+    };
     if docker_cache_target_for(&host_config)
         .is_some_and(|target| a.cache_maintenance.lock().unwrap().contains(&target))
     {
@@ -7660,33 +7670,71 @@ pub fn qn(a: &Ax, r: &str, sts: &str) -> i64 {
     )
 }
 
-fn hn(a: &Ax) -> i64 {
+fn hn(a: &Ax) -> rusqlite::Result<i64> {
     if crate::routing::enabled(a) {
-        return 0;
+        return Ok(0);
     }
     let cap = crate::resources::hunter_cap(a,a.set()["hunters"].as_i64().unwrap_or(2).clamp(0,12));
-    let l: i64 = hosts(a)
+    let l = hosts(a)
         .iter()
         .filter(|h| h.on && a.net(&h.id))
-        .map(|h| h.ln)
-        .sum();
-    let hf: i64 = a.db.all("select repo, count(*) n from jobs where kind='fix' and num=0 and st in ('vet','ready') and json_extract(d,'$.ext') is null group by repo", pa![]).iter().map(|x| x["n"].as_i64().unwrap_or(0).min(2 * bl(a, x["repo"].as_str().unwrap_or("")))).sum();
+        .try_fold(0_i64, |total, host| {
+            if host.ln < 0 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            total
+                .checked_add(host.ln)
+                .ok_or(rusqlite::Error::InvalidQuery)
+        })?;
     if cap == 0 || l == 0 {
-        return 0;
+        return Ok(0);
+    }
+    let ready_fixes = a.db.try_all(
+        "select repo, count(*) n from jobs
+         where kind='fix' and num=0 and st in ('vet','ready')
+           and json_extract(d,'$.ext') is null
+         group by repo",
+        pa![],
+    )?;
+    let mut hf = 0_i64;
+    for row in ready_fixes {
+        let repo = row
+            .get("repo")
+            .and_then(Value::as_str)
+            .filter(|repo| !repo.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let count = row
+            .get("n")
+            .and_then(Value::as_i64)
+            .filter(|count| *count >= 0)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let repo_lanes = bl(a, repo);
+        if repo_lanes < 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        hf = hf
+            .checked_add(count.min(repo_lanes.saturating_mul(2)))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
     }
     // hf already reserves lanes for eligible vet/ready fixes. Count only
     // distinct work not covered by hf; otherwise a single ready fix
     // reserves two lanes and can unnecessarily suppress Hunters.
-    let uncovered_fixes = a.db.n(
+    let uncovered_fixes = a.db.try_n(
         "select count(*) from jobs where kind='fix' and (st in ('repro','fix','ci','review','gate','submit') or (st='ready' and (num<>0 or json_extract(d,'$.ext') is not null)))",
         pa![],
-    );
-    let active_rechecks = a.db.n(
+    )?;
+    let active_rechecks = a.db.try_n(
         "select count(*) from jobs j join rp r on r.full=j.repo where j.kind='mergecheck' and j.st not in ('done','drop','park') and r.on_=1",
         pa![],
-    );
-    let reserved = hf + i64::from(uncovered_fixes > 0) + i64::from(active_rechecks > 0);
-    (l - reserved.max(0)).clamp(0, cap)
+    )?;
+    if uncovered_fixes < 0 || active_rechecks < 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let reserved = hf
+        .checked_add(i64::from(uncovered_fixes > 0))
+        .and_then(|value| value.checked_add(i64::from(active_rechecks > 0)))
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok((l - reserved).clamp(0, cap))
 }
 
 pub fn hy(a: &Ax, r: &str) -> f64 {
@@ -7744,7 +7792,14 @@ fn mk_hunt(a: &Ax) -> bool {
                 || (rs.iter().any(|r| r == repo) && !crate::hunt_health::blocked(a, repo))
         })
         .count() as i64;
-    if occupying >= hn(a) {
+    let hunter_limit = match hn(a) {
+        Ok(limit) => limit,
+        Err(error) => {
+            eprintln!("hunter capacity inventory unavailable: {error}");
+            return false;
+        }
+    };
+    if occupying >= hunter_limit {
         return false;
     }
     let d0 = crate::db::day0();
