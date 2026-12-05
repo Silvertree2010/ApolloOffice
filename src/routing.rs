@@ -216,6 +216,8 @@ fn author_history(a: &Ax, job: &crate::db::Job, at: i64) -> rusqlite::Result<Vec
          and f.outcome in ('accepted','rejected','failed')
          and case when json_valid(j.d) then
              json_type(j.d)='object'
+             and not exists(select 1 from json_each(j.d)
+                 group by key having count(*)>1)
              and coalesce(json_type(j.d,'$.cx'),'missing') in ('missing','text')
              and coalesce(json_extract(j.d,'$.cx'),'')<>'complex'
              and coalesce(json_type(j.d,'$.opt'),'missing') in ('missing','true','false')
@@ -250,6 +252,28 @@ pub fn adaptive_fixer(
     let settings = a.set();
     if enabled(a) || settings["adaptive_routing"] != true {
         return Ok(None);
+    }
+    // Validate the persisted job before trusting its normalized snapshot.
+    // In particular, do not let an adaptive route write back ambiguous data.
+    let unavailable = || X::Defer("Adaptive Fixer job classification unavailable".into());
+    let raw_job: String = a
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .query_row(
+            "select d from jobs where id=? and repo=? and kind=? and num=? and pr is ? and t0=?",
+            rusqlite::params![job.id, job.repo, job.kind, job.num, job.pr, job.t0],
+            |row| row.get(0),
+        )
+        .map_err(|_| unavailable())?;
+    let persisted = crate::codex_usage::unique_json(&raw_job).map_err(|_| unavailable())?;
+    if !persisted.is_object()
+        || ["opt", "feat", "cx", "author"]
+            .iter()
+            .any(|key| persisted.get(*key) != job.d.get(*key))
+    {
+        return Err(unavailable());
     }
     let raw = a.db.kg("set");
     let reviewer = a.md("reviewer");
@@ -967,6 +991,13 @@ mod tests {
 #[cfg(test)]
 mod adaptive_tests {
     use super::*;
+
+    fn persisted_job(a: &Ax, data: Value) -> crate::db::Job {
+        let id =
+            a.db.jnew("o/r", 1, "fix", "fixture", "", "ready", "", data, None, 0.0);
+        a.db.jg(id).unwrap()
+    }
+
     #[test]
     fn requires_material_improvement_and_enough_finished_samples() {
         let mut rows = vec![
@@ -1068,6 +1099,27 @@ mod adaptive_tests {
                 rusqlite::params!["{bad", corrupt],
             )
             .unwrap();
+        // SQLite path lookup and Value normalization can interpret duplicate
+        // class keys differently; neither interpretation is valid evidence.
+        for raw in [
+            r#"{"opt":false,"opt":true}"#,
+            r#"{"opt":true,"opt":false}"#,
+            r#"{"feat":false,"feat":true}"#,
+            r#"{"feat":true,"feat":false}"#,
+            r#"{"cx":"simple","cx":"complex"}"#,
+            r#"{"opt":false,"\u006fpt":true}"#,
+        ] {
+            let duplicate = add_job("o/r", json!({}));
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute(
+                    "update jobs set d=? where id=?",
+                    rusqlite::params![raw, duplicate],
+                )
+                .unwrap();
+            add_attempt(duplicate, "codex:", at - 2000, at - 1000, "accepted");
+        }
         let ambiguous = add_job("o/r", json!({}));
         add_attempt(ambiguous, "codex:", at - 2000, at - 1000, "accepted");
         add_attempt(ambiguous, "cc:sonnet", at - 2000, at - 1000, "accepted");
@@ -1118,6 +1170,10 @@ mod adaptive_tests {
             .unwrap();
         assert_eq!(decision["model"], "codex:");
         assert_eq!(decision["history_scope"], "optimization");
+        assert_eq!(decision["samples"].as_array().unwrap().len(), 2);
+        for row in decision["samples"].as_array().unwrap() {
+            assert_eq!(row["attempts"], 5);
+        }
         let feature = a.db.jg(add_job("o/r", json!({"feat":true}))).unwrap();
         let decision = adaptive_fixer(&a, &feature, "codex:", false, 0)
             .unwrap()
@@ -1239,6 +1295,58 @@ mod adaptive_tests {
     }
 
     #[test]
+    fn adaptive_fixer_rejects_ambiguous_or_changed_persisted_classification() {
+        let a = std::sync::Arc::new(App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        a.db.ks(
+            "set",
+            &json!({"adaptive_routing":true,"big":true,
+                "md":{"fixer":"codex:","big":"cc:sonnet","reviewer":"cc:haiku"}}),
+        );
+        let job = persisted_job(&a, json!({"opt":false}));
+        for raw in [
+            r#"{"opt":true,"opt":false}"#,
+            r#"{"opt":false,"opt":true}"#,
+            r#"{"opt":false,"\u006fpt":false}"#,
+            r#"{"opt":true}"#,
+            "{",
+        ] {
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute(
+                    "update jobs set d=? where id=?",
+                    rusqlite::params![raw, job.id],
+                )
+                .unwrap();
+            assert!(matches!(
+                adaptive_fixer(&a, &job, "codex:", false, 0),
+                Err(X::Defer(_))
+            ));
+            let normalized = a.db.jg(job.id).unwrap();
+            if raw != r#"{"opt":true}"# {
+                assert!(matches!(
+                    adaptive_fixer(&a, &normalized, "codex:", false, 0),
+                    Err(X::Defer(_))
+                ));
+            }
+        }
+        a.db.jset(job.id, &[("d", job.d.clone())]);
+        assert!(adaptive_fixer(&a, &job, "codex:", false, 0)
+            .unwrap()
+            .is_some());
+        a.db.run("delete from jobs where id=?", crate::pa![job.id]);
+        assert!(matches!(
+            adaptive_fixer(&a, &job, "codex:", false, 0),
+            Err(X::Defer(_))
+        ));
+    }
+
+    #[test]
     fn adaptive_optimization_respects_quota_and_explicit_author_routes() {
         let a = std::sync::Arc::new(App::new(
             crate::db::Db::mem(),
@@ -1246,8 +1354,8 @@ mod adaptive_tests {
             1,
             "apollo-office".into(),
         ));
-        let ordinary = crate::db::Job::of(json!({"id":1,"repo":"o/r","kind":"fix","d":{}}));
-        let opt = crate::db::Job::of(json!({"id":2,"repo":"o/r","kind":"fix","d":{"opt":true}}));
+        let ordinary = persisted_job(&a, json!({}));
+        let opt = persisted_job(&a, json!({"opt":true}));
         a.db.ks(
             "set",
             &json!({"adaptive_routing":true,"big":true,"codex_forecast_deferral":true,
@@ -1348,7 +1456,7 @@ mod adaptive_tests {
                 );
             }
         }
-        let job = crate::db::Job::of(json!({"id":999,"repo":"o/r","kind":"fix","d":{}}));
+        let job = persisted_job(&a, json!({}));
         a.db.ks(
             "set",
             &json!({"adaptive_routing":true,"big":true,
@@ -1390,9 +1498,7 @@ mod adaptive_tests {
             "apollo-office".into(),
         ));
         for previous in ["sonnet", "cc:sonnet"] {
-            let job = crate::db::Job::of(json!({
-                "id":1,"repo":"o/r","kind":"fix","d":{"author":previous}
-            }));
+            let job = persisted_job(&a, json!({"author":previous}));
             a.db.ks(
                 "set",
                 &json!({"adaptive_routing":true,"big":true,
@@ -1426,7 +1532,7 @@ mod adaptive_tests {
             1,
             "apollo-office".into(),
         ));
-        let job = crate::db::Job::of(json!({"id":1,"repo":"o/r","kind":"fix","d":{}}));
+        let job = persisted_job(&a, json!({}));
         assert!(adaptive_fixer(&a, &job, "codex:", false, 0)
             .unwrap()
             .is_none());

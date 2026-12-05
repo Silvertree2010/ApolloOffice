@@ -552,8 +552,8 @@ pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     let result = match provider {
         "cc" => cc(a, o, &mut dispatched).await,
         "codex" => {
-            let class = (matches!(o.w, "fixer" | "repro") && o.job.is_some())
-                .then_some(low_priority);
+            let class =
+                (matches!(o.w, "fixer" | "repro") && o.job.is_some()).then_some(low_priority);
             codex(a, o, &mut dispatched, class).await
         }
         _ => api(a, o, &mut dispatched).await,
@@ -883,12 +883,7 @@ fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> 
     Ok((txt, js))
 }
 
-async fn codex(
-    a: &Ax,
-    o: Ask,
-    dispatched: &mut bool,
-    class: Option<bool>,
-) -> R<(String, Value)> {
+async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<(String, Value)> {
     let md = crate::prov::parse(&o.md).1;
     let rd =
         a.dd.join("run")
@@ -1702,16 +1697,24 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             ));
             assert!(!marker.exists());
             assert!(!app.codex_background_occupied());
-            assert_eq!(app.db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
+            assert_eq!(
+                app.db.try_n("select count(*) from cost", vec![]).unwrap(),
+                0
+            );
         }
         app.db.jset(id, &[("d", json!({"opt":true}))]);
         // A mutation during the receipt INSERT must roll back both the
         // change and reservation, before the provider process is started.
-        app.db.0.lock().unwrap().execute_batch(
-            "create trigger mutate_codex_class after insert on cost
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger mutate_codex_class after insert on cost
              when new.job is not null
-             begin update jobs set d=json_set(d,'$.opt',json('false')) where id=new.job; end;"
-        ).unwrap();
+             begin update jobs set d=json_set(d,'$.opt',json('false')) where id=new.job; end;",
+            )
+            .unwrap();
         assert!(matches!(
             ask1(&app, request.clone()).await,
             Err(X::Defer(reason)) if reason.contains("provider usage ledger unavailable")
@@ -1719,7 +1722,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         assert!(!marker.exists());
         assert!(!app.codex_background_occupied());
         assert!(app.db.jg(id).unwrap().opt());
-        assert_eq!(app.db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
+        assert_eq!(
+            app.db.try_n("select count(*) from cost", vec![]).unwrap(),
+            0
+        );
         app.db.run("drop trigger mutate_codex_class", crate::pa![]);
 
         let occupied = app.reserve_codex_background("codex:", true).unwrap();

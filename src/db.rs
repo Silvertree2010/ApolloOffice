@@ -958,7 +958,8 @@ struct ProviderUsageRow {
 }
 
 pub(crate) fn codex_job_classification(raw: &str) -> rusqlite::Result<bool> {
-    let payload = crate::codex_usage::unique_json(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let payload =
+        crate::codex_usage::unique_json(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let data = payload.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
     match data.get("opt") {
         None => Ok(false),
@@ -6175,6 +6176,7 @@ mod strict_db_tests {
     #[test]
     fn codex_classification_must_match_at_durable_reservation() {
         let db = Db::mem();
+        db.run("insert into rp(full,bud) values('o/r',0)", pa![]);
         let id = db.jnew(
             "o/r",
             1,

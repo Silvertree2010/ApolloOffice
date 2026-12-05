@@ -5888,6 +5888,23 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
 
         app.db.run("drop trigger ignore_adaptive_route", pa![]);
+        // The route and receipt must commit together. Rejecting the receipt
+        // after the route update must roll back both, including the live job.
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_adaptive_attempt before insert on fix_attempts
+             when new.job={id} begin select raise(ignore); end;"
+        )).unwrap();
+        let mut refused_job = app.db.jg(id).unwrap();
+        let before = refused_job.d.clone();
+        let refused = fix(&app, &mut refused_job, String::new(), 0).await;
+        assert!(matches!(&refused, Err(X::Defer(message)) if message.contains("attempt reservation failed")), "result={refused:?}");
+        assert!(!marker.exists());
+        assert_eq!(refused_job.d, before);
+        assert_eq!(app.db.jg(id).unwrap().d, before);
+        assert_eq!(app.db.jg(id).unwrap().st, "repro");
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
+        assert_eq!(app.db.n("select count(*) from cost where job=?", pa![id]), 0);
+        app.db.run("drop trigger ignore_adaptive_attempt", pa![]);
         let mut recovered_job = app.db.jg(id).unwrap();
         let recovered = fix(&app, &mut recovered_job, String::new(), 0).await;
         let dispatched = std::fs::read_to_string(&marker).unwrap();
