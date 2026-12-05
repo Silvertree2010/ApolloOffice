@@ -501,7 +501,8 @@ pub fn try_hosts(a: &App) -> rusqlite::Result<Vec<Ho>> {
 }
 
 pub fn try_ho(a: &App, id: &str) -> rusqlite::Result<Option<Ho>> {
-    let rows = a.db.try_all("select * from hs where id=?", pa![id.to_string()])?;
+    let rows =
+        a.db.try_all("select * from hs where id=?", pa![id.to_string()])?;
     match rows.as_slice() {
         [] => Ok(None),
         [row] => {
