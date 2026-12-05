@@ -4137,44 +4137,55 @@ impl Db {
         let t = now();
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let authorized: bool = tx.query_row(
-            "select exists(select 1 from rp join jobs j on j.repo=rp.full
-             where rp.full=? and rp.on_=1 and rp.hunt=1 and trim(rp.ci)<>''
-             and j.id=? and j.kind='hunt' and j.st='hunt')",
-            rusqlite::params![repo, hunt_id],
-            |row| row.get(0),
-        )?;
-        if !authorized {
+        let authorized = |connection: &Connection| -> rusqlite::Result<bool> {
+            connection.query_row(
+                "select exists(select 1 from rp join jobs j on j.repo=rp.full
+                 where rp.full=? and rp.on_=1 and rp.hunt=1 and trim(rp.ci)<>''
+                 and j.id=? and j.kind='hunt' and j.st='hunt')",
+                rusqlite::params![repo, hunt_id],
+                |row| row.get(0),
+            )
+        };
+        if !authorized(&tx)? {
             return Ok(HunterFinding::Revoked);
         }
-        let changed = tx.execute(
-            "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1)
-             select ?,0,'fix',?,?,'vet','found by Hunter',?,0,?,?
-             where not exists(select 1 from jobs where repo=? and num=0 and kind='fix'
-               and st not in ('done','drop')
-               and lower(trim(json_extract(d,'$.title')))=lower(?)
-               and trim(json_extract(d,'$.hunt.where'))=?)",
-            rusqlite::params![
-                repo,
-                display,
-                format!("https://github.com/{repo}"),
-                data.to_string(),
-                t,
-                t,
-                repo,
-                title,
-                location
-            ],
-        )?;
-        tx.commit()?;
-        if changed != 0 {
-            crate::app::chg();
+        let duplicates = |connection: &Connection| -> rusqlite::Result<i64> {
+            connection.query_row(
+                "select count(*) from jobs where repo=? and num=0 and kind='fix'
+                 and st not in ('done','drop')
+                 and lower(trim(json_extract(d,'$.title')))=lower(?)
+                 and trim(json_extract(d,'$.hunt.where'))=?",
+                rusqlite::params![repo, title, location],
+                |row| row.get(0),
+            )
+        };
+        if duplicates(&tx)? > 0 {
+            return Ok(HunterFinding::Duplicate);
         }
-        Ok(if changed == 1 {
-            HunterFinding::Queued
-        } else {
-            HunterFinding::Duplicate
-        })
+        let url = format!("https://github.com/{repo}");
+        let raw = data.to_string();
+        if tx.execute(
+            "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1)
+             values(?1,0,'fix',?2,?3,'vet','found by Hunter',?4,0,?5,?5)",
+            rusqlite::params![repo, display, url, raw, t],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let id = tx.last_insert_rowid();
+        let retained: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and num=0 and kind='fix'
+             and title=?3 and url=?4 and st='vet' and why='found by Hunter' and d=?5
+             and pr is null and prio=0 and t0=?6 and t1=?6)",
+            rusqlite::params![id, repo, display, url, raw, t],
+            |row| row.get(0),
+        )?;
+        if id <= 0 || !retained || !authorized(&tx)? || duplicates(&tx)? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        crate::app::chg();
+        Ok(HunterFinding::Queued)
     }
 
     /// Queue a Hunter only after the repository policy and unique live job
@@ -7313,6 +7324,42 @@ mod hunter_duplicate_tests {
             );
         }
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn hunter_finding_requires_exact_receipt_before_reporting_success() {
+        let db = seed();
+        let data = json!({"title":"Broken parser","body":"reproduction","hunt":{"where":"src/parser.rs","proof":"test failed"}});
+        for trigger in [
+            "create trigger corrupt_find before insert on jobs when new.kind='fix' begin select raise(ignore); end",
+            "create trigger corrupt_find after insert on jobs when new.kind='fix' begin update jobs set st='drop' where id=new.id; end",
+            "create trigger corrupt_find after insert on jobs when new.kind='fix' begin update jobs set d='{}' where id=new.id; end",
+            "create trigger corrupt_find after insert on jobs when new.kind='fix' begin update rp set hunt=0 where full=new.repo; end",
+            "create trigger corrupt_find after insert on jobs when new.kind='fix' begin update jobs set st='drop' where id=100; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(db.queue_hunter_find("o/r", 100, &data).is_err());
+            assert_eq!(db.try_n("select count(*) from jobs where kind='fix'", vec![]).unwrap(), 0);
+            assert_eq!(db.try_n("select hunt from rp where full='o/r'", vec![]).unwrap(), 1);
+            assert_eq!(db.try_n("select count(*) from jobs where id=100 and st='hunt'", vec![]).unwrap(), 1);
+            db.0.lock().unwrap().execute_batch("drop trigger corrupt_find").unwrap();
+        }
+        assert_eq!(
+            db.queue_hunter_find("o/r", 100, &data).unwrap(),
+            HunterFinding::Queued
+        );
+        assert_eq!(
+            db.queue_hunter_find("o/r", 100, &data).unwrap(),
+            HunterFinding::Duplicate
+        );
+        assert_eq!(
+            db.try_n(
+                "select count(*) from jobs where kind='fix' and st='vet'",
+                vec![]
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]
