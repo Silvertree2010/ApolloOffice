@@ -3645,7 +3645,18 @@ fn fix_attempt_rows(
 }
 
 // Persist phase admission with its attempt receipt before any Fixer provider call.
+#[cfg(test)]
 fn fix_attempt_start(a: &Ax, j: &mut Job, ordinal: u64, md: &str) -> rusqlite::Result<(i64, i64)> {
+    fix_attempt_start_with_route(a, j, ordinal, md, None)
+}
+
+fn fix_attempt_start_with_route(
+    a: &Ax,
+    j: &mut Job,
+    ordinal: u64,
+    md: &str,
+    route: Option<Value>,
+) -> rusqlite::Result<(i64, i64)> {
     let started = crate::db::now();
     if started <= 0 || j.id <= 0 || j.t0 <= 0 || !matches!(j.kind.as_str(), "fix" | "review") {
         return Err(rusqlite::Error::InvalidQuery);
@@ -3658,10 +3669,20 @@ fn fix_attempt_start(a: &Ax, j: &mut Job, ordinal: u64, md: &str) -> rusqlite::R
         rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let durable_data: Value = serde_json::from_str(&raw_data).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if durable_data != j.d {
+    let durable_data = crate::codex_usage::unique_json(&raw_data).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if !durable_data.is_object() || durable_data != j.d {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let mut next_data = durable_data;
+    let encoded = if let Some(decision) = route {
+        if decision["model"].as_str() != Some(md) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        next_data["adaptive_route"] = decision;
+        next_data.to_string()
+    } else {
+        raw_data.clone()
+    };
     let before = fix_attempt_rows(&tx, j.id)?;
     let interrupted = before
         .iter()
@@ -3675,16 +3696,16 @@ fn fix_attempt_start(a: &Ax, j: &mut Job, ordinal: u64, md: &str) -> rusqlite::R
     }
     let updated_t1 = previous_t1.max(started);
     if tx.execute(
-        "update jobs set st='fix',t1=?1 where id=?2 and repo=?3 and num=?4 and kind=?5 and title=?6 and url=?7 and why=?8 and d=?9 and pr is ?10 and t0=?11 and t1=?12
+        "update jobs set st='fix',t1=?1,d=?13 where id=?2 and repo=?3 and num=?4 and kind=?5 and title=?6 and url=?7 and why=?8 and d=?9 and pr is ?10 and t0=?11 and t1=?12
          and ((kind='fix' and st in ('repro','fix','ci','review')) or (kind='review' and st in ('ready','fix','ci','review'))) ",
-        rusqlite::params![updated_t1,j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,raw_data,j.pr,j.t0,previous_t1],
+        rusqlite::params![updated_t1,j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,raw_data,j.pr,j.t0,previous_t1,encoded],
     )? != 1 {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let job_persisted = |tx: &rusqlite::Transaction<'_>| {
         tx.query_row(
             "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and d=?8 and pr is ?9 and t0=?10 and st='fix' and t1=?11)",
-            rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,raw_data,j.pr,j.t0,updated_t1],
+            rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,encoded,j.pr,j.t0,updated_t1],
             |row| row.get::<_, bool>(0),
         )
     };
@@ -3746,6 +3767,7 @@ fn fix_attempt_start(a: &Ax, j: &mut Job, ordinal: u64, md: &str) -> rusqlite::R
     }
     tx.commit()?;
     j.st = "fix".into();
+    j.d = next_data;
     crate::app::chg();
     Ok((id, started))
 }
@@ -4036,22 +4058,30 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
         } else {
             primary.clone()
         };
-        let md = if !st && !route_on {
-            match crate::routing::adaptive_fixer(a,j,&md,c,k)? {
-                Some(decision) => {
-                    let selected=decision["model"].as_str().ok_or_else(|| X::E("adaptive route missing model".into()))?.to_string();
-                    a.say("fixer",&format!("adaptive route: {selected} ({})",decision["reason"].as_str().unwrap_or("unknown")),Some(j.id));
-                    j.d["adaptive_route"]=decision;
-                    a.db.jd(j);
-                    selected
-                }
-                None=>md
-            }
-        } else { md };
-        let (attempt_id, attempt_started) = fix_attempt_start(a, j, k + 1, &md).map_err(|error| {
+        let route = if !st && !route_on {
+            crate::routing::adaptive_fixer(a, j, &md, c, k)?
+        } else {
+            None
+        };
+        let md = match &route {
+            Some(decision) => decision["model"]
+                .as_str()
+                .ok_or_else(|| X::E("adaptive route missing model".into()))?
+                .to_string(),
+            None => md,
+        };
+        let adaptive = route.is_some();
+        let (attempt_id, attempt_started) = fix_attempt_start_with_route(a, j, k + 1, &md, route).map_err(|error| {
             eprintln!("Fixer attempt reservation failed for job {}: {error}", j.id);
             X::Defer("Fixer attempt reservation failed; work deferred".into())
         })?;
+        if adaptive {
+            a.say(
+                "fixer",
+                &format!("adaptive route: {md} ({})", j.d["adaptive_route"]["reason"].as_str().unwrap_or("unknown")),
+                Some(j.id),
+            );
+        }
         a.st("fixer", "work", Some(j.id), "");
         a.say(
             "fixer",
