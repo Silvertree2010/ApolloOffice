@@ -7939,20 +7939,17 @@ fn mk_hunt(a: &Ax) -> bool {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let Some(r) = c.first() else { return false };
-    a.db.jnew(
-        r,
-        0,
-        "hunt",
-        &format!("Hunt for bugs in {r}"),
-        &format!("https://github.com/{r}"),
-        "ready",
-        "hunter slot",
-        json!({}),
-        None,
-        99.0,
-    );
-    a.say("hunter", &format!("starting a hunt in {r}"), None);
-    true
+    match a.db.queue_hunter(r) {
+        Ok(Some(_)) => {
+            a.say("hunter", &format!("starting a hunt in {r}"), None);
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            eprintln!("hunter creation unavailable for {r}: {error}");
+            false
+        }
+    }
 }
 
 // Never advance a persisted retry deadline. This is only an earlier

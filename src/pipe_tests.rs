@@ -3420,6 +3420,33 @@ mod t {
     }
 
     #[test]
+    fn hunter_creation_requires_durable_unique_job_and_current_policy() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 2}));
+        db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        for trigger in [
+            "create trigger corrupt_hunt before insert on jobs when new.kind='hunt' begin select raise(ignore); end",
+            "create trigger corrupt_hunt after insert on jobs when new.kind='hunt' begin update jobs set st='drop' where id=new.id; end",
+            "create trigger corrupt_hunt after insert on jobs when new.kind='hunt' begin update rp set hunt=0 where full=new.repo; end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(!mk_hunt(&a));
+            assert_eq!(a.db.try_n("select count(*) from jobs",pa![]).unwrap(),0);
+            assert_eq!(a.db.try_n("select hunt from rp where full='o/r'",pa![]).unwrap(),1);
+            assert!(a.act.lock().unwrap().is_empty());
+            assert!(a.lk.lock().unwrap().is_empty());
+            a.db.0.lock().unwrap().execute_batch("drop trigger corrupt_hunt").unwrap();
+        }
+        assert!(mk_hunt(&a));
+        assert_eq!(a.db.try_n("select count(*) from jobs where kind='hunt' and st='ready'",pa![]).unwrap(),1);
+        assert!(a.db.queue_hunter("o/r").unwrap().is_none());
+        assert!(!mk_hunt(&a));
+        assert_eq!(a.db.try_n("select count(*) from jobs",pa![]).unwrap(),1);
+    }
+
+    #[test]
     fn hunter_creation_fails_closed_when_capacity_inventory_errors() {
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"hunters": 2}));
