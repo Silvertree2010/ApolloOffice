@@ -1,5 +1,6 @@
 """Local Rust formatting preflight using the same explicit version as CI."""
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -36,6 +37,11 @@ def require_staged_format_snapshot(root):
     ).stdout.split(b"\0")
     if any(entry[:1].islower() or entry.startswith(b"S ") for entry in entries):
         raise ValueError("Formatting inputs have hidden index flags; clear flags and review/restage explicitly")
+    # An ignored file removed from the index can still affect local Rustfmt.
+    tracked = {entry[2:] for entry in entries if entry}
+    if any(path not in tracked and os.path.lexists(root / os.fsdecode(path))
+           for path in staged.split(b"\0") if path):
+        raise ValueError("Formatting input removed from the index still exists in the worktree; review and restage explicitly")
     unstaged = subprocess.run(
         ["git", "diff", *options], cwd=root, check=True, capture_output=True,
     ).stdout
