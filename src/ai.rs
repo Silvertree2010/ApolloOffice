@@ -293,6 +293,14 @@ fn observed_usage(tokens: Option<[i64; 4]>) -> UsageSnapshot {
 }
 
 fn reserve_cost(a: &Ax, request: &Ask) -> R<crate::db::ProviderUsageReceipt> {
+    reserve_cost_with_class(a, request, None)
+}
+
+fn reserve_cost_with_class(
+    a: &Ax,
+    request: &Ask,
+    codex_class: Option<bool>,
+) -> R<crate::db::ProviderUsageReceipt> {
     let repo = match (&request.repo, request.job) {
         (Some(repo), Some(job)) => {
             if a.db.jg(job).as_ref().map(|value| value.repo.as_str()) != Some(repo.as_str()) {
@@ -309,14 +317,25 @@ fn reserve_cost(a: &Ax, request: &Ask) -> R<crate::db::ProviderUsageReceipt> {
         (None, None) => String::new(),
     };
     let subscription = matches!(crate::prov::parse(&request.md).0, "cc" | "codex");
-    a.db.reserve_provider_usage(
-        request.job,
-        repo,
-        request.w.to_string(),
-        request.md.clone(),
-        subscription,
-    )
-    .map_err(|error| {
+    let result = if let Some(class) = codex_class {
+        a.db.reserve_provider_usage_checked(
+            request.job,
+            repo,
+            request.w.to_string(),
+            request.md.clone(),
+            subscription,
+            Some(class),
+        )
+    } else {
+        a.db.reserve_provider_usage(
+            request.job,
+            repo,
+            request.w.to_string(),
+            request.md.clone(),
+            subscription,
+        )
+    };
+    result.map_err(|error| {
         eprintln!("provider usage reservation failed: {error}");
         X::Defer("provider usage ledger unavailable; waiting for database recovery".into())
     })
@@ -468,15 +487,38 @@ fn owner_admission(a: &Ax, job: Option<i64>, repo: Option<&str>) -> R<()> {
     Ok(())
 }
 
+// A missing or malformed job cannot prove that a new Codex call is
+// foreground work. Read the actual payload instead of Job::of defaults.
+fn codex_low_priority(a: &Ax, o: &Ask) -> R<bool> {
+    if crate::prov::parse(&o.md).0 != "codex" {
+        return Ok(false);
+    }
+    if o.w == "hunter" {
+        return Ok(true);
+    }
+    if !matches!(o.w, "fixer" | "repro") {
+        return Ok(false);
+    }
+    let Some(id) = o.job else {
+        return Ok(false);
+    };
+    let unavailable = || X::Defer("Codex work classification unavailable".into());
+    let raw: String =
+        a.db.0
+            .lock()
+            .unwrap()
+            .query_row("select d from jobs where id=?", [id], |row| row.get(0))
+            .map_err(|_| unavailable())?;
+    crate::db::codex_job_classification(&raw).map_err(|_| unavailable())
+}
+
 pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     owner_admission(a, o.job, o.repo.as_deref())?;
     crate::routing::validate(a, &o.md)?;
     if let Some(reason) = a.provider_limit(&o.md) {
         return Err(X::Lim(reason));
     }
-    let low_priority = o.w == "hunter"
-        || (matches!(o.w, "fixer" | "repro")
-            && o.job.and_then(|id| a.db.jg(id)).is_some_and(|j| j.opt()));
+    let low_priority = codex_low_priority(a, &o)?;
     let _codex_background = a.reserve_codex_background(&o.md, low_priority)?;
     if crate::routing::enabled(a) && crate::routing::is_free(&o.md) {
         o.t = o.t.min(240);
@@ -509,7 +551,11 @@ pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     let mut dispatched = false;
     let result = match provider {
         "cc" => cc(a, o, &mut dispatched).await,
-        "codex" => codex(a, o, &mut dispatched).await,
+        "codex" => {
+            let class =
+                (matches!(o.w, "fixer" | "repro") && o.job.is_some()).then_some(low_priority);
+            codex(a, o, &mut dispatched, class).await
+        }
         _ => api(a, o, &mut dispatched).await,
     };
     // Only actual provider-call failures update cooldowns. A preflight refusal
@@ -837,7 +883,7 @@ fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> 
     Ok((txt, js))
 }
 
-async fn codex(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
+async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<(String, Value)> {
     let md = crate::prov::parse(&o.md).1;
     let rd =
         a.dd.join("run")
@@ -940,7 +986,7 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
             _ => {}
         }
     };
-    let receipt = reserve_cost(a, &o)?;
+    let receipt = reserve_cost_with_class(a, &o, class)?;
     let _ = std::fs::create_dir_all(&rd);
     if let Some(rn) = &o.rn {
         let (t, tf) = reg(a, rn);
@@ -1519,6 +1565,60 @@ mod t {
         assert_eq!(a.db.kg(key), cooldown);
     }
 
+    #[test]
+    fn codex_work_classification_rejects_unreadable_or_ambiguous_jobs() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let id = a.db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let mut request = Ask::new("fixer", "codex:".into(), "fixture".into(), "go".into());
+        request.job = Some(id);
+        assert!(!codex_low_priority(&a, &request).unwrap());
+        a.db.jset(id, &[("d", json!({"opt":true}))]);
+        assert!(codex_low_priority(&a, &request).unwrap());
+        for raw in [
+            "{",
+            "null",
+            "[]",
+            r#"{"opt":"true"}"#,
+            r#"{"opt":null}"#,
+            r#"{"opt":true,"opt":false}"#,
+            r#"{"opt":false,"opt":true}"#,
+            r#"{"opt":false,"\u006fpt":false}"#,
+        ] {
+            a.db.run(
+                "update jobs set d=? where id=?",
+                crate::pa![raw.to_string(), id],
+            );
+            assert!(matches!(codex_low_priority(&a, &request), Err(X::Defer(_))));
+            assert!(!a.codex_background_occupied());
+        }
+        a.db.jset(id, &[("d", json!({"opt":false}))]);
+        assert!(!codex_low_priority(&a, &request).unwrap());
+        request.job = Some(id + 100);
+        assert!(matches!(codex_low_priority(&a, &request), Err(X::Defer(_))));
+        request.job = Some(id);
+        a.db.run("alter table jobs rename to unavailable_jobs", crate::pa![]);
+        assert!(matches!(codex_low_priority(&a, &request), Err(X::Defer(_))));
+        a.db.run("alter table unavailable_jobs rename to jobs", crate::pa![]);
+        assert!(!codex_low_priority(&a, &request).unwrap());
+        assert_eq!(a.db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_quota_admission_blocks_before_dispatch_and_resumes_on_policy_change() {
@@ -1580,6 +1680,53 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         });
         let mut request = Ask::new("fixer", "codex:".into(), "fixture".into(), "fixture".into());
         request.job = Some(id);
+
+        for raw in [
+            "{",
+            r#"{"opt":true,"opt":false}"#,
+            r#"{"opt":false,"opt":true}"#,
+            r#"{"opt":false,"\u006fpt":false}"#,
+        ] {
+            app.db.run(
+                "update jobs set d=? where id=?",
+                crate::pa![raw.to_string(), id],
+            );
+            assert!(matches!(
+                ask1(&app, request.clone()).await,
+                Err(X::Defer(reason)) if reason.contains("work classification unavailable")
+            ));
+            assert!(!marker.exists());
+            assert!(!app.codex_background_occupied());
+            assert_eq!(
+                app.db.try_n("select count(*) from cost", vec![]).unwrap(),
+                0
+            );
+        }
+        app.db.jset(id, &[("d", json!({"opt":true}))]);
+        // A mutation during the receipt INSERT must roll back both the
+        // change and reservation, before the provider process is started.
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger mutate_codex_class after insert on cost
+             when new.job is not null
+             begin update jobs set d=json_set(d,'$.opt',json('false')) where id=new.job; end;",
+            )
+            .unwrap();
+        assert!(matches!(
+            ask1(&app, request.clone()).await,
+            Err(X::Defer(reason)) if reason.contains("provider usage ledger unavailable")
+        ));
+        assert!(!marker.exists());
+        assert!(!app.codex_background_occupied());
+        assert!(app.db.jg(id).unwrap().opt());
+        assert_eq!(
+            app.db.try_n("select count(*) from cost", vec![]).unwrap(),
+            0
+        );
+        app.db.run("drop trigger mutate_codex_class", crate::pa![]);
 
         let occupied = app.reserve_codex_background("codex:", true).unwrap();
         let blocked_by_slot = ask1(&app, request.clone()).await;

@@ -957,6 +957,16 @@ struct ProviderUsageRow {
     usage_complete: i64,
 }
 
+pub(crate) fn codex_job_classification(raw: &str) -> rusqlite::Result<bool> {
+    let payload =
+        crate::codex_usage::unique_json(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let data = payload.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
+    match data.get("opt") {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or(rusqlite::Error::InvalidQuery),
+    }
+}
+
 fn provider_usage_row_matches(
     c: &Connection,
     receipt: &ProviderUsageReceipt,
@@ -1076,10 +1086,23 @@ impl Db {
         model: String,
         subscription: bool,
     ) -> rusqlite::Result<ProviderUsageReceipt> {
+        self.reserve_provider_usage_checked(job, repo, worker, model, subscription, None)
+    }
+
+    pub(crate) fn reserve_provider_usage_checked(
+        &self,
+        job: Option<i64>,
+        repo: String,
+        worker: String,
+        model: String,
+        subscription: bool,
+        codex_class: Option<bool>,
+    ) -> rusqlite::Result<ProviderUsageReceipt> {
         if worker.trim().is_empty()
             || model.trim().is_empty()
             || job.is_some_and(|id| id <= 0)
             || (job.is_some() && repo.trim().is_empty())
+            || (codex_class.is_some() && job.is_none())
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -1103,6 +1126,21 @@ impl Db {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
+
+        let check_class = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<()> {
+            if let Some(expected) = codex_class {
+                let raw: String = tx.query_row(
+                    "select d from jobs where id=? and repo=?",
+                    rusqlite::params![receipt.job, receipt.repo],
+                    |row| row.get(0),
+                )?;
+                if codex_job_classification(&raw)? != expected {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            Ok(())
+        };
+        check_class(&tx)?;
 
         let unresolved_sql = format!(
             "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
@@ -1153,6 +1191,7 @@ impl Db {
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        check_class(&tx)?;
         tx.commit()?;
         if !provider_usage_row_matches(&c, &receipt, "reserved", false, [0; 4], None)? {
             return Err(rusqlite::Error::InvalidQuery);
@@ -6132,6 +6171,42 @@ mod strict_db_tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn codex_classification_must_match_at_durable_reservation() {
+        let db = Db::mem();
+        db.run("insert into rp(full,bud) values('o/r',0)", pa![]);
+        let id = db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({"opt":false}),
+            None,
+            0.0,
+        );
+        let reserve = |expected| {
+            db.reserve_provider_usage_checked(
+                Some(id),
+                "o/r".into(),
+                "fixer".into(),
+                "codex:".into(),
+                true,
+                Some(expected),
+            )
+        };
+        db.jset(id, &[("d", json!({"opt":true}))]);
+        assert!(reserve(false).is_err());
+        assert_eq!(db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
+        let receipt = reserve(true).unwrap();
+        assert_eq!(receipt.job, Some(id));
+        db.finish_provider_usage(&receipt, [1, 0, 0, 0], None, true)
+            .unwrap();
+        assert_eq!(db.try_n("select count(*) from cost", vec![]).unwrap(), 1);
     }
 
     #[test]
