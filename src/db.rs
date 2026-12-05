@@ -20,6 +20,7 @@ pub(crate) struct ProviderUsageReceipt {
     pub(crate) worker: String,
     pub(crate) model: String,
     pub(crate) subscription: bool,
+    codex_background: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,7 +152,7 @@ create index if not exists watcher_inbox_pending on watcher_inbox(repo,num,state
 create table if not exists watcher_outbox(id text primary key, repo text not null, num int not null, author text not null, body text not null, state text not null check(state in ('pending','uncertain','sent','cancelled')), created int not null, updated int not null);
 create index if not exists watcher_outbox_pending on watcher_outbox(state,updated);
 create index if not exists watcher_outbox_pr on watcher_outbox(repo,num,created);
-create table if not exists cost(id integer primary key, t int, day text, job int, repo text default '', w text, md text, sub int default 0, tin int default 0, tcw int default 0, tcr int default 0, tout int default 0, usd real, attempt text, state text not null default 'settled' check(state in ('reserved','settled','uncertain')), usage_complete int not null default 1 check(usage_complete in (0,1)));
+create table if not exists cost(id integer primary key, t int, day text, job int, repo text default '', w text, md text, sub int default 0, tin int default 0, tcw int default 0, tcr int default 0, tout int default 0, usd real, attempt text, state text not null default 'settled' check(state in ('reserved','settled','uncertain')), usage_complete int not null default 1 check(usage_complete in (0,1)), codex_background int check(codex_background in (0,1)));
 create index if not exists cost_day on cost(day);
 create index if not exists cost_job on cost(job);
 create table if not exists fix_attempts(id integer primary key, job int not null, attempt int not null, model text not null, started int not null, finished int, elapsed_ms int, outcome text not null default 'running', gate text not null default '');
@@ -164,7 +165,7 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 pub(crate) type CiMarkerRow = (String, String, String);
 
@@ -306,6 +307,11 @@ const LEGACY_COLUMNS: &[(&str, &str, &str)] = &[
         "usage_complete",
         "alter table cost add column usage_complete int not null default 1 check(usage_complete in (0,1))",
     ),
+    (
+        "cost",
+        "codex_background",
+        "alter table cost add column codex_background int check(codex_background in (0,1))",
+    ),
 ];
 
 fn init(c: &mut Connection) -> anyhow::Result<()> {
@@ -330,7 +336,8 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     tx.execute_batch(
         "create unique index if not exists cost_attempt_unique on cost(attempt) where attempt is not null;
          create index if not exists cost_day_repo on cost(day,repo);
-         create index if not exists cost_attempt_scope on cost(job,repo,w,md,state);",
+         create index if not exists cost_attempt_scope on cost(job,repo,w,md,state);
+         create unique index if not exists cost_codex_background_slot on cost(codex_background) where codex_background=1 and state='reserved';",
     )?;
     // SQLite may reuse a deleted maximum ROWID without AUTOINCREMENT.
     // Existing job references must never authorize a different future job.
@@ -955,6 +962,7 @@ struct ProviderUsageRow {
     usd: Option<f64>,
     state: String,
     usage_complete: i64,
+    codex_background: Option<i64>,
 }
 
 pub(crate) fn codex_job_classification(raw: &str) -> rusqlite::Result<bool> {
@@ -977,7 +985,7 @@ fn provider_usage_row_matches(
 ) -> rusqlite::Result<bool> {
     let row: Option<ProviderUsageRow> = c
         .query_row(
-            "select t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd,state,usage_complete from cost where attempt=?",
+            "select t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd,state,usage_complete,codex_background from cost where attempt=?",
             [&receipt.attempt],
             |row| {
                 Ok(ProviderUsageRow {
@@ -995,6 +1003,7 @@ fn provider_usage_row_matches(
                     usd: row.get(11)?,
                     state: row.get(12)?,
                     usage_complete: row.get(13)?,
+                    codex_background: row.get(14)?,
                 })
             },
         )
@@ -1015,6 +1024,7 @@ fn provider_usage_row_matches(
             usd,
             state: state.to_string(),
             usage_complete: i64::from(usage_complete),
+            codex_background: receipt.codex_background.map(i64::from),
         }))
 }
 
@@ -1106,6 +1116,17 @@ impl Db {
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // A durable slot counts calls, not hypothetical tokens. Legacy
+        // Codex reservations with unknown class are treated conservatively.
+        let codex_background = if crate::prov::parse(&model).0 == "codex" {
+            match worker.as_str() {
+                "hunter" => Some(true),
+                "fixer" | "repro" if job.is_some() => codex_class,
+                _ => Some(false),
+            }
+        } else {
+            None
+        };
         let receipt = ProviderUsageReceipt {
             attempt: hex::encode(rand::random::<[u8; 16]>()).to_ascii_lowercase(),
             at: now(),
@@ -1115,6 +1136,7 @@ impl Db {
             worker,
             model,
             subscription,
+            codex_background,
         };
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1141,6 +1163,23 @@ impl Db {
             Ok(())
         };
         check_class(&tx)?;
+        let check_background = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<()> {
+            if crate::prov::parse(&receipt.model).0 == "codex"
+                && receipt.codex_background != Some(false)
+            {
+                let occupied: bool = tx.query_row(
+                    "select exists(select 1 from cost where state='reserved' and attempt is not ?
+                     and (codex_background=1 or (codex_background is null and substr(md,1,6)='codex:')))",
+                    [&receipt.attempt],
+                    |row| row.get(0),
+                )?;
+                if occupied {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            Ok(())
+        };
+        check_background(&tx)?;
 
         let unresolved_sql = format!(
             "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
@@ -1174,7 +1213,7 @@ impl Db {
         }
 
         let inserted = tx.execute(
-            "insert into cost(t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd,attempt,state,usage_complete) values(?,?,?,?,?,?,?,0,0,0,0,null,?,'reserved',0)",
+            "insert into cost(t,day,job,repo,w,md,sub,tin,tcw,tcr,tout,usd,attempt,state,usage_complete,codex_background) values(?,?,?,?,?,?,?,0,0,0,0,null,?,'reserved',0,?)",
             rusqlite::params![
                 receipt.at,
                 receipt.day,
@@ -1184,6 +1223,7 @@ impl Db {
                 receipt.model,
                 i64::from(receipt.subscription),
                 receipt.attempt,
+                receipt.codex_background.map(i64::from),
             ],
         )?;
         if inserted != 1
@@ -1192,6 +1232,7 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
         check_class(&tx)?;
+        check_background(&tx)?;
         tx.commit()?;
         if !provider_usage_row_matches(&c, &receipt, "reserved", false, [0; 4], None)? {
             return Err(rusqlite::Error::InvalidQuery);
@@ -1260,7 +1301,7 @@ impl Db {
         };
 
         let updated = tx.execute(
-            "update cost set tin=?,tcw=?,tcr=?,tout=?,usd=?,state=?,usage_complete=? where attempt=? and t=? and day=? and job is ? and repo=? and w=? and md=? and sub=? and state='reserved' and usage_complete=0 and tin=0 and tcw=0 and tcr=0 and tout=0 and usd is null",
+            "update cost set tin=?,tcw=?,tcr=?,tout=?,usd=?,state=?,usage_complete=? where attempt=? and t=? and day=? and job is ? and repo=? and w=? and md=? and sub=? and codex_background is ? and state='reserved' and usage_complete=0 and tin=0 and tcw=0 and tcr=0 and tout=0 and usd is null",
             rusqlite::params![
                 tokens[0],
                 tokens[1],
@@ -1277,6 +1318,7 @@ impl Db {
                 receipt.worker,
                 receipt.model,
                 i64::from(receipt.subscription),
+                receipt.codex_background.map(i64::from),
             ],
         )?;
         if updated != 1 {
@@ -6056,7 +6098,7 @@ mod strict_db_tests {
         let version: i64 = c
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, SCHEMA_VERSION);
         let legacy: (Option<String>, String, i64, i64, i64, i64, i64, f64) = c
             .query_row(
                 "select attempt,state,usage_complete,tin,tcw,tcr,tout,usd from cost where id=7",
@@ -6100,7 +6142,7 @@ mod strict_db_tests {
         let version: i64 = c
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, SCHEMA_VERSION);
         let table_count: i64 = c
             .query_row(
                 "select count(*) from sqlite_master where type='table' and name='vet_ready_intents'",
@@ -6681,6 +6723,70 @@ mod strict_db_tests {
         );
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_background_slot_survives_reopen_and_preserves_foreground() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-codex-durable-slot-{}",
+            hex::encode(rand::random::<[u8; 8]>()),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let path = root.join("office.db");
+        let first = Db::open(&path).unwrap();
+        first.ks("set", &json!({"tokday":0,"budday":0}));
+        let second = Db::open(&path).unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(3));
+        let workers = [("codex:a", first), ("codex:b", second)].map(|(model, db)| {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                db.reserve_provider_usage(None, String::new(), "hunter".into(), model.into(), true)
+            })
+        });
+        gate.wait();
+        let results = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        let receipt = results.into_iter().find_map(Result::ok).unwrap();
+        let db = Db::open(&path).unwrap();
+        assert_eq!(receipt.codex_background, Some(true));
+        assert!(db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:c".into(), true)
+            .is_err());
+        let priority = db
+            .reserve_provider_usage(None, String::new(), "reviewer".into(), "codex:c".into(), true)
+            .unwrap();
+        let other = db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "cc:sonnet".into(), true)
+            .unwrap();
+        assert_eq!(priority.codex_background, Some(false));
+        assert_eq!(other.codex_background, None);
+        db.finish_provider_usage(&receipt, [1, 0, 0, 1], None, true)
+            .unwrap();
+        let recovered = db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:c".into(), true)
+            .unwrap();
+        assert_eq!(recovered.codex_background, Some(true));
+        db.finish_provider_usage(&recovered, [0; 4], None, false)
+            .unwrap();
+        // An uncertain terminal usage receipt is not a token estimate or an
+        // active call. The same scope remains blocked by the existing ledger.
+        assert!(db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:c".into(), true)
+            .is_err());
+        let next = db
+            .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:d".into(), true)
+            .unwrap();
+        db.finish_provider_usage(&next, [0; 4], None, true).unwrap();
+        db.finish_provider_usage(&priority, [0; 4], None, true).unwrap();
+        db.finish_provider_usage(&other, [0; 4], None, true).unwrap();
+        drop(db);
+        cleanup.cleanup().unwrap();
     }
 
     #[test]
