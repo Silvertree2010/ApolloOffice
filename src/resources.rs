@@ -260,7 +260,8 @@ mod tests {
             ("disk", json!([100, -1]), "telemetry_invalid"),
             ("temp", json!(131), "telemetry_invalid"),
         ] {
-            let mut sample = json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60});
+            let mut sample =
+                json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60});
             sample[field] = value;
             a.lv.lock().unwrap().hst.insert("local".into(), sample);
             assert!(!crate::pipe::admit(&a, "o/c", "local", third), "{field}");
@@ -268,7 +269,10 @@ mod tests {
             assert_eq!(*a.lk.lock().unwrap(), locked);
             assert_eq!(a.db.jg(third).unwrap().st, "ready");
             assert_eq!(
-                a.db.n("select count(*) from job_schedule where job=? and admitted_at>0", crate::pa![third]),
+                a.db.n(
+                    "select count(*) from job_schedule where job=? and admitted_at>0",
+                    crate::pa![third]
+                ),
                 0
             );
             assert_eq!(status(&a)["hosts"][0]["reason"], reason);
