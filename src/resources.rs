@@ -4,13 +4,17 @@ use serde_json::{json, Value};
 
 pub const PROFILES: [&str; 5] = ["manual", "economic", "balanced", "performance", "night"];
 
-fn profile(a: &App) -> String {
-    let settings = a.set();
+fn profile(settings: &Value) -> &str {
     settings["resource_profile"]
         .as_str()
         .filter(|p| PROFILES.contains(p))
         .unwrap_or("manual")
-        .to_string()
+}
+
+fn telemetry_fresh(telemetry: &Value, at: i64) -> bool {
+    telemetry["t"]
+        .as_i64()
+        .is_some_and(|t| t > 0 && t <= at && at.saturating_sub(t) <= 180_000)
 }
 
 fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64, &'static str) {
@@ -23,19 +27,18 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
     if profile == "manual" {
         return (nominal, "manual");
     }
-    let fresh = telemetry["t"]
-        .as_i64()
-        .is_some_and(|t| t > 0 && t <= at && at.saturating_sub(t) <= 180_000);
-    if !fresh {
+    if !telemetry_fresh(telemetry, at) {
         return (nominal.min(1), "telemetry_unavailable");
     }
-    let total = telemetry["mem"][0]
-        .as_f64()
-        .filter(|v| v.is_finite() && *v > 0.0);
-    let free = telemetry["mem"][1]
-        .as_f64()
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    let memory = total.zip(free).filter(|(t, f)| f <= t);
+    let memory = telemetry["mem"].as_array().and_then(|values| {
+        if values.len() != 2 {
+            return None;
+        }
+        let total = values[0].as_f64()?;
+        let free = values[1].as_f64()?;
+        (total.is_finite() && free.is_finite() && total > 0.0 && free >= 0.0 && free <= total)
+            .then_some((total, free))
+    });
     let temp = telemetry["temp"]
         .as_f64()
         .filter(|v| (0.0..=130.0).contains(v));
@@ -74,6 +77,13 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
     if memory.is_none() || cpu.is_none() || load.is_none() {
         return (nominal.min(1), "telemetry_incomplete");
     }
+    // Optional sensors may be absent on supported hosts. An explicitly
+    // malformed observation is different: do not infer full headroom from it.
+    if (!telemetry["disk"].is_null() && disk.is_none())
+        || (!telemetry["temp"].is_null() && temp.is_none())
+    {
+        return (nominal.min(1), "telemetry_invalid");
+    }
     // Balanced leaves headroom for interactive work before hard pressure.
     // Performance may use the configured ceiling until the shared hard limits.
     if profile == "balanced"
@@ -87,7 +97,8 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
 }
 
 pub fn host_capacity(a: &App, host: &str, configured: i64) -> (i64, &'static str) {
-    let p = profile(a);
+    let settings = a.set();
+    let p = profile(&settings);
     let telemetry =
         a.lv.lock()
             .unwrap()
@@ -95,7 +106,7 @@ pub fn host_capacity(a: &App, host: &str, configured: i64) -> (i64, &'static str
             .get(host)
             .cloned()
             .unwrap_or(Value::Null);
-    capacity(&p, configured, &telemetry, crate::db::now())
+    capacity(p, configured, &telemetry, crate::db::now())
 }
 
 /// Restartable CI may defer under critical pressure. Existing non-restartable
@@ -111,7 +122,11 @@ pub fn ci_capacity(a: &App, host: &str, configured: i64, restartable: bool) -> i
 }
 
 pub fn hunter_cap(a: &App, configured: i64) -> i64 {
-    match profile(a).as_str() {
+    hunter_cap_for_profile(profile(&a.set()), configured)
+}
+
+fn hunter_cap_for_profile(profile: &str, configured: i64) -> i64 {
+    match profile {
         "night" => 0,
         "economic" => configured.min(1),
         _ => configured,
@@ -120,38 +135,33 @@ pub fn hunter_cap(a: &App, configured: i64) -> i64 {
 
 /// Reports observed capacity, not a promise that a task will pass every gate.
 pub fn status(a: &App) -> Value {
-    let p = profile(a);
+    let settings = a.set();
+    let p = profile(&settings);
     let active = a.act.lock().unwrap().clone();
     let ci_active = a.sem.lock().unwrap().clone();
+    let telemetry_by_host = a.lv.lock().unwrap().hst.clone();
+    let at = crate::db::now();
     let hosts = crate::sh::hosts(a)
         .into_iter()
         .map(|h| {
-            let (cap, reason) = host_capacity(a, &h.id, h.ln);
+            let telemetry = telemetry_by_host.get(&h.id).unwrap_or(&Value::Null);
+            let (cap, reason) = capacity(p, h.ln, telemetry, at);
+            let (ci_cap, _) = capacity(p, h.ci.clamp(1, 8), telemetry, at);
             let running = active
                 .iter()
                 .filter(|s| s.split_once(' ').is_some_and(|(_, host)| host == h.id))
                 .count();
-            let telemetry =
-                a.lv.lock()
-                    .unwrap()
-                    .hst
-                    .get(&h.id)
-                    .cloned()
-                    .unwrap_or(Value::Null);
-            let at = crate::db::now();
-            let fresh = telemetry["t"]
-                .as_i64()
-                .is_some_and(|t| t > 0 && t <= at && at.saturating_sub(t) <= 180_000);
+            let fresh = telemetry_fresh(telemetry, at);
             json!({"id":h.id,"enabled":h.on,"configured_lanes":h.ln,
             "effective_lanes":if h.on {cap} else {0},"active":running,"reason":reason,
-            "configured_ci":h.ci,"effective_ci":if h.on {ci_capacity(a,&h.id,h.ci,true)} else {0},
-            "completion_ci_floor":if h.on {ci_capacity(a,&h.id,h.ci,false)} else {0},
+            "configured_ci":h.ci,"effective_ci":if h.on {ci_cap} else {0},
+            "completion_ci_floor":if h.on {ci_cap.max(1)} else {0},
             "active_ci":ci_active.get(&h.id).copied().unwrap_or(0),
             "gpu":if fresh {telemetry["gpu"].clone()} else {Value::Null},
             "telemetry_fresh":fresh})
         })
         .collect::<Vec<_>>();
-    json!({"profile":p,"hosts":hosts,"hunter_cap":hunter_cap(a,a.set()["hunters"].as_i64().unwrap_or(2).clamp(0,12))})
+    json!({"profile":p,"hosts":hosts,"hunter_cap":hunter_cap_for_profile(p,settings["hunters"].as_i64().unwrap_or(2).clamp(0,12))})
 }
 
 #[cfg(test)]
@@ -220,7 +230,65 @@ mod tests {
         );
         assert!(!crate::pipe::admit(&a, "o/c", "local", third));
         assert_eq!(a.act.lock().unwrap().len(), 2);
-        assert_eq!(status(&a)["hosts"][0]["effective_lanes"], 0);
+        let pressure = status(&a);
+        assert_eq!(pressure["hosts"][0]["effective_lanes"], 0);
+        assert_eq!(pressure["hosts"][0]["effective_ci"], 0);
+        assert_eq!(pressure["hosts"][0]["completion_ci_floor"], 1);
+
+        // A stale sample cannot restore full capacity or evict active work.
+        a.lv.lock().unwrap().hst.get_mut("local").unwrap()["t"] = json!(1);
+        assert!(!crate::pipe::admit(&a, "o/c", "local", third));
+        assert_eq!(a.act.lock().unwrap().len(), 2);
+        let stale = status(&a);
+        assert_eq!(stale["hosts"][0]["effective_lanes"], 1);
+        assert_eq!(stale["hosts"][0]["reason"], "telemetry_unavailable");
+        assert_eq!(stale["hosts"][0]["telemetry_fresh"], false);
+
+        // Missing telemetry also restricts new work without dropping a lane.
+        a.lv.lock().unwrap().hst.remove("local");
+        assert!(!crate::pipe::admit(&a, "o/c", "local", third));
+        assert_eq!(a.act.lock().unwrap().len(), 2);
+
+        // Malformed or pressured samples cannot increase admitted work.
+        let running = a.act.lock().unwrap().clone();
+        let locked = a.lk.lock().unwrap().clone();
+        for (field, value, reason) in [
+            ("mem", json!([16000, 8000, 0]), "telemetry_incomplete"),
+            ("mem", json!([16000, 100]), "critical_pressure"),
+            ("load", json!(12), "cpu_load"),
+            ("disk", json!([100, 0]), "disk_critical"),
+            ("disk", json!([100, -1]), "telemetry_invalid"),
+            ("temp", json!(131), "telemetry_invalid"),
+        ] {
+            let mut sample =
+                json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60});
+            sample[field] = value;
+            a.lv.lock().unwrap().hst.insert("local".into(), sample);
+            assert!(!crate::pipe::admit(&a, "o/c", "local", third), "{field}");
+            assert_eq!(*a.act.lock().unwrap(), running);
+            assert_eq!(*a.lk.lock().unwrap(), locked);
+            assert_eq!(a.db.jg(third).unwrap().st, "ready");
+            assert_eq!(
+                a.db.n(
+                    "select count(*) from job_schedule where job=? and admitted_at>0",
+                    crate::pa![third]
+                ),
+                0
+            );
+            assert_eq!(status(&a)["hosts"][0]["reason"], reason);
+        }
+
+        // Recovery uses the same scheduler admission path, without restart.
+        a.lv.lock().unwrap().hst.insert(
+            "local".into(),
+            json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
+        );
+        assert!(crate::pipe::admit(&a, "o/c", "local", third));
+        assert_eq!(a.act.lock().unwrap().len(), 3);
+        let recovered = status(&a);
+        assert_eq!(recovered["hosts"][0]["effective_lanes"], 4);
+        assert_eq!(recovered["hosts"][0]["active"], 3);
+        assert_eq!(recovered["hosts"][0]["telemetry_fresh"], true);
     }
 
     #[test]
@@ -300,8 +368,9 @@ mod tests {
             capacity("performance", 4, &hw, at - 1),
             (1, "telemetry_unavailable")
         );
+        hw["disk"] = Value::Null;
+        assert_eq!(capacity("performance", 4, &hw, at), (4, "profile"));
         for invalid in [
-            Value::Null,
             json!([100]),
             json!([100, 0, 0]),
             json!([0, 0]),
@@ -310,7 +379,10 @@ mod tests {
             json!([100, "0"]),
         ] {
             hw["disk"] = invalid;
-            assert_eq!(capacity("performance", 4, &hw, at), (4, "profile"));
+            assert_eq!(
+                capacity("performance", 4, &hw, at),
+                (1, "telemetry_invalid")
+            );
         }
         hw["disk"] = json!([100, 0]);
         hw["mem"][1] = json!(100);
