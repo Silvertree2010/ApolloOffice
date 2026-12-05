@@ -1,5 +1,6 @@
 """Local Rust formatting preflight using the same explicit version as CI."""
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,7 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def pinned_version(root):
-    version = (root / "quality" / "rust-version.txt").read_text(encoding="ascii").strip()
+    # Match CI's Bash command substitution and single trailing CR removal.
+    raw = (root / "quality" / "rust-version.txt").read_bytes().decode("ascii")
+    version = raw.rstrip("\n").removesuffix("\r")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("Invalid pinned Rust version")
     return version
@@ -26,6 +29,19 @@ def require_staged_format_snapshot(root):
     ).stdout
     if not staged:
         return
+    # Git diff can hide worktree changes behind assume-unchanged or
+    # skip-worktree. Such a snapshot cannot certify the staged inputs.
+    entries = subprocess.run(
+        ["git", "ls-files", "-v", "-z", "--", *FORMAT_PATHS],
+        cwd=root, check=True, capture_output=True,
+    ).stdout.split(b"\0")
+    if any(entry[:1].islower() or entry.startswith(b"S ") for entry in entries):
+        raise ValueError("Formatting inputs have hidden index flags; clear flags and review/restage explicitly")
+    # An ignored file removed from the index can still affect local Rustfmt.
+    tracked = {entry[2:] for entry in entries if entry}
+    if any(path not in tracked and os.path.lexists(root / os.fsdecode(path))
+           for path in staged.split(b"\0") if path):
+        raise ValueError("Formatting input removed from the index still exists in the worktree; review and restage explicitly")
     unstaged = subprocess.run(
         ["git", "diff", *options], cwd=root, check=True, capture_output=True,
     ).stdout
