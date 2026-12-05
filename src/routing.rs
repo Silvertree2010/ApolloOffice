@@ -216,6 +216,8 @@ fn author_history(a: &Ax, job: &crate::db::Job, at: i64) -> rusqlite::Result<Vec
          and f.outcome in ('accepted','rejected','failed')
          and case when json_valid(j.d) then
              json_type(j.d)='object'
+             and not exists(select 1 from json_each(j.d)
+                 group by key having count(*)>1)
              and coalesce(json_type(j.d,'$.cx'),'missing') in ('missing','text')
              and coalesce(json_extract(j.d,'$.cx'),'')<>'complex'
              and coalesce(json_type(j.d,'$.opt'),'missing') in ('missing','true','false')
@@ -1068,6 +1070,27 @@ mod adaptive_tests {
                 rusqlite::params!["{bad", corrupt],
             )
             .unwrap();
+        // SQLite path lookup and Value normalization can interpret duplicate
+        // class keys differently; neither interpretation is valid evidence.
+        for raw in [
+            r#"{"opt":false,"opt":true}"#,
+            r#"{"opt":true,"opt":false}"#,
+            r#"{"feat":false,"feat":true}"#,
+            r#"{"feat":true,"feat":false}"#,
+            r#"{"cx":"simple","cx":"complex"}"#,
+            r#"{"opt":false,"\u006fpt":true}"#,
+        ] {
+            let duplicate = add_job("o/r", json!({}));
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute(
+                    "update jobs set d=? where id=?",
+                    rusqlite::params![raw, duplicate],
+                )
+                .unwrap();
+            add_attempt(duplicate, "codex:", at - 2000, at - 1000, "accepted");
+        }
         let ambiguous = add_job("o/r", json!({}));
         add_attempt(ambiguous, "codex:", at - 2000, at - 1000, "accepted");
         add_attempt(ambiguous, "cc:sonnet", at - 2000, at - 1000, "accepted");
@@ -1118,6 +1141,10 @@ mod adaptive_tests {
             .unwrap();
         assert_eq!(decision["model"], "codex:");
         assert_eq!(decision["history_scope"], "optimization");
+        assert_eq!(decision["samples"].as_array().unwrap().len(), 2);
+        for row in decision["samples"].as_array().unwrap() {
+            assert_eq!(row["attempts"], 5);
+        }
         let feature = a.db.jg(add_job("o/r", json!({"feat":true}))).unwrap();
         let decision = adaptive_fixer(&a, &feature, "codex:", false, 0)
             .unwrap()
