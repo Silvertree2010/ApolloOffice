@@ -443,7 +443,7 @@ def scenario(source_binary):
             ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit"),
             True,
         )
-        holds["vet"] = False
+        holds["vet"] = True
         settings = {"md": {"guard": "cc:sonnet", "vet": "cc:sonnet"}}
         with closing(db_connection(root)) as db, db:
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(holds),))
@@ -474,6 +474,47 @@ def scenario(source_binary):
             db.execute("update jobs set title=cast(x'FF' as text) where id=4")
 
         port = api_state(root)
+        (root / "stage").write_text("candidate-read-error")
+        with running(binary, root, env, port=port) as process:
+            wait_for(
+                root,
+                process,
+                lambda: state(root, port)["w"]["vet"]["hold"] is True,
+                "candidate-read-held",
+            )
+            with closing(db_connection(root)) as db, db:
+                db.execute("alter table jobs rename to vet_fixture_jobs")
+                db.execute(
+                    "create view jobs as select * from missing_vet_fixture_jobs"
+                )
+            set_agent_hold(port, False)
+            wait_for(
+                root,
+                process,
+                lambda: "Vet candidate inventory read failed:"
+                in (root / "process.log").read_text(errors="replace"),
+                "candidate-read-error",
+                diagnostics=lambda: diagnostic_snapshot(root, port),
+            )
+            assert not list(root.glob("candidate-read-error-provider-invoked-*"))
+            assert_no_repository_gh_calls(
+                root, "candidate-read-error", allow_rate_limit_probe=True
+            )
+            assert query(root, "select st from vet_fixture_jobs where id=1") == [("vet",)]
+            assert query(root, "select count(*) from cost where job=1") == [(0,)]
+            assert query(root, "select count(*) from ev where w='vet' and j=1") == [(0,)]
+            set_agent_hold(port, True)
+            with closing(db_connection(root)) as db, db:
+                db.execute("drop view jobs")
+                db.execute("alter table vet_fixture_jobs rename to jobs")
+            print(
+                "Vet process acceptance: failed candidate read was explicit and had no provider or job effects",
+                flush=True,
+            )
+
+        holds["vet"] = False
+        with closing(db_connection(root)) as db, db:
+            db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
         (root / "stage").write_text("negative")
         with running(binary, root, env, port=port) as process:
             wait_for(
