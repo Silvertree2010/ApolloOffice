@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import uuid
 
 args = sys.argv[1:]
@@ -29,6 +30,15 @@ if result == 0 and push:
     marker = root / "push-receipt-fault"
     if not marker.exists():
         marker.touch(exist_ok=False)
+        # Keep the original process inside the dispatch until the test has
+        # killed the daemon and verified its durable pre-dispatch intent.
+        # Bounded even if the test crashes; no process can hang indefinitely.
+        deadline = time.monotonic() + 20
+        while not (root / "push-receipt-released").exists():
+            if time.monotonic() >= deadline:
+                (root / "push-receipt-gate-timed-out").touch()
+                break
+            time.sleep(0.05)
         sys.stderr.write("injected connection loss after successful Git push\n")
         sys.exit(1)
 if result == 0 and observe and (root / "push-observation-fault").is_file():

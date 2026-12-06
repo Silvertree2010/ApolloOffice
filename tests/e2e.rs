@@ -180,19 +180,22 @@ async fn full_run(pv: bool) {
             if pv { "1".into() } else { "0".into() },
         ),
     ];
-    let mut server = K(Command::new(exe)
-        .args([
-            "--data",
-            &data.display().to_string(),
-            "--port",
-            &port.to_string(),
-            "--quiet",
-        ])
-        .envs(envs.iter().cloned())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap());
+    let spawn_server = || {
+        K(Command::new(exe)
+            .args([
+                "--data",
+                &data.display().to_string(),
+                "--port",
+                &port.to_string(),
+                "--quiet",
+            ])
+            .envs(envs.iter().cloned())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap())
+    };
+    let mut server = spawn_server();
     let phase = e2e_timing(case, "fixture_setup", phase);
     let o = format!("http://127.0.0.1:{port}");
     let c = reqwest::Client::builder()
@@ -388,6 +391,84 @@ async fn full_run(pv: bool) {
     // need the next 240s retry. Keep bounded deadlines and all assertions.
     let submission_timeout = Duration::from_secs(if pv { 540 } else { 300 });
     let t0 = Instant::now();
+    // Read through a separate SQLite connection: the candidate intent must
+    // be durable before the fixture releases the original push process.
+    let read_job = || -> (String, Value) {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("office.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.busy_timeout(Duration::from_secs(2)).unwrap();
+        let (state, raw): (String, String) = db
+            .query_row("select st,d from jobs where id=?", [jid], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        (state, serde_json::from_str(&raw).unwrap())
+    };
+    let interrupted_intent = if !pv {
+        while !fk.join("push-receipt-fault").is_file() {
+            assert!(server.0.try_wait().unwrap().is_none());
+            assert!(t0.elapsed() < submission_timeout, "push was never dispatched");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (state, before) = read_job();
+        assert_eq!(state, "submit");
+        assert_eq!(before["ap"], true);
+        assert!(before["published_sha"].is_null());
+        let intent = before["fix_push_intent"].clone();
+        assert_eq!(intent["publication"]["job"], jid);
+        assert_eq!(intent["publication"]["head"], "tester/r");
+        let branch = intent["publication"]["branch"].as_str().unwrap();
+        let head = Command::new("git")
+            .args([
+                "--git-dir",
+                &rm.join("tester/r.git").display().to_string(),
+                "rev-parse",
+                &format!("refs/heads/{branch}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(head.status.success());
+        assert_eq!(
+            intent["publication"]["head_sha"],
+            String::from_utf8_lossy(&head.stdout).trim()
+        );
+        assert!(!fk.join("prs.json").is_file());
+        assert!(!fk.join("push-receipt-released").exists());
+        // Child::kill is SIGKILL on Unix and TerminateProcess on Windows.
+        // No graceful shutdown or persisted result may precede the restart.
+        server.0.kill().unwrap();
+        assert!(!server.0.wait().unwrap().success());
+        let (state, after) = read_job();
+        assert_eq!(state, "submit");
+        assert_eq!(after["fix_push_intent"], intent);
+        assert_eq!(after["ap"], true);
+        assert!(after["published_sha"].is_null());
+        std::fs::write(fk.join("push-receipt-released"), "").unwrap();
+        assert!(!fk.join("push-receipt-gate-timed-out").exists());
+        server = spawn_server();
+        let restarted = Instant::now();
+        loop {
+            assert!(server.0.try_wait().unwrap().is_none());
+            if let Ok(response) = c
+                .get(format!("{o}/api/state"))
+                .header("cookie", &ck)
+                .send()
+                .await
+            {
+                assert_eq!(response.status().as_u16(), 200);
+                break;
+            }
+            assert!(restarted.elapsed() < Duration::from_secs(30));
+            assert!(t0.elapsed() < submission_timeout);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Some(intent)
+    } else {
+        None
+    };
     loop {
         let s = get("/api/state").await;
         if let Some(x) = s["dn"].as_array().unwrap().iter().find(|x| x["id"] == jid) {
@@ -474,6 +555,21 @@ async fn full_run(pv: bool) {
         assert!(fk.join("push-receipt-fault").is_file());
         assert!(fk.join("push-observation-fault").is_file());
         assert!(fk.join("push-recovery-observed").is_file());
+        assert!(!fk.join("push-receipt-gate-timed-out").exists());
+        let (state, finished) = read_job();
+        assert_eq!(state, "done");
+        assert_eq!(finished["ap"], true);
+        let original = interrupted_intent.as_ref().unwrap();
+        assert_eq!(finished["published_sha"], original["publication"]["head_sha"]);
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("office.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let jobs: i64 = db
+            .query_row("select count(*) from jobs where repo='o/r' and kind='fix' and num=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(jobs, 1, "restart must not queue a duplicate fix");
     }
     assert_eq!(ps[0]["head_repo"], if pv { "o/r" } else { "tester/r" });
     assert_eq!(ps[0]["base"], "main");
