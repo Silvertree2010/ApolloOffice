@@ -6,6 +6,8 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
+**F05 — reconciliação de aceitação (06/12/2026):** #484 integrada em `696a2e420bd31b34bcfdd559031a210773faa9ab`, HEAD `28c1741de30432929cd93fdfdd2ce99f15603325`, [CI PR 47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows (809/735 Rust, 0 falhas, 6/1 ignorados, E2E 2/2 e instance lock 1/1 em cada plataforma; aceitação daemon Linux verde). Primeira execução Windows falhou compilação porque a fixture era Unix-only; partilhada sem retirar cobertura. [Push #483 47682321604](https://github.com/croquete1/ApolloOffice/actions/runs/47682321604) verde; [push #484 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução nesta observação: o fecho aqui proposto é candidato e só pode integrar após sucesso deste run no SHA exato. CodeRabbit skipped, sem reviews/threads externas. F05.1: rede/quota/CI, checkpoint e retry_after, backoff por progresso, wake/fallback e cancelamento; #473–484, teste de uma lane A→B→SIGKILL→A→B, prazos negativos/positivos, árvores intactas, último helper sem replay imediato. F05.2: identidade transacional, preservação de aprovação, efeitos incertos reconciliados read-only; E2E privado perde recibo de PR, público cria fork e faz push Git real antes de perda de resposta/SIGKILL, recupera com uma única publicação; daemon preserva intenções, dívida CI e motivos de espera. A prova de fallback no daemon não isola a origem da notificação; testes Rust cobrem wake e timeout separadamente. Efeitos externos testados com serviços simulados; efeitos Git locais reais. Não demonstra disponibilidade de fornecedores reais, estabilidade prolongada nem recuperação automática de mutações arbitrárias; incerteza permanece retida sem autorização nova. Estes limites não alargam os critérios F05 a F06/F07/F12/F16/F17. Contagem candidata: 23/44, 7/17 fases; 21 critérios restantes. Próximo foco F04.1/F04.2 (P0), F07.2 e F06.1/F08 conforme dependências. Não reabrir F05 sem regressão material.
+
 **F05 — consolidação para fecho (06/12/2026):** #483 integrada em `d41a225608254d3dce765a48be9a5ee403bdf8f6`; [CI final 47677396036](https://github.com/croquete1/ApolloOffice/actions/runs/47677396036) verde Ubuntu/Windows no HEAD `3f42e77147ea90e4302db24ea4262bd5f58560d9`, 808 Rust/0 falhas/6 ignorados Ubuntu; E2E público 65,17 s, privado 94,42 s; daemon real: rollback/cancelamento, A diferido → B na mesma lane → SIGKILL → A readmitido → B prazo natural, publicação conhecida/desconhecida reconciliada sem reenvio. CodeRabbit skipped; sem threads/revisões. [Push #483 47682321604](https://github.com/croquete1/ApolloOffice/actions/runs/47682321604) em execução à observação inicial; #482 push verde. Última espera de retentativa no helper ok(): eliminados dois sleeps de 15 s e replay automático do comando (inclusive escrita com resposta vazia); resultado vazio não zero adia para o checkpoint durável, falhas explícitas mantêm classificação existente, sucesso mantém conteúdo. Regressão candidata usa Git real e efeito local contado, defer persistido, checkout/HEAD preservados, deadline negativo/positivo e rejeição Git explícita. Não prova reconciliação automática de qualquer mutação arbitrária; os caminhos de preparação/staged/rebase/publicação continuam sujeitos às verificações existentes. Rust toolchain indisponível localmente, CI obrigatório. Matriz de fecho: F05.1 rede/quota/stage/CI e wake/fallback provados pelas #473–483, último helper candidato; F05.2 recuperação após restart, concorrência, aprovação, fork/push/PR únicos e razão/deadline provados pelas #474–483, validação pós-merge #483 ainda pendente. Checklist publicada 21/44 e 6/17 fases; não reabrir provas integradas sem regressão material; reconciliar os dois critérios após gates finais.
 
 **F05 — estado e wake/fallback (06/12/2026):** [Push #482 47661450375](https://github.com/croquete1/ApolloOffice/actions/runs/47661450375) verde Ubuntu/Windows na tentativa 2, SHA main `4d712b10d91047379aa014ce664425909ff3709a`. #483 CI 47662813557 Windows verde (inclui reinício durante push original), Ubuntu falhou exclusivamente um hunk Rustfmt, corrigido em `7782741340ffaf4dce004e2007c3fab01e8c7d11`. Lote complementar: recuperação de rede confirmada por geração válida emite wake, sem alterar retry_after; lanes registam notificação antes de testar rede/capacidade/pick, mantém fallback 60/20 s; gestor de lanes/cancelamentos também mantém fallback 30 s. Regressão Rust distingue resultado obsoleto, recuperação positiva e refresh saudável, verifica deadline preservado. Aceitação daemon prolonga cenário real: B readmitido naturalmente após prazo alterado apenas via SQLite sem notificação explícita, sem antecipação/restart/requeue manual, A preservado. Esta prova não identifica isoladamente qual evento acordou o daemon; teste Rust cobre evento e fallback. Sem validação Rust local, aguarda CI integral. Checklist oficial 21/44, F05.1/2 continuam abertas até provas e gates completos.
@@ -119,12 +121,12 @@
 
 | Elemento | Estado observado |
 |---|---|
-| `main` | `8bfe8f3477258c55b1682e0a8930dd73e875b1dc` |
-| PRs abertas | #430 F10 draft, HEAD `38f6e896`; #431 F04 draft, HEAD `06fdb6e8`; ambas baseadas na main observada |
-| CI #430 / #431 | Runs exatos [47346265039](https://github.com/croquete1/ApolloOffice/actions/runs/47346265039) e [47346795227](https://github.com/croquete1/ApolloOffice/actions/runs/47346795227) verdes em Ubuntu/Windows; #430 requer novo CI após atualização de teste/documentação; #431 requer nova base após #430 |
-| Outras PRs | #408, #414 e #417 integradas; nenhuma delas está aberta |
-| Reviews | Sem reviews externas submetidas em #430/#431; CodeRabbit `skipped`; revisão estática independente de #430 sem blockers no HEAD `38f6e896` |
-| Estado oficial | 19/44 critérios, 4/17 fases; os critérios F04.1/2, F07.2, F08.1/2, F09.1 e F10.2 continuam abertos |
+| `main` | `696a2e420bd31b34bcfdd559031a210773faa9ab` (#484, base da reconciliação) |
+| PRs abertas | Nenhuma antes desta PR documental |
+| CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
+| Outras PRs | #483/#484 integradas |
+| Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
+| Estado oficial | 21/44 publicados na base; candidato 23/44, 7/17 fases após reconciliação; F04.1/2, F07.2, F08.1/2 continuam abertos |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -168,12 +170,12 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F02 — Pedidos de revisão duráveis | P0 | 3/3 | Encerrada no âmbito definido |
 | F03 — Um PR Steward | P0 | 3/3 | Encerrada no âmbito definido |
 | F04 — SQLite | P0 | 1/3 | Prioridade imediata |
-| F05 — Retoma diferida e lanes | P1 | 0/2 | Pendente |
+| F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
 | F06 — Independência dos fornecedores | P1 | 1/2 | Parcial |
 | F07 — Quota Codex preventiva | P1 | 1/2 | Parcial |
 | F08 — Routing adaptativo | P1 | 0/2 | Pendente |
-| F09 — Sincronização integral | P1 | 1/2 | Parcial |
-| F10 — Fila inteligente | P1 | 2/3 | Parcial |
+| F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
+| F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
 | F11 — Recursos adaptativos | P1 | 0/2 | Pendente |
 | F12 — Isolamento | P1 | 0/2 | Pendente |
 | F13 — Aprendizagem supervisionada | P2 | 1/2 | Parcial |
@@ -181,7 +183,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F15 — Dashboard operacional | P2 | 1/3 | Parcial |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **19/44** | **25 pendentes (56,8%)** |
+| **Total** | | **23/44** | **21 pendentes (47,7%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -230,12 +232,12 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Aceitação F04:** testes Rust de produção e aceitação isolada do daemon, falhas reais/injetadas, concorrência por duas ligações, reinício/reabertura, estado anterior preservado, controlo positivo. Checklist de operações críticas auditada e lacunas bloqueantes encerradas. Atualizar cada critério individualmente com links de CI e pós-merge. Não prolongar indefinidamente a fase com melhorias periféricas sem impacto demonstrado.
 
-### F05 / P1 — Retoma diferida e lanes (0/2)
+### F05 / P1 — Retoma diferida e lanes (2/2)
 
-- [ ] **F05.1** Substituir esperas de rede/limites/CI por estados persistentes, checkpoint e `next_attempt_at`, libertar lane sem perder árvore; backoff limitado, wake por eventos e cancelamento.
-- [ ] **F05.2** Não duplicar jobs, perder aprovação ou publicar duas vezes; testar restart, concorrência, deadline e fallback; apresentar razões reais de espera.
+- [x] **F05.1** Substituir esperas de rede/limites/CI por estados persistentes, checkpoint e `next_attempt_at`, libertar lane sem perder árvore; backoff limitado, wake por eventos e cancelamento.
+- [x] **F05.2** Não duplicar jobs, perder aprovação ou publicar duas vezes; testar restart, concorrência, deadline e fallback; apresentar razões reais de espera.
 
-**Trabalho:** inventariar `sleep`/cooldowns e esperas que mantêm lanes/slots; distinguir espera de I/O já em curso de espera agendável. Reutilizar reservas/checkpoints, política de cancelamento e gates existentes. Rever `resume`, `verified_checkpoint`, scheduler, reservas de CI, outbox e recuperação. Para efeito incerto, reconciliar sem novo POST/PUT; preservar dívida CI e aprovação com identidade exata. Testar job A diferido → job B ocupa lane → A retoma após evento/prazo; SIGKILL antes/depois de intenção e recibo; cancelamento/revogação; deadline e falha do fornecedor; não duplicar árvore, job, tentativa ou publicação. Medir lane realmente libertada, não apenas mudança de estado.
+**Aceitação:** ver reconciliação F05 acima e CI #483/#484. Preservar regressões de uma lane, deadlines, wake/fallback, cancelamento, recuperação de fork/push/PR e resultado ambíguo de comando. Não reabrir sem regressão material; validação de fornecedores/produção e estabilidade permanece nas fases próprias.
 
 ### F06 / P1 — Independência dos fornecedores (1/2)
 
@@ -453,7 +455,7 @@ Regras técnicas reutilizáveis:
 ```text
 Continua o desenvolvimento do fork croquete1/ApolloOffice segundo AGENTS.md, docs/operational-roadmap.md e o documento ApolloOffice_Roadmap_Codex.md. Antes de editar, confirma o estado remoto atual, as PRs abertas, main/HEAD/base, CI e possíveis sessões/automação concorrentes. Não assumas que a fotografia de 02/12/2026 está atualizada.
 
-Começa pela conclusão segura da #403 (se ainda estiver aberta) e pelo CI pós-merge da #402. Revê o diff, valida a aceitação real e a retoma diferida; corrige lacunas materiais no mesmo lote. Depois executa até três frentes independentes: F04/F05 com prioridade P0, F07.2 e F09.1, ajustando pelos ficheiros partilhados e dependências. Audita funcionalidades existentes e fecha critérios individualmente com evidência. Não abras PRs redundantes de documentação ou formatação; entrega melhorias funcionais e regressões em lote. O objetivo é concluir os 25 critérios pendentes, não aumentar indefinidamente o número de PRs.
+Confirma o CI pós-merge da #484 e a integração do fecho documental da F05. Não reabras F05 sem regressão material. Após o fecho, executa até três frentes independentes: F04.1/F04.2 com prioridade P0, F07.2 e F06.1/F08 conforme dependências e ficheiros partilhados. Audita funcionalidades existentes e fecha critérios individualmente com evidência. Agrupa correções e regressões em lotes funcionais. O objetivo é concluir os 21 critérios pendentes após o fecho F05, não aumentar indefinidamente o número de PRs.
 
 Mantém o processo de 70% entrega funcional/aceitação, 20% validação/correções, 10% aprendizagem aplicada, adaptado ao risco. Usa a toolchain Rust pinada, preflight oficial, Rustfmt, Clippy -D warnings, testes Rust/Node/Python e gates de aceitação do workflow. Nunca reduzas checks, suprimás avisos, ignores regressões ou aumentes timeout para mascarar falhas. Corrige a causa-raiz, aprende e aplica padrões reutilizáveis também noutros consumidores relevantes.
 
