@@ -436,25 +436,6 @@ where
     .await
 }
 
-// Active work supplies its own cancellation and authorization checks. Do
-// not cancel an in-flight host probe; check again before trusting its result.
-pub async fn need_checked<C, W, Wait>(a: &Ax, w: &str, ks: &[&str], check: C, wait: W) -> R<()>
-where
-    C: Fn() -> R<()>,
-    W: Fn(u64) -> Wait,
-    Wait: std::future::Future<Output = R<()>>,
-{
-    need_checked_with(
-        a,
-        w,
-        ks,
-        |keys| async move { probe(a, &keys).await },
-        check,
-        wait,
-    )
-    .await
-}
-
 async fn need_checked_with<F, Fut, C, W, Wait>(
     a: &Ax,
     w: &str,
