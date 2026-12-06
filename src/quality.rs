@@ -232,9 +232,10 @@ pub async fn prepare(a: &Ax, j: &mut Job) -> R<()> {
             }
             plan["baseline_valid"] = json!(true);
             plan["baseline_run"] = run;
-            j.d["acceptance"] = plan;
-            j.d["acceptance_proof"] = Value::Null;
-            a.db.jd(j);
+            let mut next = j.d.clone();
+            next["acceptance"] = plan;
+            next["acceptance_proof"] = Value::Null;
+            crate::pipe::persist_worker_checkpoint(a, j, next, None)?;
             a.say(
                 "quality",
                 "independent checks frozen; behavioral failure observed on original commit",
@@ -280,8 +281,9 @@ pub async fn check(a: &Ax, j: &mut Job) -> R<String> {
         ));
     }
     let result = verdict(&j.d["acceptance"], &run, false);
-    j.d["acceptance_proof"] = json!({"candidate":at,"base":j.d["base"],"ok":result.is_ok(),"checks":j.d["acceptance"]["checks"],"designer":j.d["acceptance"]["designer"],"run":run});
-    a.db.jd(j);
+    let mut next = j.d.clone();
+    next["acceptance_proof"] = json!({"candidate":at,"base":j.d["base"],"ok":result.is_ok(),"checks":j.d["acceptance"]["checks"],"designer":j.d["acceptance"]["designer"],"run":run});
+    crate::pipe::persist_worker_checkpoint(a, j, next, None)?;
     match result {
         Ok(()) => {
             a.say(

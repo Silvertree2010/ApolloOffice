@@ -333,11 +333,17 @@ fn model_usage_update(j: &Job, md: &str) -> Option<Value> {
     }
 }
 
-fn use_(a: &Ax, j: &mut Job, md: &str) {
+fn use_(a: &Ax, j: &mut Job, md: &str) -> R<()> {
     if let Some(next) = model_usage_update(j, md) {
-        j.d = next;
-        a.db.jd(j);
+        persist_worker_checkpoint(a, j, next, None)?;
     }
+    Ok(())
+}
+
+fn persist_author(a: &Ax, j: &mut Job, md: &str) -> R<()> {
+    let mut next = model_usage_update(j, md).unwrap_or_else(|| j.d.clone());
+    next["author"] = json!(md);
+    persist_worker_checkpoint(a, j, next, None)
 }
 
 fn trs(j: &Job) -> Vec<String> {
@@ -1361,9 +1367,7 @@ async fn repro(a: &Ax, j: &mut Job) -> R<()> {
     let mut reproduction_feedback=String::new();
     for (attempt, md) in ms.into_iter().enumerate() {
         crate::routing::event(a, Some(j.id), "repro", attempt, &md, &reproduction_feedback);
-        if let Some(next) = model_usage_update(j, &md) {
-            persist_worker_checkpoint(a, j, next, None)?;
-        }
+        use_(a, j, &md)?;
         a.st("repro", "work", Some(j.id), "");
         a.say("repro", &format!("{} {} {}", crate::prov::name(&md), if planning { "planning" } else { "reproducing" }, j.tag()), Some(j.id));
         let mut o = Ask::new("repro", md, P(if planning { "plan" } else { "repro" }), format!("{p}\n{}",wrap("previous-reproduction-diagnostic",&reproduction_feedback)));
@@ -1746,8 +1750,9 @@ async fn verify(a: &Ax, j: &mut Job, f: &Value) -> R<String> {
         let fl = Regex::new(r"(?i)FAIL|panicked|assert|Error|expected|^not ok\b").unwrap();
         let pl = Regex::new(r"(?i)\bok\b|pass|✓").unwrap();
         let opt = j.opt();
-        j.d["proof"] = json!({"a_exit":ae,"b_exit":be,"test_commit":at,"fix_commit":b,"command":tc,"a": ao.lines().filter(|x| if opt { pl.is_match(x) } else { fl.is_match(x) }).take(6).collect::<Vec<_>>().join("\n"), "b": bo.lines().filter(|x| pl.is_match(x)).take(6).collect::<Vec<_>>().join("\n")});
-        a.db.jd(j);
+        let mut next = j.d.clone();
+        next["proof"] = json!({"a_exit":ae,"b_exit":be,"test_commit":at,"fix_commit":b,"command":tc,"a": ao.lines().filter(|x| if opt { pl.is_match(x) } else { fl.is_match(x) }).take(6).collect::<Vec<_>>().join("\n"), "b": bo.lines().filter(|x| pl.is_match(x)).take(6).collect::<Vec<_>>().join("\n")});
+        persist_worker_checkpoint(a, j, next, None)?;
     }
     if !r.is_empty() {
         return Ok(r);
@@ -1960,6 +1965,7 @@ async fn ci_with_policy(a: &Ax, j: &mut Job) -> R<String> {
     // A CI wait must be restartable. Legacy rows without proof are held
     // for recovery, not allowed to occupy a lane or start unverified CI.
     begin_ci_state(a, j)?;
+    j.st = "ci".into();
     if !(verified_checkpoint(j) || pr_ci_checkpoint(j).is_some() || j.kind == "mergecheck") {
         return Err(X::Defer("CI candidate lacks a restartable checkpoint; recover proof before admission".into()));
     }
@@ -2959,6 +2965,13 @@ async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bo
                             .map(|v| !v.is_empty())
                             .unwrap_or(false)) =>
             {
+                let mut next = j.d.clone();
+                next[if diagnostic {
+                    "last_diagnosis"
+                } else {
+                    "last_review"
+                }] = json!({"model": md,"verdict": js,"t":now()});
+                persist_worker_checkpoint(a, j, next, None)?;
                 if !diagnostic {
                     crate::routing::lesson(
                         a,
@@ -2969,12 +2982,6 @@ async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bo
                         &df,
                     );
                 }
-                j.d[if diagnostic {
-                    "last_diagnosis"
-                } else {
-                    "last_review"
-                }] = json!({"model": md,"verdict": js,"t":now()});
-                a.db.jd(j);
                 result = Some(js);
                 break;
             }
@@ -3726,9 +3733,7 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
     let base = j.s("base");
     let br = j.s("br");
     let resume = staged_resume(a, j, &base, &br).await?;
-    use_(a, j, md);
-    j.d["author"] = json!(md);
-    a.db.jd(j);
+    persist_author(a, j, md)?;
 
     let RedState { tc, ts, red_files, test_commit, title: red_title } = match resume {
         Resume::Finished(js) => return Ok(Some(js)),
@@ -4348,8 +4353,10 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
                 }
             }
         } else {
-            use_(a, j, &md);
-            j.d["author"] = json!(md);
+            if let Err(error) = persist_author(a, j, &md) {
+                fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
+                return Err(error);
+            }
             let approved = crate::routing::approved_context(a, &j.repo);
             let prompt = fixp(a, j, &fb, &approved);
             if attempt_id > 0 {
@@ -4408,14 +4415,15 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             }
             return drop(format!("Fixer gave up: {g}"));
         }
+        let mut next = j.d.clone();
+        next["f0"] = js.clone();
+        next["k"] = json!(k);
+        persist_worker_checkpoint(a, j, next, None)?;
         a.say(
             "fixer",
             &format!("done: {}", js["title"].as_str().unwrap_or("")),
             Some(j.id),
         );
-        j.d["f0"] = js.clone();
-        j.d["k"] = json!(k);
-        a.db.jd(j);
         a.flow("fixer", "ci", "proof");
         let verification = if j.kind == "review" {
             vrev(a, j, &js).await
@@ -4425,7 +4433,9 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
         fb = match verification {
             Ok(value) => value,
             Err(e) => {
-                fix_attempt_finish(a, j.id, attempt_id, attempt_started, "failed", "verification")?;
+                if !matches!(e, X::Defer(_)) {
+                    fix_attempt_finish(a, j.id, attempt_id, attempt_started, "failed", "verification")?;
+                }
                 return Err(e);
             }
         };
@@ -4731,7 +4741,7 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
             Some(j.id),
         );
         let md = a.md("fixer");
-        use_(a, j, &md);
+        use_(a, j, &md)?;
         let mut o = Ask::new("fixer", md, P("rebase"), format!("Repository {}. The rebase of pull request branch {} (PR #{}: {}) onto origin/{mn} stopped with conflicts in:\n{fs}\n\nResolve every conflict, `git add` the files and run `GIT_EDITOR=true git rebase --continue`; repeat until the rebase is finished. Do not add other changes. Run targeted builds and tests for touched files. Finish with a clean tree: `git status --porcelain` must print nothing. Then answer only with JSON {{\"title\": \"one line on how you resolved it\"}} or {{\"give_up\": \"reason\"}}.", j.repo, j.s("br"), j.pr.unwrap_or(0), wrap("title", &j.title)));
         o.job = Some(j.id);
         o.rn = rn(a, j);
@@ -4804,7 +4814,7 @@ async fn finish_rebase_validation(a: &Ax, j: &mut Job) -> R<()> {
         .await
         .unwrap_or_default();
         let md = a.md("reviewer");
-        use_(a, j, &md);
+        use_(a, j, &md)?;
         let mut o = Ask::new("reviewer", md, P("rebrev"), format!("PR #{} {}\nResolution note: {note}\n\ngit range-diff (old PR commits vs rebased commits):\n{df}\n\nFinal diff {mn}..HEAD:\n{fd}", j.pr.unwrap_or(0), wrap("title", &j.title)));
         o.job = Some(j.id);
         o.ef = Some("medium");
@@ -6785,10 +6795,26 @@ async fn desc(a: &Ax, j: &mut Job) -> R<Value> {
     Ok(js)
 }
 
+// CI admission takes &Job. Both recovery entry points must synchronize
+// the worker against the committed observation before verifying a candidate.
+fn sync_resumed_ci(a: &Ax, j: &mut Job) -> R<()> {
+    kill(a, j)?;
+    let observed = observe_worker_retry(a, j)
+        .map_err(|error| X::Defer(format!("CI resume observation unavailable: {error}")))?;
+    if !(j.st == "ci" || (j.st == "ready" && j.d["rs"] == true))
+        || observed.job.st != "ci" || observed.job.d != j.d
+        || observed.job.title != j.title || observed.job.url != j.url || observed.job.why != j.why
+    {
+        return Err(X::Defer("CI resume observation changed".into()));
+    }
+    j.st = "ci".into();
+    Ok(())
+}
+
 // Older active rows may predate the durable regression proof. Rebuild that
 // proof on the reserved, unchanged checkout before admitting repository CI.
 async fn restore_legacy_ci_proof(a: &Ax, j: &mut Job, f: &Value) -> R<()> {
-    kill(a, j)?;
+    sync_resumed_ci(a, j)?;
     if j.kind != "fix" || j.d["sq"] == true || !f.is_object()
         || !crate::db::valid_git_sha(&j.s("base")) || j.h().is_empty() || j.s("br").is_empty()
     {
@@ -6819,6 +6845,7 @@ async fn restore_legacy_ci_proof(a: &Ax, j: &mut Job, f: &Value) -> R<()> {
 }
 
 async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
+    sync_resumed_ci(a, j)?;
     a.say(
         "ci",
         &format!("[{}] resuming {} after a restart", j.h(), j.tag()),
@@ -6876,7 +6903,9 @@ async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
     let mut fb = match crate::quality::check(a, j).await {
         Ok(value) => value,
         Err(e) => {
-            fix_attempt_finish_active(a, j, "failed", "verification")?;
+            if !matches!(e, X::Defer(_)) {
+                fix_attempt_finish_active(a, j, "failed", "verification")?;
+            }
             return Err(e);
         }
     };
