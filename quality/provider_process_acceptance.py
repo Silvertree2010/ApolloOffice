@@ -18,6 +18,7 @@ from watcher_process_acceptance import (
     acceptance_directory,
     db_connection,
     isolated_network,
+    terminate_acceptance_process_groups,
 )
 
 
@@ -49,6 +50,11 @@ def provider(name):
     else:
         return 98
     (root / f"{stage}-{name}-{role}").touch()
+    if stage == "crash-reservation":
+        # The daemon is killed only after this real CLI dispatch and the
+        # committed receipt are observed. Never emit a terminal event here.
+        time.sleep(60)
+        return 97
     if stage == "fallback":
         # Observe the durable admission while the real provider call is live.
         rows = query(root, "select v from kv where k=?", (f"provider:cooldown:{name}",))
@@ -205,6 +211,65 @@ def token_budget_acceptance(binary, root, env, primary, alternate):
     )
 
 
+def assert_receipt_restart_blocked(binary, root, env, stage):
+    """Prove a restart attempts admission but does not dispatch or settle."""
+    before = query(root, "select * from cost order by id")
+    tokens = query(root, "select * from tok order by day,w")
+    assert before, "the negative control requires a persisted receipt"
+    try:
+        run_stage(
+            binary, root, env, stage,
+            lambda: (
+                pending(root)
+                and event(root, "provider usage ledger unavailable")
+                and query(root, "select analysis_ticket from watcher_retry") == [(None,)]
+            ) or bool(list(root.glob(f"{stage}-call-*"))),
+        )
+    finally:
+        terminate_acceptance_process_groups(root)
+    assert not list(root.glob(f"{stage}-call-*")), "duplicate provider dispatch"
+    assert event(root, "provider usage ledger unavailable")
+    assert pending(root)
+    assert query(root, "select analysis_ticket from watcher_retry") == [(None,)]
+    assert query(root, "select * from cost order by id") == before
+    assert query(root, "select * from tok order by day,w") == tokens
+    for table in ("jobs", "cm", "watcher_outbox"):
+        assert query(root, f"select count(*) from {table}") == [(0,)], table
+    assert not list(root.glob("post-*"))
+
+
+def crash_reservation_acceptance(binary, root, env, primary, alternate, model):
+    crash_root, crash_env = isolated_failure_fixture(root, env, "crash-reservation")
+    settings = json.loads(query(crash_root, "select v from kv where k='set'")[0][0])
+    settings.update({"adaptive_support_routing": False, "free_first": False,
+                     "tokday": 0, "budday": 0})
+    with closing(db_connection(crash_root)) as db, db:
+        db.execute("delete from kv where k in (?,?)",
+                   (f"provider:cooldown:{primary}", f"provider:cooldown:{alternate}"))
+        db.execute("update kv set v=? where k='set'", (json.dumps(settings),))
+    assert query(crash_root, "select count(*) from cost") == [(0,)]
+    stage = "crash-reservation"
+    expected = [("guard", "o/r", model, "reserved", 0)]
+    try:
+        run_stage(
+            binary, crash_root, crash_env, stage,
+            lambda: (crash_root / f"{stage}-{primary}-guard").exists()
+            and query(crash_root,
+                      "select w,repo,md,state,usage_complete from cost") == expected,
+        )
+    finally:
+        # CLI children have their own process groups. Cleanup must also cover
+        # this nested fixture root, not just the parent acceptance directory.
+        terminate_acceptance_process_groups(crash_root)
+    assert pending(crash_root)
+    assert len(list(crash_root.glob(f"{stage}-call-{primary}-*"))) == 1
+    assert not list(crash_root.glob(f"{stage}-call-{alternate}-*"))
+    assert query(crash_root, "select w,repo,md,state,usage_complete from cost") == expected
+    assert query(crash_root, "select count(*) from tok") == [(0,)]
+    assert_receipt_restart_blocked(binary, crash_root, crash_env, "restart-reserved")
+    print(f"F07 receipt crash: {primary} reserved receipt survives SIGKILL; no duplicate dispatch", flush=True)
+
+
 def scenario(source_binary, primary, alternate, free_first=False):
     with acceptance_directory(prefix="apollo-provider-") as directory:
         root = Path(directory)
@@ -266,6 +331,7 @@ def scenario(source_binary, primary, alternate, free_first=False):
             db.execute("insert into kv(k,v) values(?,?)", (f"provider:cooldown:{alternate}", cooldown))
         no_dispatch("both-blocked")
         if not free_first:
+            crash_reservation_acceptance(binary, root, env, primary, alternate, models[primary])
             token_budget_acceptance(binary, root, env, primary, alternate)
         if free_first:
             assert event(root, "free-first attempts exhausted")
@@ -349,10 +415,11 @@ def scenario(source_binary, primary, alternate, free_first=False):
             assert query(root, "select count(*) from watcher_outbox") == [(0,)]
             assert query(root, "select count(*) from cost where state='uncertain' and usage_complete=0 and md=?",
                          (models[primary],)) == [(1,)]
+            assert_receipt_restart_blocked(binary, root, env, "restart-uncertain")
             with closing(db_connection(root)) as db, db:
                 db.execute("insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
                            (f"provider:cooldown:{primary}", cooldown))
-            print(f"F04 provider usage: {primary} incomplete usage persisted; no acknowledgement or fallback", flush=True)
+            print(f"F04 provider usage: {primary} incomplete usage persisted across restart; no acknowledgement or duplicate dispatch", flush=True)
         run_stage(binary, root, env, "fallback",
                   lambda: query(root, "select state from watcher_inbox") == [("done",)])
         guard_probe = json.loads((root / f"fallback-{alternate}-guard-probe.json").read_text())
