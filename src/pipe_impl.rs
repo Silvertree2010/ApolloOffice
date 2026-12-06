@@ -825,23 +825,86 @@ async fn check_human_review_remote(j: &Job) -> R<()> {
     check_human_review_snapshot(j, &remote)
 }
 
+// Keep the durable checkout reservation until the actual branch has been
+// observed and selected. An unavailable branch is not permission to reset it.
+async fn restore_prepared_checkout(a: &Ax, j: &mut Job) -> R<bool> {
+    let br = j.s("br");
+    let base = j.s("base");
+    if br.is_empty() && base.is_empty() && !has_staged_checkpoint(j) {
+        return Ok(false);
+    }
+    if br.is_empty() || !crate::db::valid_git_sha(&base) || j.h().is_empty() {
+        return Err(X::Defer("Prepared checkout identity incomplete; manual reconciliation required".into()));
+    }
+    let reference = format!("refs/heads/{br}");
+    let head = ok(a, j, &format!("git rev-parse --verify {}", q(&reference)), 60)
+        .await
+        .map_err(|error| X::Defer(format!("Prepared branch unavailable; checkout preserved: {error}")))?;
+    if !crate::db::valid_git_sha(&head) {
+        return Err(X::Defer("Prepared branch identity invalid; checkout preserved".into()));
+    }
+    kill(a, j)?;
+    if x(a, j, &format!("git merge-base --is-ancestor {} {}", q(&base), q(&head)), 60).await.c != 0 {
+        return Err(X::Defer("Prepared branch no longer descends from its base; checkout preserved".into()));
+    }
+    ok(a, j, &format!("git checkout -q {}", q(&br)), 120).await?;
+    if ok(a, j, "git rev-parse HEAD", 60).await? != head {
+        return Err(X::Defer("Prepared branch changed during checkout".into()));
+    }
+    if j.kind == "fix" && has_staged_checkpoint(j) && !j.d["repro"].is_object() {
+        return Err(X::Defer("Staged reproduction checkpoint unavailable; checkout preserved".into()));
+    }
+    let mut next = j.d.clone();
+    next.as_object_mut().unwrap().remove("rp");
+    let phase = (j.kind == "fix" && j.d["repro"].is_object() && j.st == "ready").then_some("repro");
+    persist_recovery_metadata(a, j, next, phase)?;
+    Ok(true)
+}
+
+// Compare and persist the exact worker observation, including its identity,
+// before releasing a checkpoint or admitting a recovered phase.
+fn persist_recovery_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&str>) -> R<()> {
+    kill(a, j)?;
+    let result = (|| -> rusqlite::Result<String> {
+        let observed = observe_worker_retry(a, j)?;
+        let old = &observed.job;
+        if old.d != j.d || !next.is_object()
+            || !matches!(old.st.as_str(), "ready" | "repro" | "fix" | "ci" | "review" | "gate" | "hunt")
+            || (phase.is_some() && !(phase == Some("repro") && old.st == "ready" && j.kind == "fix"))
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let state = phase.unwrap_or(&old.st).to_string();
+        let data = next.to_string();
+        let at = now();
+        let mut c = a.db.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !fix_acceptance_allowed(&tx, j)? || tx.execute(
+            "update jobs set st=?1,d=?2,t1=?3 where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9 and st=?10 and d=?11 and t1=?12",
+            rusqlite::params![state,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0,old.st,observed.raw_data,observed.updated_at],
+        )? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let exact: bool = tx.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6 and st=?7 and d=?8 and t1=?9)",
+            rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,state,data,at], |row| row.get(0),
+        )?;
+        if !exact || !fix_acceptance_allowed(&tx, j)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        Ok(state)
+    })();
+    j.st = result.map_err(|error| X::Defer(format!("Recovery checkpoint transition unavailable: {error}")))?;
+    j.d = next;
+    crate::app::chg();
+    Ok(())
+}
+
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     crate::net::need_once_checked(a, &[&j.h(), "gh"], || kill(a, j)).await?;
-    if j.d["rp"].as_bool().unwrap_or(false) {
-        j.d.as_object_mut().unwrap().remove("rp");
-        a.db.jd(j);
-        let br = j.s("br");
-        if !br.is_empty()
-            && x(
-                a,
-                j,
-                &format!("git rev-parse -q --verify refs/heads/{}", q(&br)),
-                60,
-            )
-            .await
-            .c == 0
-        {
-            ok(a, j, &format!("git checkout -q {}", q(&br)), 120).await?;
+    if j.d["rp"] == true {
+        if restore_prepared_checkout(a, j).await? {
             a.say(
                 "repro",
                 &format!("[{}] resuming {} on its existing clone", j.h(), j.tag()),
@@ -849,6 +912,9 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
             );
             return Ok(());
         }
+        let mut next = j.d.clone();
+        next.as_object_mut().unwrap().remove("rp");
+        persist_recovery_metadata(a, j, next, None)?;
     }
     let su = rp(a, &j.repo)["setup"]
         .as_str()
@@ -1738,7 +1804,81 @@ fn errs(o: &str) -> String {
     format!("{}\n----\n{}", h.join("\n"), crate::sh::last(o, 4000))
 }
 
+// PR operations have different proof shapes from two-commit fixes. Bind
+// their tested candidate to the original request before waiting for a CI slot.
+fn pr_ci_checkpoint(j: &Job) -> Option<(String, String)> {
+    let cp = &j.d["pr_ci_checkpoint"];
+    let head = cp["candidate"].as_str()?;
+    let tree = cp["tree"].as_str()?;
+    (matches!(j.kind.as_str(), "review" | "rebase")
+        && j.pr.is_some_and(|number| number > 0)
+        && cp["job"] == j.id && cp["repo"] == j.repo && cp["kind"] == j.kind
+        && cp["number"] == json!(j.pr) && cp["t0"] == j.t0
+        && cp["host"] == j.h() && !j.h().is_empty()
+        && cp["branch"] == j.s("br") && !j.s("br").is_empty()
+        && cp["source"] == j.s("old") && crate::db::valid_git_sha(&j.s("old"))
+        && cp["base"] == j.s("base") && crate::db::valid_git_sha(&j.s("base"))
+        && cp["head_repo"] == j.s("head") && !j.s("head").is_empty()
+        && crate::db::valid_git_sha(head) && crate::db::valid_git_sha(tree)
+        && (if j.kind == "review" { j.d["f0"].is_object() } else { j.d["f"].is_object() })
+        && j.d["sq"] != true)
+        .then(|| (head.to_string(), tree.to_string()))
+}
+
+async fn prepare_pr_ci_checkpoint(a: &Ax, j: &mut Job) -> R<()> {
+    kill(a, j)?;
+    check_review_checkout(j, &j.s("old"))?;
+    if j.kind == "rebase" {
+        steward_rebase_work_authorized(&a.db, j)?;
+    }
+    if !j.d["pr_ci_checkpoint"].is_null() {
+        let expected = pr_ci_checkpoint(j).ok_or_else(|| X::Defer("PR candidate checkpoint invalid; manual reconciliation required".into()))?;
+        return require_ci_snapshot(&expected, &ci_snapshot(a, j).await?);
+    }
+    if ok(a, j, "git symbolic-ref --short HEAD", 60).await? != j.s("br")
+        || !ok(a, j, "git status --porcelain", 60).await?.is_empty()
+    {
+        return drop("PR candidate is not on its clean prepared branch");
+    }
+    let (candidate, tree) = ci_snapshot(a, j).await?;
+    let mut next = j.d.clone();
+    next["pr_ci_checkpoint"] = json!({
+        "job": j.id, "repo": j.repo, "kind": j.kind, "number": j.pr,
+        "t0": j.t0, "host": j.h(), "branch": j.s("br"), "source": j.s("old"),
+        "base": j.s("base"), "head_repo": j.s("head"), "candidate": candidate, "tree": tree
+    });
+    let mut proposed = j.clone();
+    proposed.d = next.clone();
+    if pr_ci_checkpoint(&proposed).is_none() {
+        return drop("PR candidate checkpoint identity incomplete");
+    }
+    persist_recovery_metadata(a, j, next, None)
+}
+
+async fn resume_pr_candidate(a: &Ax, j: &Job) -> R<(String, String)> {
+    kill(a, j)?;
+    check_review_checkout(j, &j.s("old"))?;
+    if j.kind == "rebase" {
+        steward_rebase_work_authorized(&a.db, j)?;
+    }
+    let expected = pr_ci_checkpoint(j).ok_or_else(|| X::Defer("PR candidate checkpoint invalid; manual reconciliation required".into()))?;
+    let reference = format!("refs/heads/{}", j.s("br"));
+    let branch = ok(a, j, &format!("git rev-parse --verify {}", q(&reference)), 60)
+        .await
+        .map_err(|error| X::Defer(format!("PR candidate checkout unavailable: {error}")))?;
+    if branch != expected.0 || !ok(a, j, "git status --porcelain", 60).await?.is_empty() {
+        return Err(X::Defer("PR candidate checkout changed; manual reconciliation required".into()));
+    }
+    kill(a, j)?;
+    ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
+    require_ci_snapshot(&expected, &ci_snapshot(a, j).await?)?;
+    Ok(expected)
+}
+
 async fn ci(a: &Ax, j: &mut Job) -> R<String> {
+    if matches!(j.kind.as_str(), "review" | "rebase") {
+        prepare_pr_ci_checkpoint(a, j).await?;
+    }
     ci_with_policy(a,j,true).await
 }
 
@@ -1748,7 +1888,7 @@ async fn ci_with_policy(a: &Ax, j: &mut Job, allow_defer:bool) -> R<String> {
         &format!("[{}] waiting for the build slot", j.h()),
         Some(j.id),
     );
-    let restartable = allow_defer && (verified_checkpoint(j) || j.kind=="mergecheck");
+    let restartable = allow_defer && (verified_checkpoint(j) || pr_ci_checkpoint(j).is_some() || j.kind=="mergecheck");
     if restartable {
         // The candidate is committed and can be rechecked. Do not keep the
         // lane while another build occupies all CI slots.
@@ -3541,6 +3681,8 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
                 Ok(v) => v,
                 Err(X::Back(e)) => return Err(X::Back(e)),
                 Err(X::Drop(e)) => return Err(X::Drop(e)),
+                Err(X::Defer(e) | X::Lim(e) | X::Net(e)) => return Err(X::Defer(e)),
+                Err(e @ X::Host(_, _)) => return Err(e),
                 Err(e) => { *fb = format!("RED attempt failed: {e}. Inspect the tree and write a failing test."); return Ok(None); }
             };
             a.st("fixer", "idle", None, "");
@@ -3585,6 +3727,8 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
             Ok(v) => v,
             Err(X::Back(e)) => return Err(X::Back(e)),
             Err(X::Drop(e)) => return Err(X::Drop(e)),
+            Err(X::Defer(e) | X::Lim(e) | X::Net(e)) => return Err(X::Defer(e)),
+            Err(e @ X::Host(_, _)) => return Err(e),
             Err(e) => { *fb = format!("GREEN attempt failed: {e}. The failing test is committed; implement the fix."); continue; }
         };
         a.st("fixer", "idle", None, "");
@@ -3676,11 +3820,15 @@ fn fix_attempt_start_with_route(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut next_data = durable_data;
+    let cleared_checkpoint = j.kind == "review"
+        && next_data.as_object_mut().unwrap().remove("pr_ci_checkpoint").is_some();
     let encoded = if let Some(decision) = route {
         if decision["model"].as_str() != Some(md) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         next_data["adaptive_route"] = decision;
+        next_data.to_string()
+    } else if cleared_checkpoint {
         next_data.to_string()
     } else {
         raw_data.clone()
@@ -3899,7 +4047,7 @@ fn finish_fix_acceptance_tx(
     expected_attempt: Option<(i64, i64)>,
 ) -> rusqlite::Result<()> {
     let invalid = || rusqlite::Error::InvalidQuery;
-    if j.kind != "fix" || !f.is_object() {
+    if !matches!(j.kind.as_str(), "fix" | "review") || !f.is_object() || (staged && j.kind != "fix") {
         return Err(invalid());
     }
     if staged {
@@ -4015,6 +4163,7 @@ fn finish_fix_acceptance(
     staged: bool,
     expected_attempt: Option<(i64, i64)>,
 ) -> R<()> {
+    kill(a, j)?;
     finish_fix_acceptance_tx(&a.db, j, f, staged, expected_attempt).map_err(|error| {
         eprintln!("Fixer acceptance persistence failed for job {}: {error}", j.id);
         X::Defer("Fixer acceptance could not be saved; work deferred".into())
@@ -4025,6 +4174,9 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
     kill(a, j)?;
     if staged_conflict(a, j) {
         return drop("staged TDD pilot requires free_first OFF: free-first routing would replace the configured FIXER/REVIEWER. Disable free_first for this installation or remove the repo from staged_repos.".to_string());
+    }
+    if has_staged_checkpoint(j) && !staged(a, j) {
+        return Err(X::Defer("Staged checkpoint retained; restore the authorized staged policy before resuming".into()));
     }
     crate::quality::prepare(a, j).await?;
     let mut fb = fb0;
@@ -4115,6 +4267,7 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
                     // A staged checkpoint can still be resumed; do not score a deferral as a failure.
                     return Err(X::Defer(e));
                 }
+                Err(e @ X::Host(_, _)) => return Err(e),
                 Err(X::Drop(e)) => {
                     fix_attempt_finish(a, j.id, attempt_id, attempt_started, "failed", "staged")?;
                     return Err(X::Drop(e));
@@ -4426,6 +4579,16 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     let fx = j.s("fx");
     j.d["f"] = json!({"title": if fx.is_empty() { format!("Rebase onto {mn}") } else { format!("Rebase onto {mn}: {fx}") }, "tests": [], "test_cmd": j.s("test_cmd"), "cause": "", "fix": ""});
     a.db.jd(j);
+    finish_rebase_validation(a, j).await
+}
+
+// Resume only after the clean rebase candidate was bound to its original
+// source and target; never run git rebase again to recover a CI wait.
+async fn finish_rebase_validation(a: &Ax, j: &mut Job) -> R<()> {
+    kill(a, j)?;
+    steward_rebase_work_authorized(&a.db, j)?;
+    let mn = j.s("mn");
+    let fx = j.s("fx");
     let tc = j.s("test_cmd");
     if !tc.is_empty() && !Regex::new(crate::mcp::BAD).unwrap().is_match(&tc) {
         let (e, _) = run_t(a, j, "HEAD", &tc, &[]).await;
@@ -4570,7 +4733,7 @@ async fn revalidate_gate_ci(a: &Ax, j: &mut Job) -> R<()> {
     if j.d["proof"]["fix_commit"].as_str() != Some(expected.0.as_str()) {
         return drop("Gate regression proof does not match candidate");
     }
-    let c = ci_with_policy(a, j, false).await?;
+    let c = ci_with_policy(a, j, true).await?;
     if !c.is_empty() {
         return drop(rbw(j, &c));
     }
@@ -4591,7 +4754,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         &format!("pre-push gate for {}", j.tag()),
         Some(j.id),
     );
-    if verified_checkpoint(j) || restartable_submit {
+    if verified_checkpoint(j) || pr_ci_checkpoint(j).is_some() || restartable_submit {
         crate::net::need_once_checked(a, &["gh", &j.h()], || kill(a, j)).await?;
     } else {
         job_need(a,j,"submit",&["gh",&j.h()]).await?;
@@ -4610,7 +4773,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
             60,
         )
         .await
-        .map_err(X::E)?;
+        .map_err(|error| X::Defer(format!("PR gate observation unavailable: {error}")))?;
         if p["state"] != "OPEN" {
             return drop("PR is no longer open");
         }
@@ -5757,7 +5920,26 @@ fn submission_stage_can_defer(a: &Ax, j: &Job) -> R<bool> {
     }
     Ok(current.st == "submit"
         || (current.st == "gate" && current.d == j.d
-            && (j.st == "submit" || verified_checkpoint(&current))))
+            && (j.st == "submit" || verified_checkpoint(&current) || pr_ci_checkpoint(&current).is_some())))
+}
+
+fn prepared_checkpoint(j: &Job) -> bool {
+    matches!(j.kind.as_str(), "fix" | "hunt")
+        && !j.h().is_empty() && !j.s("br").is_empty()
+        && crate::db::valid_git_sha(&j.s("base"))
+}
+
+fn stage_can_defer(a: &Ax, j: &Job, w: &str) -> R<bool> {
+    if w == "submit" {
+        return submission_stage_can_defer(a, j);
+    }
+    let current = observe_worker_retry(a, j)
+        .map_err(|error| X::Defer(format!("Stage retry checkpoint unavailable: {error}")))?
+        .job;
+    kill(a, &current)?;
+    Ok(current.st == "ready"
+        || prepared_checkpoint(&current)
+        || pr_ci_checkpoint(&current).is_some())
 }
 
 async fn stage<T, F, Fu>(a: &Ax, j: &Job, w: &str, mut f: F) -> R<T>
@@ -5770,7 +5952,7 @@ where
         match f().await {
             Ok(v) => return Ok(v),
             Err(X::Lim(m)) | Err(X::Net(m))
-                if w == "submit" && submission_stage_can_defer(a, j)? =>
+                if stage_can_defer(a, j, w)? =>
             {
                 return Err(X::Defer(m));
             }
@@ -6159,8 +6341,32 @@ async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
         &format!("[{}] resuming {} after a restart", j.h(), j.tag()),
         Some(j.id),
     );
-    ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
+    let pr_candidate = if matches!(j.kind.as_str(), "review" | "rebase") {
+        Some(resume_pr_candidate(a, j).await?)
+    } else {
+        ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
+        None
+    };
+    if j.kind == "rebase" {
+        let base = j.s("base");
+        let mn = j.s("mn");
+        let current = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
+        if rebase_target(j, &mn, &current)? != base
+            || x(a, j, &format!("git merge-base --is-ancestor {} HEAD", q(&base)), 60).await.c != 0
+        {
+            return Err(X::Defer("Rebase candidate base changed; manual reconciliation required".into()));
+        }
+        finish_rebase_validation(a, j).await?;
+        return Ok(j.d["f"].clone());
+    }
     let mut f = j.d["f0"].clone();
+    if let Some(expected) = &pr_candidate {
+        let proof = vrev(a, j, &f).await?;
+        if !proof.is_empty() {
+            return drop(format!("Deferred review proof no longer valid: {proof}"));
+        }
+        require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
+    }
     if j.d["deferred_checkpoint"]=="verified" {
         // Recheck exact branch identity AND rerun regression proof before the
         // regular resume gates. A checkout changed while waiting is rejected.
@@ -6221,7 +6427,17 @@ async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
     if !fb.is_empty() {
         return fix(a, j, fb, k + 1).await;
     }
-    let staged_acceptance = j.kind == "fix" && (staged(a, j) || has_staged_checkpoint(j));
+    let staged_acceptance = if j.kind == "fix" && staged(a, j) && !has_staged_checkpoint(j) {
+        // A later gate wait can occur after staged settlement cleared the
+        // RED/GREEN records. Require the previous accepted attempt in that case.
+        let attempts = fix_attempt_rows(&a.db.0.lock().unwrap(), j.id)
+            .map_err(|error| X::Defer(format!("Accepted staged attempt unavailable: {error}")))?;
+        !(verified_checkpoint(j) && j.d["f"].is_object()
+            && attempts.iter().all(|attempt| attempt.finished.is_some())
+            && attempts.last().is_some_and(|attempt| attempt.outcome == "accepted"))
+    } else {
+        j.kind == "fix" && has_staged_checkpoint(j)
+    };
     finish_fix_acceptance(a, j, &f, staged_acceptance, None)?;
     Ok(f)
 }
@@ -6455,14 +6671,21 @@ async fn go(a: &Ax, id: i64, h: &str) {
             let mut jj = j.clone();
             resume(a, &mut jj).await?;
             j = jj;
-            j.d.as_object_mut().unwrap().remove("rs");
-            j.d.as_object_mut().unwrap().remove("deferred_checkpoint");
-            a.db.jd(&j);
+            let mut next = j.d.clone();
+            for key in ["rs", "rp", "deferred_checkpoint"] {
+                next.as_object_mut().unwrap().remove(key);
+            }
+            persist_recovery_metadata(a, &mut j, next, None)?;
             kill(a, &j)?;
             let mut jj = j.clone();
             gate(a, &mut jj).await?;
             j = jj;
             kill(a, &j)?;
+            if matches!(j.kind.as_str(), "review" | "rebase") || j.s("pt").is_empty() || j.s("pb").is_empty() {
+                mkbody(a, &mut j).await?;
+                j.d["pbase"] = json!(j.s("base"));
+                a.db.jd(&j);
+            }
         } else {
             let mut jj = j.clone();
             stage(a, &j, "repro", || {
@@ -6503,7 +6726,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
                     j.repo
                 )));
             }
-            if j.kind == "fix" {
+            if j.kind == "fix" && !(rpp && j.st == "repro" && j.d["repro"].is_object()) {
                 stage(a, &j, "repro", || race(a, &j, "before repro")).await?;
                 let mut jj = j.clone();
                 stage(a, &j, "repro", || {
@@ -6797,7 +7020,10 @@ pub fn recover(a: &Ax) -> rusqlite::Result<()> {
                 continue;
             }
         }
-        if kd == "fix" && ["ci", "review", "gate", "submit"].contains(&st.as_str()) && d["h"].is_string() && d["br"].is_string() {
+        if matches!(kd.as_str(), "review" | "rebase") && d["pr_ci_checkpoint"].is_object() {
+            d["rs"] = json!(true);
+            d["deferred_checkpoint"] = json!("candidate");
+        } else if kd == "fix" && ["ci", "review", "gate", "submit"].contains(&st.as_str()) && d["h"].is_string() && d["br"].is_string() {
             d["rs"] = json!(true);
         } else if (kd == "fix" || kd == "hunt") && d["h"].is_string() {
             d["rp"] = json!(true);
@@ -7229,10 +7455,13 @@ fn mark_deferred_checkpoint(j: &mut Job, initial_submit: bool, was_resume: bool,
     if initial_submit || j.st=="submit" {
         j.st="submit".into();
         j.d["deferred_checkpoint"]=json!("submit");
+    } else if matches!(j.kind.as_str(), "review" | "rebase") && j.d["pr_ci_checkpoint"].is_object() {
+        j.d["rs"] = json!(true);
+        j.d["deferred_checkpoint"] = json!("candidate");
     } else if verified_checkpoint(j) && (was_resume || matches!(j.st.as_str(),"ci"|"gate"|"review")) {
         j.d["rs"]=json!(true);
         j.d["deferred_checkpoint"]=json!("verified");
-    } else if was_prep {
+    } else if was_prep || prepared_checkpoint(j) || (j.kind == "fix" && has_staged_checkpoint(j)) {
         j.d["rp"]=json!(true);
         j.d["deferred_checkpoint"]=json!("prep");
     } else {
@@ -7271,7 +7500,8 @@ fn deferred_checkout_available(a:&Ax,repo:&str,host:&str,id:i64)->bool {
     let Ok(target) = checkout_target(a, host) else { return false; };
     let rows=a.db.try_all("select id,json_extract(d,'$.h') host from jobs
         where repo=? and id<>? and st in ('ready','submit')
-        and json_extract(d,'$.deferred_checkpoint') in ('verified','prep','submit')",
+        and (json_extract(d,'$.deferred_checkpoint') in ('verified','prep','submit','candidate')
+             or json_extract(d,'$.rp')=1 or json_extract(d,'$.rs')=1)",
         pa![repo.to_string(),id]);
     // Missing or malformed host configuration cannot prove distinct checkouts.
     rows.is_ok_and(|rows|rows.iter().all(|r|r["host"].as_str().is_some_and(|h|checkout_target(a,h).is_ok_and(|other| other!=target))))
