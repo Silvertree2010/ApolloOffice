@@ -1244,12 +1244,34 @@ impl Db {
         };
         check_background(&tx)?;
 
+        // Legacy unprefixed Claude models and explicit cc: names resolve
+        // to the same provider/model. Preserve raw receipt identity, but
+        // never admit a duplicate through an equivalent spelling.
+        let (provider, model_name) = crate::prov::parse(&receipt.model);
+        let equivalent_model = if provider == "cc" {
+            let explicit = format!("cc:{model_name}");
+            if receipt.model != explicit {
+                explicit
+            } else if crate::prov::parse(&model_name) == (provider, model_name.clone()) {
+                model_name
+            } else {
+                receipt.model.clone()
+            }
+        } else {
+            receipt.model.clone()
+        };
         let unresolved_sql = format!(
-            "select exists(select 1 from cost where job is ? and repo=? and w=? and md=? and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
+            "select exists(select 1 from cost where job is ? and repo=? and w=? and md in (?,?) and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
         );
         let unresolved: bool = tx.query_row(
             &unresolved_sql,
-            rusqlite::params![receipt.job, receipt.repo, receipt.worker, receipt.model],
+            rusqlite::params![
+                receipt.job,
+                receipt.repo,
+                receipt.worker,
+                receipt.model,
+                equivalent_model
+            ],
             |row| row.get(0),
         )?;
         if unresolved {
@@ -6740,6 +6762,75 @@ mod strict_db_tests {
             )
             .is_err());
         assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+    }
+
+    #[test]
+    fn equivalent_claude_names_share_durable_receipt_scope() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-provider-alias-{}",
+            hex::encode(rand::random::<[u8; 8]>()),
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let path = root.join("office.db");
+        let first = Db::open(&path).unwrap();
+        first.ks("set", &json!({"tokday":0,"budday":0}));
+        let second = Db::open(&path).unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(3));
+        let workers = [("sonnet", first), ("cc:sonnet", second)].map(|(model, db)| {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                db.reserve_provider_usage(None, String::new(), "guard".into(), model.into(), true)
+            })
+        });
+        gate.wait();
+        let results = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(rusqlite::Error::InvalidQuery)))
+                .count(),
+            1
+        );
+        let receipt = results.into_iter().find_map(Result::ok).unwrap();
+        let db = Db::open(&path).unwrap();
+        let reserve = |model: &str| {
+            db.reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                model.into(),
+                crate::prov::parse(model).0 == "cc",
+            )
+        };
+        assert_eq!(db.try_n("select count(*) from cost", pa![]).unwrap(), 1);
+        assert!(reserve("sonnet").is_err());
+        assert!(reserve("cc:sonnet").is_err());
+        db.finish_provider_usage(&receipt, [1, 0, 0, 0], None, false)
+            .unwrap();
+        assert!(reserve("sonnet").is_err());
+        assert!(reserve("cc:sonnet").is_err());
+        // Distinct providers and genuinely different models remain eligible.
+        let other = reserve("anthropic:sonnet").unwrap();
+        db.finish_provider_usage(&other, [1, 0, 0, 0], Some(0.0), true)
+            .unwrap();
+        let other = reserve("cc:anthropic:sonnet").unwrap();
+        db.finish_provider_usage(&other, [1, 0, 0, 0], None, true)
+            .unwrap();
+        let other = reserve("opus").unwrap();
+        db.finish_provider_usage(&other, [1, 0, 0, 0], None, true)
+            .unwrap();
+        let other = reserve("cc:opus").unwrap();
+        db.finish_provider_usage(&other, [1, 0, 0, 0], None, true)
+            .unwrap();
+        assert_eq!(db.try_n("select count(*) from cost", pa![]).unwrap(), 5);
+        drop(db);
+        cleanup.cleanup().unwrap();
     }
 
     #[test]
