@@ -5310,14 +5310,20 @@ mod t {
     #[tokio::test]
     async fn provider_reconciliation_inventory_is_authenticated_bounded_and_read_only() {
         let db = crate::db::Db::mem();
-        db.0.lock().unwrap().execute_batch(
-            "insert into cost(id,state,usage_complete) values
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into cost(id,state,usage_complete) values
                 (-1,'settled',0),(0,'settled',1),(101,'uncertain',0);
              with recursive n(i) as (select 1 union all select i+1 from n where i<100)
              insert into cost(id,state,usage_complete) select i,'reserved',0 from n;
              update cost set repo=printf('%0600d',1) where id=-1;",
-        ).unwrap();
-        db.run("insert into ses(id,exp) values('fixture',?)", pa![now() + 60_000]);
+            )
+            .unwrap();
+        db.run(
+            "insert into ses(id,exp) values('fixture',?)",
+            pa![now() + 60_000],
+        );
         let before = db.try_all("select * from cost order by id", pa![]).unwrap();
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -5333,7 +5339,10 @@ mod t {
             h(State(a.clone()), builder.body(Body::empty()).unwrap())
         };
         let path = "/api/provider-reconciliation";
-        assert_eq!(request(path, false).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            request(path, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
         let response = request(path, true).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 262_144).await.unwrap();
@@ -5372,7 +5381,8 @@ mod t {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            a.db.try_all("select * from cost order by id", pa![]).unwrap(),
+            a.db.try_all("select * from cost order by id", pa![])
+                .unwrap(),
             before
         );
         a.db.run("alter table cost rename to unavailable_cost", pa![]);
