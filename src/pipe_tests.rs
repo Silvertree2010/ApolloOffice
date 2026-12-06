@@ -4593,6 +4593,16 @@ mod t {
         let mut other = intent.clone();
         other["publication"]["head"] = json!("other/r");
         assert!(fix_push_publication(&waiting,&other).is_err());
+        // A policy change during resume must not turn a recorded push into
+        // a fresh approval preview or clean its reserved checkout.
+        a.db.run("update rp set mode='ask' where full='o/r'",pa![]);
+        let mut revoked = waiting.d.clone();
+        revoked["ap"] = json!(false);
+        a.db.jset(id,&[("d",revoked)]);
+        let mut job = a.db.jg(id).unwrap();
+        assert!(matches!(submit(&a,&mut job).await,Err(X::Defer(reason)) if reason.contains("authorization changed")));
+        assert_eq!(a.db.jg(id).unwrap().st,"submit");
+        assert_eq!(a.db.jg(id).unwrap().d["fix_push_intent"],intent);
     }
 
     #[cfg(unix)]
