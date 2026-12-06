@@ -5948,6 +5948,36 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         (a, id, dd, repo)
     }
 
+    #[tokio::test]
+    async fn silent_worker_failure_defers_once_without_replaying_command() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let job = a.db.jg(id).unwrap();
+        let head = ok(&a, &job, "git rev-parse HEAD", 60).await.unwrap();
+        assert_eq!(head, job.s("base"));
+        // Simulate an ambiguous response after an actual local side effect.
+        // The previous wrapper dispatched this command three times.
+        let result = ok(&a, &job, "printf x >> attempts.txt; exit 1", 60).await;
+        assert!(matches!(result, Err(X::Defer(reason)) if reason.contains("outcome unavailable")));
+        assert_eq!(std::fs::read_to_string(repo.join("attempts.txt")).unwrap(), "x");
+        let observed = a.db.observe_retry(id).unwrap();
+        let mut deferred = observed.job.clone();
+        let delay = deferred_delay(&mut deferred, false, false, false);
+        let deadline = now() + delay;
+        a.db.defer_host_retry(&observed, &deferred, deadline, "worker command outcome unavailable").unwrap();
+        let saved = a.db.jg(id).unwrap();
+        assert_eq!(saved.st, "ready");
+        assert_eq!(saved.d["deferred_checkpoint"], "prep");
+        assert_eq!(saved.s("br"), job.s("br"));
+        assert_eq!(ok(&a, &saved, "git rev-parse HEAD", 60).await.unwrap(), head);
+        assert_eq!(std::fs::read_to_string(repo.join("attempts.txt")).unwrap(), "x");
+        assert!(!a.db.schedule_eligible(id, "o/r", deadline - 1).unwrap());
+        assert!(a.db.schedule_eligible(id, "o/r", deadline).unwrap());
+        // A genuine Git rejection remains a failure, not a fake success.
+        let rejected = ok(&a, &saved, "git rev-parse --verify refs/heads/does-not-exist", 60).await;
+        assert!(matches!(rejected, Err(X::E(_))));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn staged_verification_logs_are_isolated_for_concurrent_jobs_with_same_id() {
