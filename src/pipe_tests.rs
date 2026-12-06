@@ -825,45 +825,42 @@ mod t {
     }
 
     #[tokio::test]
-    async fn saturated_ci_slot_wait_observes_cancellation_and_capacity_release() {
+    async fn legacy_ci_admission_defers_without_waiting_and_observes_cancellation() {
         let db = crate::db::Db::mem();
         db.run("insert into hs(id,ci,on_) values('fixture-ci',1,1)", pa![]);
+        db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+        let id = db.jnew("o/r", 1, "fix", "fixture", "", "ci", "", json!({
+            "h":"fixture-ci","br":"candidate","base":"a".repeat(40),"ap":true
+        }), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(
-            db,
-            std::env::temp_dir(),
-            1,
-            "x".into(),
+            db, std::env::temp_dir(), 1, "x".into(),
         ));
-        let j = Job::of(json!({"id":42,"kind":"fix","d":{"h":"fixture-ci"}}));
-        assert!(try_slot(&a, &j.h(), false));
-        let waiting = slot(&a, &j);
-        tokio::pin!(waiting);
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
-        a.db.ks("kill:42", &json!(true));
-        wake_ci_slots();
-        assert!(matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
-                .await
-                .unwrap(),
-            Err(X::Drop(_))
-        ));
+        let mut j = a.db.jg(id).unwrap();
+        assert!(try_slot(&a, &j.h(), true));
+        assert!(matches!(ci(&a, &mut j).await, Err(X::Defer(reason)) if reason.contains("restartable checkpoint")));
         assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&1));
-        a.db.ks("kill:42", &json!("invalid"));
-        assert!(matches!(slot(&a, &j).await, Err(X::Defer(_))));
-        assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&1));
-
-        a.db.ks("kill:42", &json!(false));
-        let waiting = slot(&a, &j);
-        tokio::pin!(waiting);
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        a.db.ks(&format!("kill:{id}"), &json!(true));
+        assert!(matches!(ci(&a, &mut j).await, Err(X::Drop(_))));
+        a.db.ks(&format!("kill:{id}"), &json!("invalid"));
+        assert!(matches!(ci(&a, &mut j).await, Err(X::Defer(_))));
+        a.db.ks(&format!("kill:{id}"), &json!(false));
+        let wake = crate::app::SCHEDULE_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         unslot(&a, &j.h());
-        tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&1));
+        tokio::time::timeout(std::time::Duration::from_secs(3), wake).await.unwrap();
+        assert!(try_slot(&a, &j.h(), true));
         unslot(&a, &j.h());
         assert_eq!(a.sem.lock().unwrap().get(&j.h()), Some(&0));
+        let observed = a.db.observe_retry(id).unwrap();
+        let mut retry = observed.job.clone();
+        let delay = deferred_delay(&mut retry, false, false, false);
+        a.db.defer_host_retry(&observed, &retry, now()+delay, "missing proof").unwrap();
+        let saved = a.db.jg(id).unwrap();
+        assert_eq!(saved.st, "ready");
+        assert_eq!(saved.d["rs"], true);
+        assert_eq!(saved.d["ap"], true);
+        assert_eq!(saved.d["deferred_checkpoint"], "legacy_ci");
     }
 
     #[tokio::test]
@@ -2938,35 +2935,12 @@ mod t {
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_ci_releases_build_capacity() {
-        let root = std::env::temp_dir().join(format!(
-            "apollo-ci-cancel-{}",
-            hex::encode(rand::random::<[u8; 8]>())
-        ));
-        std::fs::create_dir_all(root.join("work/o__r")).unwrap();
-        let db = crate::db::Db::mem();
-        db.ks("set", &json!({"free_first":true}));
-        db.run(
-            "insert into hs(id,on_,ci) values('local',1,1)",
-            crate::pa![],
-        );
-        db.run(
-            "insert into rp(full,ci) values('o/r','sleep 30')",
-            crate::pa![],
-        );
-        let id = db.jnew(
-            "o/r",
-            0,
-            "fix",
-            "test",
-            "",
-            "ci",
-            "",
-            json!({"h":"local"}),
-            None,
-            0.0,
-        );
-        let a = std::sync::Arc::new(crate::app::App::new(db, root.clone(), 1, "x".into()));
+        let (a, id, root, repo) = staged_fixture();
+        a.db.run("update rp set ci='sleep 30' where full='o/r'", pa![]);
         let mut job = a.db.jg(id).unwrap();
+        job.d["f0"] = json!({});
+        job.d["proof"] = json!({"b_exit":0,"fix_commit":head_sha(&repo)});
+        a.db.jd(&job);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), ci(&a, &mut job))
                 .await
@@ -6774,6 +6748,47 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
         assert_eq!(observe_local_rebase(&a,&recovered,&target).await.unwrap(),RebaseLocalState::Conflicted);
         std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_ci_recovers_real_regression_proof_before_deferring_for_capacity() {
+        let (a, id, root, repo) = staged_fixture();
+        let mut job = a.db.jg(id).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
+        git(&["add", "t/sum_test.sh"]);
+        git(&["commit", "-qm", "test"]);
+        std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap();
+        git(&["add", "add.sh"]);
+        git(&["commit", "-qm", "fix"]);
+        let candidate = head_sha(&repo);
+        let description = json!({"title":"Add instead of subtract","test_cmd":"bash t/run.sh","tests":["sum"]});
+        job.d["f0"] = description.clone();
+        job.d["ap"] = json!(true);
+        a.db.jd(&job);
+        a.db.jset(id, &[("st", json!("ci"))]);
+        recover(&a).unwrap();
+        let mut job = a.db.jg(id).unwrap();
+        assert!(job.d["rs"] == true && !verified_checkpoint(&job));
+        a.db.resume_ci_state(&job).unwrap();
+        assert!(try_slot(&a, "local", true));
+        restore_legacy_ci_proof(&a, &mut job, &description).await.unwrap();
+        assert_eq!(job.d["proof"]["fix_commit"], candidate);
+        assert_eq!(job.d["ap"], true);
+        assert!(matches!(ci(&a, &mut job).await, Err(X::Defer(reason)) if reason.contains("CI capacity")));
+        assert_eq!(a.sem.lock().unwrap().get("local"), Some(&1));
+        unslot(&a, "local");
+        let observed = a.db.observe_retry(id).unwrap();
+        let mut retry = observed.job.clone();
+        let delay = deferred_delay(&mut retry, false, true, false);
+        a.db.defer_host_retry(&observed, &retry, now()+delay, "CI capacity").unwrap();
+        assert_eq!(a.db.jg(id).unwrap().d["deferred_checkpoint"], "verified");
+        assert_eq!(head_sha(&repo), candidate);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
