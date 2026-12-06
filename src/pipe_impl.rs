@@ -4676,7 +4676,8 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     );
     let target = if recovering {
         let target = rebase_intent_target(j)?;
-        persist_recovery_metadata(a, j, j.d.clone(), Some("fix"))?;
+        let data = j.d.clone();
+        persist_recovery_metadata(a, j, data, Some("fix"))?;
         target
     } else {
         pull(
@@ -4714,11 +4715,10 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
         let mut next = j.d.clone();
         next["rebase_intent"]["resolution_started"] = json!(true);
         persist_recovery_metadata(a, j, next, None)?;
-        let fs = x(a, j, "git diff --name-only --diff-filter=U", 60)
-            .await
-            .o
-            .trim()
-            .to_string();
+        let fs = rebase_read(a, j, "git diff --name-only --diff-filter=U").await?;
+        if fs.is_empty() {
+            return Err(X::Defer("Conflict paths changed before resolution; checkout preserved".into()));
+        }
         kill(a, j)?;
         steward_rebase_work_authorized(&a.db, j)?;
         a.say(
@@ -4733,7 +4733,11 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
         o.rn = rn(a, j);
         o.turns = 80;
         o.t = 90 * 60;
-        let (_, js) = ask(a, o).await?;
+        let (_, js) = match ask(a, o).await {
+            Ok(value) => value,
+            Err(error @ X::Drop(_)) => return Err(error),
+            Err(error) => return Err(X::Defer(format!("Conflict resolution outcome unavailable; checkout preserved: {error}"))),
+        };
         if js.is_null() || js["give_up"].is_string() {
             x(a, j, "git rebase --abort", 60).await;
             return drop(format!(
@@ -4741,43 +4745,13 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
                 js["give_up"].as_str().unwrap_or("no answer")
             ));
         }
-        if x(
-            a,
-            j,
-            "test -d .git/rebase-merge -o -d .git/rebase-apply",
-            60,
-        )
-        .await
-        .c == 0
-        {
-            x(a, j, "git rebase --abort", 60).await;
-            return drop("rebase left unfinished");
-        }
         resolution = js["title"].as_str().unwrap_or("resolved conflicts").to_string();
     } else if recovering && j.d["rebase_intent"]["resolution_started"] == true && resolution.is_empty() {
         resolution = "recovered conflict resolution; independent review required".into();
     }
-    if x(
-        a,
-        j,
-        &format!("git merge-base --is-ancestor {} HEAD", q(&target)),
-        60,
-    )
-    .await
-    .c != 0
-    {
-        return drop("branch is not on top of the default branch after rebase");
-    }
-    let dt = ok(a, j, "git status --porcelain", 60).await?;
-    if !dt.is_empty() {
-        return drop(format!(
-            "working tree not clean after rebase: {}",
-            dt.lines().take(5).collect::<Vec<_>>().join(", ")
-        ));
-    }
-    let current_base = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
+    let current_base = rebase_read(a, j, &format!("git rev-parse origin/{}", q(&mn))).await?;
     if rebase_target(j, &mn, &current_base)? != target {
-        return drop("Fetched rebase base changed during execution; manual review required");
+        return Err(X::Defer("Fetched rebase base changed during execution; checkout preserved".into()));
     }
     kill(a, j)?;
     steward_rebase_work_authorized(&a.db, j)?;
@@ -6870,8 +6844,20 @@ async fn go(a: &Ax, id: i64, h: &str) {
             // Do not run prep, setup or checkout cleanup over an unresolved
             // rebase intent. Reconcile its exact local Git state first.
             job_network_probe(a, &j).await?;
-            reb(a, &mut j).await?;
-            gate(a, &mut j).await?;
+            j = stage(a, &j, "fixer", || {
+                let mut candidate = j.clone();
+                async move {
+                    reb(a, &mut candidate).await?;
+                    Ok(candidate)
+                }
+            }).await?;
+            j = stage(a, &j, "submit", || {
+                let mut candidate = j.clone();
+                async move {
+                    gate(a, &mut candidate).await?;
+                    Ok(candidate)
+                }
+            }).await?;
             mkbody(a, &mut j).await?;
             j.d["pbase"] = json!(j.s("base"));
             a.db.jd(&j);
