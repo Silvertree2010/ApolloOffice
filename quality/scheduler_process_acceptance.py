@@ -275,11 +275,29 @@ def lane_deferral_scenario(source_binary):
 
         with running(binary, root, env) as process:
             wait_for(root, process, a_deferred_again, "A readmitted after SIGKILL and due deadline")
-        after, replay = state()
-        assert [row[0] for row in replay] == [1, 2, 1], replay
-        assert after[1] == before_restart[1], "B must not be replayed before its deadline"
-        check_waiting(after, (2, 1))
-        print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; trees preserved", flush=True)
+            after, replay = state()
+            assert [row[0] for row in replay] == [1, 2, 1], replay
+            assert after[1] == before_restart[1], "B must not be replayed before its deadline"
+            check_waiting(after, (2, 1))
+
+            # A direct SQLite change emits no in-process scheduler wake.
+            # Let this deadline expire naturally with the same daemon alive:
+            # no manual requeue, no restart and no forced admission.
+            with closing(db_connection(root)) as db, db:
+                deadline = int(time.time() * 1000) + 2_000
+                db.execute("update job_schedule set retry_after=? where job=2", (deadline,))
+
+            def b_deferred_again():
+                rows, admissions = state()
+                return len(admissions) >= 4 and rows[1][3] > rows[1][5] > after[1][5]
+
+            wait_for(root, process, b_deferred_again, "B natural retry deadline without explicit wake")
+            final, final_admissions = state()
+            assert [row[0] for row in final_admissions] == [1, 2, 1, 2], final_admissions
+            assert final_admissions[-1][1] >= deadline, final_admissions
+            assert final[0] == after[0], "A must not be replayed before its deadline"
+            check_waiting(final, (2, 2))
+        print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; natural B deadline without explicit wake; trees preserved", flush=True)
 
 
 def publication_recovery_scenario(source_binary, unknown_number=False):

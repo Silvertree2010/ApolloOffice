@@ -9017,8 +9017,13 @@ async fn lane(a: Ax, h: String, k: i64) {
         for w in ["repro", "fixer", "submit"] {
             a.held(w).await;
         }
+        // Register before the network/capacity checks as well as pick, so
+        // recovery or a released slot cannot be lost before the idle wait.
+        let wake = crate::app::SCHEDULE_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         if !a.net(&h) {
-            sl(60_000).await;
+            wait_for_lane_event(wake, 60_000).await;
             continue;
         }
         // Capacity reservation: when a host has two or more lanes, the top lane
@@ -9026,7 +9031,7 @@ async fn lane(a: Ax, h: String, k: i64) {
         // never starved by continuous hunting.
         let effective = crate::resources::host_capacity(&a,&h,x.ln).0;
         if effective == 0 || k > effective {
-            sl(20_000).await;
+            wait_for_lane_event(wake, 20_000).await;
             continue;
         }
         let reserve_for_fixes = effective >= 2 && k == effective;
@@ -9035,11 +9040,6 @@ async fn lane(a: Ax, h: String, k: i64) {
             && !a.drain.load(std::sync::atomic::Ordering::Relaxed)
             && mk_hunt(&a)
         {}
-        // Register before pick so a queue change during remote I/O is not
-        // lost between the failed admission and the idle wait.
-        let wake = crate::app::SCHEDULE_WAKE.notified();
-        tokio::pin!(wake);
-        wake.as_mut().enable();
         let scan_started = now();
         let Some(id) = pick(&a, &h, !reserve_for_fixes).await else {
             // A retry can become due during pick's remote reads. Keep that
@@ -9247,6 +9247,9 @@ fn settle_hunter_results(a: &Ax) -> rusqlite::Result<usize> {
 
 pub async fn lanes(a: Ax) {
     loop {
+        let wake = crate::app::SCHEDULE_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         if let Err(error) = settle_queued_cancellations(&a) {
             eprintln!("queued cancellation settlement unavailable: {error}");
         }
@@ -9308,7 +9311,9 @@ pub async fn lanes(a: Ax) {
                 }
             }
         }
-        sl(30_000).await;
+        // Cancellation/host/queue changes can request an earlier pass; the
+        // periodic fallback still settles jobs when notifications are lost.
+        wait_for_lane_event(wake, 30_000).await;
     }
 }
 

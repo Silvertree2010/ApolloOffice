@@ -245,7 +245,8 @@ fn publish_probe_results(
     ks: &[String],
     tickets: Vec<u64>,
     v: Vec<(bool, Option<serde_json::Value>)>,
-) {
+) -> bool {
+    let mut recovered = false;
     let mut l = a.lv.lock().unwrap();
     let mut probes = PROBES.lock().unwrap();
     let mut f = FAIL.lock().unwrap();
@@ -270,12 +271,24 @@ fn publish_probe_results(
         if !ok {
             l.hst.remove(k);
         }
-        if l.o.net.insert(k.clone(), n < 2) == Some(false) && n == 0 && k != "gh" && k != "an" {
-            let (a2, id) = (a.clone(), k.clone());
-            tokio::spawn(async move { crate::sh::orph(&a2, &id).await });
+        if l.o.net.insert(k.clone(), n < 2) == Some(false) && n == 0 {
+            recovered = true;
+            if k != "gh" && k != "an" {
+                let (a2, id) = (a.clone(), k.clone());
+                tokio::spawn(async move { crate::sh::orph(&a2, &id).await });
+            }
         }
     }
     l.o.off = !*l.o.net.get("gh").unwrap_or(&true) || !*l.o.net.get("an").unwrap_or(&true);
+    drop(f);
+    drop(probes);
+    drop(l);
+    // A verified recovery is a scheduling hint, not an admission grant.
+    // Never wake on stale results or ordinary healthy telemetry refreshes.
+    if recovered {
+        crate::app::schedule_wake();
+    }
+    recovered
 }
 
 pub fn down(a: &Ax, k: &str) {
@@ -585,6 +598,78 @@ mod gpu_telemetry_tests {
             assert_eq!(FAIL.lock().unwrap().get(host), Some(&2));
         }
         assert!(!fresh(host));
+        PROBES.lock().unwrap().invalidate(host);
+        FAIL.lock().unwrap().remove(host);
+    }
+
+    #[tokio::test]
+    async fn fresh_recovery_notifies_scheduler_without_rewriting_retry_deadline() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
+        let host = "fixture-probe-recovery-wake";
+        let keys = [host.to_string()];
+        let id = a.db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "waiting",
+            "",
+            "ready",
+            "",
+            serde_json::json!({}),
+            None,
+            0.0,
+        );
+        let deadline = now() + 120_000;
+        a.db.run(
+            "insert into job_schedule(job,retry_after,retry_reason) values(?,?,'offline')",
+            crate::pa![id, deadline],
+        );
+        down(&a, host);
+        let stale = begin_probe(host);
+        let current = begin_probe(host);
+        assert!(!publish_probe_results(
+            &a,
+            &keys,
+            vec![stale],
+            vec![(true, None)]
+        ));
+        assert!(!a.net(host));
+        let wake = crate::app::SCHEDULE_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        assert!(publish_probe_results(
+            &a,
+            &keys,
+            vec![current],
+            vec![(true, None)]
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), wake)
+            .await
+            .unwrap();
+        assert!(a.net(host));
+        let refresh = begin_probe(host);
+        assert!(!publish_probe_results(
+            &a,
+            &keys,
+            vec![refresh],
+            vec![(true, None)]
+        ));
+        assert_eq!(
+            a.db
+                .try_n(
+                    "select retry_after from job_schedule where job=?",
+                    crate::pa![id]
+                )
+                .unwrap(),
+            deadline
+        );
+        assert!(!a.db.schedule_eligible(id, "o/r", now()).unwrap());
         PROBES.lock().unwrap().invalidate(host);
         FAIL.lock().unwrap().remove(host);
     }
