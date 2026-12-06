@@ -250,11 +250,14 @@ def lane_deferral_scenario(source_binary):
         check_waiting(first, (1, 1))
         assert admissions[1][1] < first[0][3], "B must use the lane before A's retry deadline"
 
-        # Advance only A's retry deadline in the fixture; keep B's receipt
-        # unchanged. Restart the actual daemon rather than calling a helper.
+        # Explicit fixture clock/deadline control, not a production backoff
+        # change: A is due and B remains ineligible throughout restart.
         with closing(db_connection(root)) as db, db:
-            db.execute("update job_schedule set retry_after=? where job=1",
-                       (int(time.time() * 1000) - 1,))
+            restart_at = int(time.time() * 1000)
+            db.execute("update job_schedule set retry_after=? where job=1", (restart_at - 1,))
+            db.execute("update job_schedule set retry_after=? where job=2", (restart_at + 120_000,))
+        before_restart, _ = state()
+
         def a_deferred_again():
             rows, admissions = state()
             return len(admissions) >= 3 and rows[0][3] > rows[0][5] > first[0][5]
@@ -263,7 +266,7 @@ def lane_deferral_scenario(source_binary):
             wait_for(root, process, a_deferred_again, "A readmitted after SIGKILL and due deadline")
         after, replay = state()
         assert [row[0] for row in replay] == [1, 2, 1], replay
-        assert after[1] == first[1], "B must not be replayed before its deadline"
+        assert after[1] == before_restart[1], "B must not be replayed before its deadline"
         check_waiting(after, (2, 1))
         print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; trees preserved", flush=True)
 
