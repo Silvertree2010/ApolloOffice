@@ -91,6 +91,19 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     Ok(())
 }
 
+// The candidate set is captured inside the cleanup transaction. A terminal
+// job can still be needed to reconcile an outstanding provider receipt.
+fn history_cleanup_has_unresolved_receipts(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "select exists(select 1 from cost join temp.history_cleanup_jobs target
+         on target.id=cost.job where state in ('reserved','uncertain') or ({}))",
+        crate::db::INVALID_DAILY_COST_SQL
+    );
+    tx.query_row(&sql, [], |row| row.get(0))
+}
+
 // Preserve prerequisite evidence required by jobs that may still execute.
 fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
@@ -135,6 +148,9 @@ fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
              or not exists(select 1 from jobs j where j.id=e.j)
              or e.j in (select id from history_cleanup_jobs);",
     )?;
+    if history_cleanup_has_unresolved_receipts(&tx)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.execute_batch(
         "create temp table history_cleanup_counts as
          select
@@ -226,7 +242,11 @@ fn clear_job_history(db: &crate::db::Db) -> rusqlite::Result<()> {
         [],
         |row| row.get(0),
     )?;
-    if cleanup_targets_remain || captured_targets_remain || cleanup_counts_mismatch {
+    if cleanup_targets_remain
+        || captured_targets_remain
+        || cleanup_counts_mismatch
+        || history_cleanup_has_unresolved_receipts(&tx)?
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.execute_batch(
@@ -4400,6 +4420,74 @@ mod t {
         assert_eq!(db.n("select count(*) from jobs", pa![]), 0);
         assert_eq!(db.n("select count(*) from job_dependencies", pa![]), 0);
         assert_eq!(db.n("select count(*) from job_schedule", pa![]), 0);
+    }
+
+    #[test]
+    fn history_cleanup_preserves_receipt_job_evidence() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-history-receipts-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let database = root.join("office.db");
+        let writer = crate::db::Db::open(&database).unwrap();
+        let reader = crate::db::Db::open(&database).unwrap();
+        writer
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "insert into rp(full) values('o/r');
+                 insert into jobs(id,repo,st) values(1,'o/r','done'),(2,'o/r','drop');
+                 insert into job_schedule(job) values(1),(2);",
+            )
+            .unwrap();
+        let receipt = writer
+            .reserve_provider_usage(
+                Some(1),
+                "o/r".into(),
+                "guard".into(),
+                "anthropic:fixture".into(),
+                false,
+            )
+            .unwrap();
+        let before = writer.try_all("select * from cost", pa![]).unwrap();
+        assert!(clear_job_history(&reader).is_err());
+        assert_eq!(reader.try_all("select * from cost", pa![]).unwrap(), before);
+        assert_eq!(reader.n("select count(*) from jobs", pa![]), 2);
+        assert_eq!(reader.n("select count(*) from job_schedule", pa![]), 2);
+        writer
+            .finish_provider_usage(&receipt, [1, 0, 0, 0], Some(0.0), true)
+            .unwrap();
+
+        // Simulate an unresolved or malformed receipt without changing real usage.
+        for (state, complete) in [("uncertain", 0), ("settled", 0)] {
+            writer.run(
+                "update cost set state=?,usage_complete=?",
+                pa![state.to_string(), complete],
+            );
+            let before = writer.try_all("select * from cost", pa![]).unwrap();
+            assert!(clear_job_history(&reader).is_err());
+            assert_eq!(reader.try_all("select * from cost", pa![]).unwrap(), before);
+            assert_eq!(reader.n("select count(*) from jobs", pa![]), 2);
+            assert_eq!(reader.n("select count(*) from job_schedule", pa![]), 2);
+        }
+        writer.run("update cost set usage_complete=1", pa![]);
+        writer.run(
+            "create trigger inject_pending after delete on jobs when old.id=1 begin insert into cost(job,state,usage_complete) values(old.id,'uncertain',0); end",
+            pa![],
+        );
+        let before = writer.try_all("select * from cost", pa![]).unwrap();
+        assert!(clear_job_history(&reader).is_err());
+        assert_eq!(reader.try_all("select * from cost", pa![]).unwrap(), before);
+        assert_eq!(reader.n("select count(*) from jobs", pa![]), 2);
+        writer.run("drop trigger inject_pending", pa![]);
+        clear_job_history(&reader).unwrap();
+        assert_eq!(writer.n("select count(*) from jobs", pa![]), 0);
+        assert_eq!(writer.n("select count(*) from job_schedule", pa![]), 0);
+        assert_eq!(writer.try_all("select * from cost", pa![]).unwrap(), before);
+        drop(reader);
+        drop(writer);
+        cleanup.cleanup().unwrap();
     }
 
     #[tokio::test]
