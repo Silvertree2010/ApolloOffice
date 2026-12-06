@@ -576,3 +576,6 @@ Atualização #419 — 03/12/2026: integrada em e354c11597e378060eef46cf102bda3c
 ### Evidência adicional F15.1
 
 A [PR #440](https://github.com/croquete1/ApolloOffice/pull/440), em rascunho, cobre cliques dentro/no fundo do diálogo do Reviewer com reposição de foco. O teste passou em Edge desktop/mobile e detetou três regressões injetadas numa cópia da interface. F15.1 continua em aberto: falta revisão visual de referência e cobertura dos movimentos ativos. CI 47516145901 verde Windows/Ubuntu no HEAD 9e084a5; nova validação após sincronização necessária.
+
+### F04.1/F04.2 — constraints de migração do ledger (06/12/2026)
+#489 integrada em `3e8dc5a077c8fcbd760e6b140118ec371ea9cea9`, CI final [47698683073](https://github.com/croquete1/ApolloOffice/actions/runs/47698683073) verde (Ubuntu 812/0/6 ignorados; Windows 738/0/1 ignorado, E2E e instance lock PASS; regressão de recuperação CI legada PASS). #490: CI inicial 47698881064 Windows verde, Ubuntu falhou exclusivamente Rustfmt; aplicados os três hunks exatos do log e sincronizada a base. Validação de índices críticos de cost durante init, rejeição de índices homónimos incompatíveis, rollback v15→v16, preservação da reserva legada e constraints de identidade/slot. Novo CI integral e pós-merge #489 necessários; sem Rust local. F04.1/2 continuam abertas.

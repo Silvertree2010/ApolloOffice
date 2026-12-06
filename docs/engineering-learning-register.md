@@ -500,3 +500,6 @@ O texto de erro de OS inclui o caminho do executável; `429` ou texto de rede ne
 ### F15.1 - verificar o estado real do diálogo
 
 Usar `overlay.hidden` antes e depois de cada clique; a presença no DOM não distingue aberto de oculto. Confirmar foco no diálogo antes de testar a sua devolução ao botão. Na #440, mutações isoladas do listener demonstraram que o teste deteta fecho interno indevido, ausência de fecho no fundo e ausência de reposição do foco em desktop e mobile. Os eventos sintéticos não validam a precisão do clique físico.
+
+### F04.1/F04.2 — constraints de migração do ledger (06/12/2026)
+#489 integrada em `3e8dc5a077c8fcbd760e6b140118ec371ea9cea9`, CI final [47698683073](https://github.com/croquete1/ApolloOffice/actions/runs/47698683073) verde (Ubuntu 812/0/6 ignorados; Windows 738/0/1 ignorado, E2E e instance lock PASS; regressão de recuperação CI legada PASS). #490: CI inicial 47698881064 Windows verde, Ubuntu falhou exclusivamente Rustfmt; aplicados os três hunks exatos do log e sincronizada a base. Validação de índices críticos de cost durante init, rejeição de índices homónimos incompatíveis, rollback v15→v16, preservação da reserva legada e constraints de identidade/slot. Novo CI integral e pós-merge #489 necessários; sem Rust local. F04.1/2 continuam abertas.
