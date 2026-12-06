@@ -279,8 +279,8 @@ fn owner_job_transition(
         tx.query_row("select st,d from jobs where id=?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
-    let metadata = crate::codex_usage::unique_json(&raw)
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let metadata =
+        crate::codex_usage::unique_json(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     if !metadata.is_object() {
         return Err(rusqlite::Error::InvalidQuery);
     }
