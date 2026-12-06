@@ -92,19 +92,20 @@ pub(crate) async fn x(a: &Ax, j: &Job, s: &str, t: u64) -> Out {
 }
 
 async fn ok(a: &Ax, j: &Job, s: &str, t: u64) -> R<String> {
-    let ro = Regex::new(r"^git (log|diff|rev-parse|rev-list|status|symbolic-ref|range-diff) [^;&|]*(\| head -c \d+)?$").unwrap();
-    let mut r = x(a, j, s, t).await;
-    for _ in 0..2 {
-        if r.c == 0 || !(r.all().trim().is_empty() || ro.is_match(s)) {
-            break;
-        }
-        sl(15_000).await;
-        r = x(a, j, s, t).await;
+    // A worker command is dispatched once. A failed read must not occupy
+    // the lane through a sleep, and empty output does not prove a mutation
+    // failed before execution. Resume via the existing durable checkpoints.
+    let r = x(a, j, s, t).await;
+    if r.c == 0 {
+        return Ok(r.o.trim().to_string());
     }
-    if r.c != 0 {
-        return Err(oe(&r, s, &j.h()));
+    if r.all().trim().is_empty() {
+        return Err(X::Defer(format!(
+            "Worker command outcome unavailable (exit {}); reconcile checkpoint before retry",
+            r.c
+        )));
     }
-    Ok(r.o.trim().to_string())
+    Err(oe(&r, s, &j.h()))
 }
 
 async fn tenv() -> R<Vec<(String, String)>> {
