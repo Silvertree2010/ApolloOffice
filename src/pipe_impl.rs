@@ -5140,18 +5140,18 @@ async fn mkbody(a: &Ax, j: &mut Job) -> R<()> {
         }
     }
     b = ensure_issue_closure(j, b);
-    j.d["pt"] = json!(f["title"].as_str().unwrap_or(&j.title));
-    j.d["pb"] = json!(b);
-    j.d["df"] = json!(ok(
+    let mut next = j.d.clone();
+    next["pt"] = json!(f["title"].as_str().unwrap_or(&j.title));
+    next["pb"] = json!(b);
+    next["df"] = json!(ok(
         a,
         j,
         &format!("git diff {}..HEAD | head -c 120000", j.s("base")),
         120
     )
-    .await
-    .unwrap_or_default());
-    a.db.jd(j);
-    Ok(())
+    .await?);
+    next["pbase"] = json!(j.s("base"));
+    persist_worker_checkpoint(a, j, next, None)
 }
 
 fn auto_merge_requested(prior: Option<&Value>, newly_created: bool, j: &Job, repo_enabled: bool) -> bool {
@@ -5631,19 +5631,28 @@ fn needs_owner_approval(a:&Ax,j:&Job)->bool {
 
 // Publish the completed preview and approval state together. Once visible,
 // the owner may act even while the lane is only cleaning its checkout.
-fn publish_approval(a: &Ax, j: &Job, reason: &str) -> R<()> {
+fn publish_approval(a: &Ax, j: &Job, next: &Value, reason: &str) -> R<()> {
     let _transition = a.update_transition.lock().unwrap();
     kill(a, j)?;
-    persist_approval_preview(&a.db, j, reason)
+    persist_approval_preview(&a.db, j, next, reason)
         .map_err(|error| X::Defer(format!("could not persist approval preview: {error}")))
 }
 
-fn persist_approval_preview(db: &crate::db::Db, j: &Job, reason: &str) -> rusqlite::Result<()> {
-    if !j.d.is_object() || j.d["ap"] == true {
+fn persist_approval_preview(db: &crate::db::Db, j: &Job, next: &Value, reason: &str) -> rusqlite::Result<()> {
+    if !j.d.is_object() || !next.is_object() || j.d["ap"] == true {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut permitted = j.d.clone();
+    for field in ["pt", "pb", "pb_footer", "df", "pbase"] {
+        if let Some(value) = next.get(field) {
+            permitted[field] = value.clone();
+        }
+    }
+    if &permitted != next || j.d.get("fix_push_intent").is_some() || j.d.get("fork_intent").is_some() {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let key = format!("kill:{}", j.id);
-    let data = j.d.to_string();
+    let data = next.to_string();
     let at = now();
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -5654,25 +5663,32 @@ fn persist_approval_preview(db: &crate::db::Db, j: &Job, reason: &str) -> rusqli
     if serde_json::from_str::<bool>(&cancelled).map_err(|_|rusqlite::Error::InvalidQuery)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if tx.execute(
+    let (raw, previous_t1): (String, i64) = tx.query_row(
+        "select d,t1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6
+         and title=?7 and url=?8 and why=?9 and st=?10",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,j.title,j.url,j.why,j.st],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    if crate::codex_usage::unique_json(&raw).map_err(|_|rusqlite::Error::InvalidQuery)? != j.d
+        || !fix_acceptance_allowed(&tx,j)? || tx.execute(
         "update jobs set st='approve',why=?1,d=?2,t1=?3
          where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9
-         and st in ('ready','repro','fix','ci','review','gate','submit')
-         and json_extract(d,'$.ap') is not 1
+         and st=?10 and st in ('ready','repro','fix','ci','review','gate','submit')
+         and d=?11 and t1=?12 and title=?13 and url=?14 and why=?15
          and not exists(select 1 from kv where k='submit_publication:'||?4)",
-        rusqlite::params![reason,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0],
+        rusqlite::params![reason,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0,j.st,raw,previous_t1,j.title,j.url,j.why],
     )? != 1 {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let retained: bool = tx.query_row(
         "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4
-         and pr is ?5 and t0=?6 and st='approve' and why=?7 and d=?8 and t1=?9)
+         and pr is ?5 and t0=?6 and st='approve' and why=?7 and d=?8 and t1=?9 and title=?11 and url=?12)
          and coalesce((select v from kv where k=?10),'false')='false'
          and not exists(select 1 from kv where k='submit_publication:'||?1)",
-        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,reason,data,at,key],
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,reason,data,at,key,j.title,j.url],
         |row| row.get(0),
     )?;
-    if !retained { return Err(rusqlite::Error::InvalidQuery); }
+    if !retained || !fix_acceptance_allowed(&tx,j)? { return Err(rusqlite::Error::InvalidQuery); }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -6002,22 +6018,24 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         let f = j.d["f"].clone();
         let ci = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
         let title = pr_title(j.d["pt"].as_str(), &f, &j.title)?;
-        j.d["pt"] = json!(title);
+        let mut next = j.d.clone();
+        next["pt"] = json!(title);
         let footer = fo(a, j);
-        j.d["pb_footer"] = json!(footer);
-        j.d["pb"] = json!(body_lang(j, &f, &ci, footer, pr_pt(a, j)));
+        next["pb_footer"] = json!(footer);
+        next["pb"] = json!(body_lang(j, &f, &ci, footer, pr_pt(a, j)));
         let tip = if j.s("br").is_empty() {
             "HEAD".to_string()
         } else {
             j.s("br")
         };
         let range = q(&format!("{}..{}", j.s("base"), tip));
-        j.d["df"] = json!(
+        next["df"] = json!(
             ok(a, j, &format!("git diff {range} -- | head -c 120000"), 120)
                 .await
                 .unwrap_or_default()
         );
-        publish_approval(a, j, "waiting for explicit owner approval, including resumed jobs")?;
+        publish_approval(a, j, &next, "waiting for explicit owner approval, including resumed jobs")?;
+        j.d = next;
         a.say(
             "submit",
             "submission held: resumed work does not grant owner approval",
@@ -7083,9 +7101,10 @@ async fn mergecheck(a: &Ax, j: &mut Job) -> R<()> {
     if actual_head != head || actual_base != base { return drop("checkout da PR ou da main difere dos SHAs esperados"); }
 
     // Reviewer compara a alteração com a base e consulta o conteúdo da PR.
-    j.d["base"] = json!(base);
-    j.d["body"] = before["body"].clone();
-    a.db.jd(j);
+    let mut next = j.d.clone();
+    next["base"] = json!(base);
+    next["body"] = before["body"].clone();
+    persist_worker_checkpoint(a, j, next, None)?;
     mergecheck_authorized(&a.db, j)?;
     let ci_result = ci(a, j).await?;
     if !ci_result.is_empty() { return drop(format!("CI reprovada na revalidação: {}", crate::sh::head(&ci_result, 700))); }
@@ -7181,15 +7200,15 @@ async fn go(a: &Ax, id: i64, h: &str) {
             .await
             .map(|x| j = x)?;
             if j.kind == "fix" && j.s("base") != j.s("pbase") {
-                j.d["df"] = json!(ok(
+                let mut next = j.d.clone();
+                next["df"] = json!(ok(
                     a,
                     &j,
                     &format!("git diff {}..HEAD | head -c 120000", j.s("base")),
                     120
                 )
-                .await
-                .unwrap_or_default());
-                a.db.jd(&j);
+                .await?);
+                persist_worker_checkpoint(a, &mut j, next, None)?;
             }
         } else if rs {
             // Mark active before verification. A crash must not leave a ready
@@ -7212,8 +7231,6 @@ async fn go(a: &Ax, id: i64, h: &str) {
             kill(a, &j)?;
             if matches!(j.kind.as_str(), "review" | "rebase") || j.s("pt").is_empty() || j.s("pb").is_empty() {
                 mkbody(a, &mut j).await?;
-                j.d["pbase"] = json!(j.s("base"));
-                a.db.jd(&j);
             }
         } else if j.kind == "rebase" && j.d.get("rebase_intent").is_some() {
             // Do not run prep, setup or checkout cleanup over an unresolved
@@ -7234,8 +7251,6 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 }
             }).await?;
             mkbody(a, &mut j).await?;
-            j.d["pbase"] = json!(j.s("base"));
-            a.db.jd(&j);
         } else {
             let mut jj = j.clone();
             stage(a, &j, "repro", || {
@@ -7329,12 +7344,10 @@ async fn go(a: &Ax, id: i64, h: &str) {
             j = jj;
             kill(a, &j)?;
             mkbody(a, &mut j).await?;
-            j.d["pbase"] = json!(j.s("base"));
-            a.db.jd(&j);
             let auto = !crate::routing::enabled(a)
                 && (rp(a, &j.repo)["mode"].as_str() == Some("auto") || j.kind != "fix");
             if !auto && !j.d["ap"].as_bool().unwrap_or(false) {
-                publish_approval(a, &j, "waiting for your approval")?;
+                publish_approval(a, &j, &j.d, "waiting for your approval")?;
                 a.st("submit", "idle", None, "ok");
                 a.say(
                     "submit",

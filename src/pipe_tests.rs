@@ -1055,10 +1055,11 @@ mod t {
             1,
             "x".into(),
         ));
-        let mut j = a.db.jg(1).unwrap();
-        j.d["pt"] = json!("complete preview");
+        let j = a.db.jg(1).unwrap();
+        let mut next = j.d.clone();
+        next["pt"] = json!("complete preview");
         a.db.ks("kill:1", &json!(true));
-        assert!(matches!(publish_approval(&a, &j, "waiting"), Err(X::Drop(_))));
+        assert!(matches!(publish_approval(&a,&j,&next,"waiting"), Err(X::Drop(_))));
         assert_eq!(a.db.jg(1).unwrap().st, "ready");
         a.db.kd("kill:1");
         let before = a.db.try_all("select * from jobs where id=1",pa![]).unwrap();
@@ -1070,23 +1071,29 @@ mod t {
             "create trigger fault after update on jobs when new.st='approve' begin insert into kv(k,v) values('submit_publication:1','{}'); end",
         ] {
             a.db.0.lock().unwrap().execute_batch(fault).unwrap();
-            assert!(matches!(publish_approval(&a,&j,"waiting"),Err(X::Defer(_))),"{fault}");
+            assert!(matches!(publish_approval(&a,&j,&next,"waiting"),Err(X::Defer(_))),"{fault}");
             assert_eq!(a.db.try_all("select * from jobs where id=1",pa![]).unwrap(),before);
             assert!(a.db.kg("kill:1").is_null());
             assert!(a.db.kg("submit_publication:1").is_null());
             a.db.run("drop trigger fault",pa![]);
         }
         a.db.ks("submit_publication:1",&json!({}));
-        assert!(publish_approval(&a,&j,"waiting").is_err());
+        assert!(publish_approval(&a,&j,&next,"waiting").is_err());
         a.db.kd("submit_publication:1");
         a.db.run("update jobs set d=json_set(d,'$.ap',json('true')) where id=1",pa![]);
-        assert!(publish_approval(&a,&j,"waiting").is_err());
+        assert!(publish_approval(&a,&j,&next,"waiting").is_err());
         assert_eq!(a.db.jg(1).unwrap().d["ap"],true);
+        a.db.run("update jobs set d=json_set(d,'$.ap',json('false'),'$.newer',1) where id=1",pa![]);
+        assert!(publish_approval(&a,&j,&next,"waiting").is_err());
+        assert_eq!(a.db.jg(1).unwrap().d["newer"],1);
         a.db.run("update jobs set d='{}' where id=1",pa![]);
-        assert!(publish_approval(&a, &j, "waiting").is_ok());
+        let mut invalid = next.clone();
+        invalid["ci_infra_attempts"] = json!(0);
+        assert!(publish_approval(&a,&j,&invalid,"waiting").is_err());
+        assert!(publish_approval(&a,&j,&next,"waiting").is_ok());
         assert_eq!(a.db.jg(1).unwrap().st, "approve");
         assert_eq!(a.db.jg(1).unwrap().d["pt"], "complete preview");
-        assert!(publish_approval(&a,&j,"repeated").is_err());
+        assert!(publish_approval(&a,&j,&next,"repeated").is_err());
         assert_eq!(a.db.jg(1).unwrap().why,"waiting");
     }
 
@@ -1094,15 +1101,17 @@ mod t {
     fn approval_preview_rejects_incomplete_or_changed_job_identity() {
         let db = crate::db::Db::mem();
         db.run("insert into jobs(id,st,kind) values(1,'ready','fix')",pa![]);
-        let mut j = db.jg(1).unwrap();
-        j.d["pt"] = json!("complete preview");
+        let j = db.jg(1).unwrap();
+        let mut next = j.d.clone();
+        next["pt"] = json!("complete preview");
         let before = db.try_all("select * from jobs where id=1",pa![]).unwrap();
-        assert!(persist_approval_preview(&db,&j,"waiting").is_err());
+        assert!(persist_approval_preview(&db,&j,&next,"waiting").is_err());
         assert_eq!(db.try_all("select * from jobs where id=1",pa![]).unwrap(),before);
         db.run("insert into rp(full) values('o/r')",pa![]);
         let id = db.jnew("o/r",12,"fix","Fixture","","ready","",json!({}),None,0.0);
-        let mut j = db.jg(id).unwrap();
-        j.d["pt"] = json!("complete preview");
+        let j = db.jg(id).unwrap();
+        let mut next = j.d.clone();
+        next["pt"] = json!("complete preview");
         for (sql,restore) in [
             ("update jobs set repo='other/r' where id=2","update jobs set repo='o/r' where id=2"),
             ("update jobs set num=13 where id=2","update jobs set num=12 where id=2"),
@@ -1110,11 +1119,11 @@ mod t {
         ] {
             db.run(sql,pa![]);
             let before = db.try_all("select * from jobs where id=2",pa![]).unwrap();
-            assert!(persist_approval_preview(&db,&j,"waiting").is_err(),"{sql}");
+            assert!(persist_approval_preview(&db,&j,&next,"waiting").is_err(),"{sql}");
             assert_eq!(db.try_all("select * from jobs where id=2",pa![]).unwrap(),before);
             db.run(restore,pa![]);
         }
-        persist_approval_preview(&db,&j,"waiting").unwrap();
+        persist_approval_preview(&db,&j,&next,"waiting").unwrap();
         assert_eq!(db.jg(id).unwrap().d["pt"],"complete preview");
     }
 
@@ -5989,7 +5998,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             let mut job = a.db.jg(id).unwrap();
             job.d["ap"] = grant;
             job.d["base"] = json!("nonexistent-preview-base");
-            a.db.jset(id, &[("st", json!("ready"))]);
+            a.db.jset(id, &[("st", json!("ready")),("d",job.d.clone())]);
+            let mut job = a.db.jg(id).unwrap();
             let result =
                 tokio::time::timeout(std::time::Duration::from_secs(2), submit(&a, &mut job)).await;
             assert!(
@@ -6033,6 +6043,31 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         let id = db.jnew("o/r", 0, "fix", "wrong addition", "", "fix", "", json!({"h":"local","base":base,"br":"work","repro":{"how":"add 2 3 prints -1"}}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "apollo-office".into()));
         (a, id, dd, repo)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pr_preview_is_committed_as_one_checkpoint() {
+        let (a, _, root, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(root);
+        let base = head_sha(&repo);
+        let id = a.db.jnew("o/r",12,"review","fixture","","gate","",json!({
+            "h":"local","base":base,"br":"work","f":{"title":"preview"},"ap":true
+        }),Some(12),0.0);
+        let mut job = a.db.jg(id).unwrap();
+        let before = job.d.clone();
+        a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs when json_extract(new.d,'$.pbase') is not null begin select raise(ignore); end").unwrap();
+        assert!(matches!(mkbody(&a,&mut job).await,Err(X::Defer(_))));
+        assert_eq!(job.d,before);
+        assert_eq!(a.db.jg(id).unwrap().d,before);
+        a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        mkbody(&a,&mut job).await.unwrap();
+        assert_eq!(job.d["pt"],"preview");
+        assert_eq!(job.d["pbase"],base);
+        assert!(job.d["pb"].is_string());
+        assert!(job.d["df"].is_string());
+        assert_eq!(job.d["ap"],true);
+        assert_eq!(a.db.jg(id).unwrap().d,job.d);
     }
 
     #[tokio::test]
