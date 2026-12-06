@@ -884,7 +884,8 @@ fn persist_recovery_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&st
         let observed = observe_worker_retry(a, j)?;
         let old = &observed.job;
         if old.d != j.d || !next.is_object()
-            || !matches!(old.st.as_str(), "ready" | "repro" | "fix" | "ci" | "review" | "gate" | "hunt")
+            || !(matches!(old.st.as_str(), "ready" | "repro" | "fix" | "ci" | "review" | "gate" | "hunt")
+                || (old.st == "submit" && j.st == "submit" && phase.is_none()))
             || (phase.is_some()
                 && !(phase == Some("repro") && old.st == "ready" && j.kind == "fix")
                 && !(phase == Some("fix") && matches!(old.st.as_str(), "ready" | "fix") && j.kind == "rebase"))
@@ -5263,15 +5264,21 @@ fn load_submit_publication(db: &crate::db::Db, j: &Job) -> rusqlite::Result<Opti
     raw.map(|raw| serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)).transpose()
 }
 
+fn publication_job_identity(j: &Job) -> Value {
+    json!({"job":j.id,"repo":j.repo,"num":j.num,"kind":j.kind,"pr":j.pr,"t0":j.t0})
+}
+
 fn begin_submit_publication(db: &crate::db::Db, j: &Job, title: &str, publication: &Value, existing: Option<i64>) -> rusqlite::Result<Value> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let repo_enabled: bool = tx.query_row("select coalesce(merge,1)=1 from rp where full=? and on_=1", [&j.repo], |r| r.get(0))?;
-    let active: bool = tx.query_row("select exists(select 1 from jobs where id=? and repo=? and st='submit')",rusqlite::params![j.id,j.repo],|r| r.get(0))?;
+    let active: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6 and st='submit')",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0],|r| r.get(0))?;
     if !active { return Err(rusqlite::Error::InvalidQuery); }
     let cancellation: String = tx.query_row("select coalesce((select v from kv where k=?),'false')",[format!("kill:{}",j.id)],|r|r.get(0))?;
     if serde_json::from_str::<bool>(&cancellation).map_err(|_|rusqlite::Error::InvalidQuery)? { return Err(rusqlite::Error::InvalidQuery); }
-    let checkpoint = json!({"repo":j.repo,"title":title,"publication":publication,"auto_merge":auto_merge_requested(None,existing.is_none(),j,repo_enabled),"number":existing});
+    let checkpoint = json!({"repo":j.repo,"identity":publication_job_identity(j),"title":title,"publication":publication,"auto_merge":auto_merge_requested(None,existing.is_none(),j,repo_enabled),"number":existing});
     let key = submit_publication_key(j);
     let encoded = checkpoint.to_string();
     if tx.execute("insert into kv(k,v) values(?,?)",rusqlite::params![key,encoded])? != 1 {
@@ -5279,10 +5286,10 @@ fn begin_submit_publication(db: &crate::db::Db, j: &Job, title: &str, publicatio
     }
     let retained: bool = tx.query_row(
         "select exists(select 1 from kv where k=?1 and v=?2)
-         and exists(select 1 from jobs where id=?3 and repo=?4 and st='submit')
+         and exists(select 1 from jobs where id=?3 and repo=?4 and st='submit' and num=?7 and kind=?8 and pr is ?9 and t0=?10)
          and exists(select 1 from rp where full=?4 and on_=1 and (coalesce(merge,1)=1)=?5)
          and coalesce((select v from kv where k=?6),'false')='false'",
-        rusqlite::params![key,encoded,j.id,j.repo,repo_enabled,format!("kill:{}",j.id)],
+        rusqlite::params![key,encoded,j.id,j.repo,repo_enabled,format!("kill:{}",j.id),j.num,j.kind,j.pr,j.t0],
         |row| row.get(0),
     )?;
     if !retained { return Err(rusqlite::Error::InvalidQuery); }
@@ -5299,12 +5306,14 @@ fn save_submit_number(db: &crate::db::Db, j: &Job, checkpoint: &mut Value, numbe
     let encoded = next.to_string();
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if tx.execute("update kv set v=? where k=? and v=?",rusqlite::params![encoded,key,previous])? != 1 {
+    if tx.execute("update kv set v=?1 where k=?2 and v=?3 and exists(select 1 from jobs where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9 and st='submit')",
+        rusqlite::params![encoded,key,previous,j.id,j.repo,j.num,j.kind,j.pr,j.t0])? != 1 {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let retained: bool = tx.query_row(
-        "select exists(select 1 from kv where k=? and v=?)",
-        rusqlite::params![key,encoded], |row| row.get(0),
+        "select exists(select 1 from kv where k=?1 and v=?2)
+         and exists(select 1 from jobs where id=?3 and repo=?4 and num=?5 and kind=?6 and pr is ?7 and t0=?8 and st='submit')",
+        rusqlite::params![key,encoded,j.id,j.repo,j.num,j.kind,j.pr,j.t0], |row| row.get(0),
     )?;
     if !retained { return Err(rusqlite::Error::InvalidQuery); }
     tx.commit()?;
@@ -5463,8 +5472,39 @@ fn persist_confirmed_publication_sha(db: &crate::db::Db, j: &mut Job, checkpoint
     Ok(())
 }
 
-async fn recover_submit_publication(a: &Ax, j: &mut Job, checkpoint: &Value) -> R<(String,i64)> {
-    let number = checkpoint["number"].as_i64().filter(|n| *n>0).ok_or_else(|| X::Defer("PR creation outcome uncertain; manual reconciliation required; no resend".into()))?;
+async fn stable_publication_number(repo: &str, publication: &Value) -> R<Option<i64>> {
+    let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
+    let first = crate::sh::apip_unique(&endpoint).await.map_err(X::Defer)?;
+    let existing = select_submit_pr(&first,repo,publication)?;
+    let second = crate::sh::apip_unique(&endpoint).await.map_err(X::Defer)?;
+    if existing != select_submit_pr(&second,repo,publication)? {
+        return Err(X::Defer("PR inventory changed during scan".into()));
+    }
+    Ok(existing)
+}
+
+async fn recover_submit_publication(a: &Ax, j: &mut Job, original: &Value) -> R<(String,i64)> {
+    let mut resolved = original.clone();
+    if original.get("identity").is_some() && original["identity"] != publication_job_identity(j) {
+        return Err(X::Defer("Publication job identity changed; no resend".into()));
+    }
+    if resolved["number"].is_null() {
+        // Only a positively identified intent may adopt a discovered PR.
+        // Old ambiguous intents lacking an exact job identity stay held.
+        let publication = &resolved["publication"];
+        if j.kind != "fix" || resolved["identity"] != publication_job_identity(j)
+            || resolved["repo"] != j.repo || publication["job"] != j.id
+        {
+            return Err(X::Defer("PR creation intent identity unavailable; no resend".into()));
+        }
+        let number = stable_publication_number(&j.repo,publication).await?
+            .ok_or_else(|| X::Defer("PR creation not yet confirmed; read-only reconciliation; no resend".into()))?;
+        kill(a,j)?;
+        save_submit_number(&a.db,j,&mut resolved,number)
+            .map_err(|error| X::Defer(format!("Discovered PR receipt unavailable: {error}; no resend")))?;
+    }
+    let checkpoint = &resolved;
+    let number = checkpoint["number"].as_i64().filter(|n| *n>0).ok_or_else(|| X::Defer("PR creation outcome uncertain; no resend".into()))?;
     let remote = ghj(&["api",&format!("repos/{}/pulls/{number}",j.repo)],60).await.map_err(|e| X::Defer(format!("published PR verification unavailable: {e}")))?;
     let result = if checkpoint["publication"]["operation"] == "update" {
         if !update_publication_matches(j,checkpoint) {
@@ -5676,7 +5716,7 @@ fn confirm_submit_push(candidate: &str, observed: &str, receipt: R<String>) -> R
     } else {
         "push receipt lacks matching remote commit"
     };
-    Err(X::Drop(format!("{reason}; manual reconciliation required; no resend")))
+    Err(X::Defer(format!("{reason}; read-only reconciliation; no resend")))
 }
 
 #[cfg(test)]
@@ -5688,10 +5728,220 @@ fn submit_push_receipt_requires_exact_remote_confirmation() {
     assert!(confirm_submit_push(&candidate, &candidate, Err(X::E("unexpected disconnect".into()))).is_ok());
     assert!(confirm_submit_push(&candidate, &candidate, Ok(String::new())).is_ok());
     for observed in ["", other.as_str()] {
-        assert!(matches!(confirm_submit_push(&candidate, observed, Err(X::Net("timeout".into()))), Err(X::Drop(_))));
-        assert!(matches!(confirm_submit_push(&candidate, observed, Ok(String::new())), Err(X::Drop(_))));
+        assert!(matches!(confirm_submit_push(&candidate, observed, Err(X::Net("timeout".into()))), Err(X::Defer(_))));
+        assert!(matches!(confirm_submit_push(&candidate, observed, Ok(String::new())), Err(X::Defer(_))));
     }
     assert!(confirm_submit_push("", "", Ok(String::new())).is_err());
+}
+
+fn publication_repo_name(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(owner,repo)| {
+        !owner.is_empty() && !repo.is_empty()
+            && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && repo != "." && repo != ".."
+            && repo.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.'))
+    })
+}
+
+fn fork_matches(remote: &Value, intent: &Value) -> bool {
+    remote["full_name"].as_str().is_some_and(|name| intent["target"].as_str().is_some_and(|target| name.eq_ignore_ascii_case(target)))
+        && remote["fork"] == true && remote["owner"]["id"] == intent["account_id"]
+        && remote["parent"]["id"] == intent["source_id"]
+        && remote["parent"]["full_name"].as_str().is_some_and(|name| intent["identity"]["repo"].as_str().is_some_and(|repo| name.eq_ignore_ascii_case(repo)))
+        && remote["permissions"]["push"] == true && remote["archived"] == false
+        && remote["disabled"] == false
+}
+
+fn submission_intent_current(a: &Ax, j: &Job) -> R<()> {
+    kill(a,j)?;
+    if needs_owner_approval(a,j) {
+        return Err(X::Defer("Publication authorization changed; no dispatch".into()));
+    }
+    let observed = observe_worker_retry(a,j)
+        .map_err(|error| X::Defer(format!("Publication identity unavailable: {error}")))?;
+    if observed.job.st != "submit" || observed.job.d != j.d {
+        return Err(X::Defer("Publication state changed; no dispatch".into()));
+    }
+    let enabled = a.db.try_n("select count(*) from rp where full=? and on_=1",pa![j.repo.clone()])
+        .map_err(|error| X::Defer(format!("Publication repository authorization unavailable: {error}")))?;
+    if enabled != 1 {
+        return drop("Publication repository disabled");
+    }
+    Ok(())
+}
+
+async fn fix_publication_destination(a: &Ax, j: &mut Job) -> R<String> {
+    submission_intent_current(a,j)?;
+    let actor = ghj(&["api","user"],60).await.map_err(X::Defer)?;
+    let login = actor["login"].as_str().unwrap_or("");
+    let actor_id = actor["id"].as_i64().filter(|id| *id>0)
+        .ok_or_else(|| X::Defer("GitHub account identity unavailable".into()))?;
+    let name = j.repo.split_once('/').map(|(_,name)|name).unwrap_or("");
+    let target = format!("{login}/{name}");
+    if !publication_repo_name(&j.repo) || !publication_repo_name(&target) {
+        return Err(X::Defer("Publication repository identity invalid".into()));
+    }
+    let source = ghj(&["api",&format!("repos/{}",j.repo)],60).await.map_err(X::Defer)?;
+    let source_id = source["id"].as_i64().filter(|id| *id>0)
+        .ok_or_else(|| X::Defer("Source repository identity unavailable".into()))?;
+    if !source["full_name"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(&j.repo)) {
+        return Err(X::Defer("Source repository identity changed".into()));
+    }
+    let direct = source["permissions"]["push"].as_bool()
+        .ok_or_else(|| X::Defer("Source repository permission unavailable".into()))?;
+    let prior = j.d.get("fork_intent").cloned();
+    if direct && prior.is_none() {
+        return Ok(j.repo.clone());
+    }
+    if target.eq_ignore_ascii_case(&j.repo) {
+        return Err(X::Defer("Cannot establish a separate authorized fork".into()));
+    }
+    let intent = json!({"identity":publication_job_identity(j),"account_id":actor_id,
+                        "source_id":source_id,"target":target});
+    if prior.as_ref().is_some_and(|old| old != &intent) {
+        return Err(X::Defer("Fork intent account or source changed; no resend".into()));
+    }
+    let endpoint = format!("repos/{target}");
+    match ghj(&["api",&endpoint],60).await {
+        Ok(remote) => {
+            if !fork_matches(&remote,&intent) {
+                return Err(X::Defer("Fork destination identity or permission mismatch; no push".into()));
+            }
+            if prior.is_none() {
+                let mut next = j.d.clone();
+                next["fork_intent"] = intent;
+                persist_recovery_metadata(a,j,next,None)?;
+            }
+            Ok(target)
+        }
+        Err(error) => {
+            // A transport failure is never proof of absence. Only the exact
+            // GitHub CLI HTTP 404 response allows the first creation attempt.
+            if prior.is_some() {
+                return Err(X::Defer(format!("Fork not yet confirmed; no resend: {error}")));
+            }
+            if !error.trim_end().ends_with("gh: Not Found (HTTP 404)") {
+                return Err(X::Defer(format!("Fork inventory unavailable; no creation: {error}")));
+            }
+            let mut next = j.d.clone();
+            next["fork_intent"] = intent;
+            persist_recovery_metadata(a,j,next,None)?;
+            submission_intent_current(a,j)?;
+            let create = format!("repos/{}/forks",j.repo);
+            let result = crate::sh::gh_input_with_spawn(&["api","-X","POST",&create,"-F","default_branch_only=true"],120,None).await;
+            if let Err((error,false)) = result {
+                let mut next = j.d.clone();
+                next.as_object_mut().unwrap().remove("fork_intent");
+                persist_recovery_metadata(a,j,next,None)?;
+                return Err(X::Defer(format!("Fork command did not start: {error}")));
+            }
+            // GitHub provisions forks asynchronously. The next scheduler
+            // admission observes it read-only instead of sleeping here.
+            Err(X::Defer("Fork creation awaiting read-only confirmation; no resend".into()))
+        }
+    }
+}
+
+fn fix_push_publication(j: &Job, intent: &Value) -> R<Value> {
+    let publication = &intent["publication"];
+    let head = publication["head"].as_str().unwrap_or("");
+    let sha = publication["head_sha"].as_str().unwrap_or("");
+    let tree = intent["tree"].as_str().unwrap_or("");
+    let expected_head = j.d["fork_intent"]["target"].as_str().unwrap_or(&j.repo);
+    if j.kind != "fix" || intent["identity"] != publication_job_identity(j)
+        || publication["job"] != j.id || publication["branch"] != j.s("br")
+        || publication["base_branch"] != j.s("mn") || intent["base"] != j.s("base")
+        || !crate::db::valid_git_sha(&j.s("base"))
+        || !publication_repo_name(head) || head != expected_head
+        || !crate::db::valid_git_sha(sha) || !ci_tree_verified(&j.d,tree)
+        || j.d["publish_tree"] != tree || !intent["title"].is_string() || !intent["body"].is_string()
+        || (!j.d["published_sha"].is_null() && j.d["published_sha"] != sha)
+    {
+        return Err(X::Defer("Fix push intent identity or CI proof changed; no resend".into()));
+    }
+    Ok(publication.clone())
+}
+
+fn persist_fix_push_intent(a: &Ax, j: &mut Job, title: &str, body: &str, publication: &Value) -> R<()> {
+    if j.d.get("fix_push_intent").is_some() {
+        return Err(X::Defer("Existing push intent must be reconciled; no resend".into()));
+    }
+    let intent = json!({"identity":publication_job_identity(j),"publication":publication,
+                       "tree":j.s("publish_tree"),"base":j.s("base"),"title":title,"body":body});
+    fix_push_publication(j,&intent)?;
+    let mut next = j.d.clone();
+    next["fix_push_intent"] = intent;
+    persist_recovery_metadata(a,j,next,None)
+}
+
+async fn recover_fix_push(a: &Ax, j: &mut Job) -> R<(String,i64)> {
+    submission_intent_current(a,j)?;
+    let intent = j.d["fix_push_intent"].clone();
+    let publication = fix_push_publication(j,&intent)?;
+    let head = publication["head"].as_str().unwrap_or("");
+    let branch = j.s("br");
+    let sha = publication["head_sha"].as_str().unwrap_or("");
+    let url = format!("{}{}.git",gitb(),head);
+    let output = lok(a,&j.repo,&["ls-remote","--refs",&url,&format!("refs/heads/{branch}")],true,120)
+        .await.map_err(|error| X::Defer(format!("Push confirmation unavailable; no resend: {error}")))?;
+    let observed = remote_branch_sha(&output,&branch)?.unwrap_or_default();
+    confirm_submit_push(sha,&observed,Ok(String::new()))?;
+    submission_intent_current(a,j)?;
+    if j.d["published_sha"].is_null() {
+        let mut next = j.d.clone();
+        next["published_sha"] = json!(sha);
+        persist_recovery_metadata(a,j,next,None)?;
+    }
+    let title = intent["title"].as_str().unwrap_or("");
+    let body = intent["body"].as_str().unwrap_or("");
+    finish_fix_publication(a,j,title,body,&publication).await
+}
+
+async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, publication: &Value) -> R<(String,i64)> {
+    let existing = stable_publication_number(&j.repo,publication).await?;
+    submission_intent_current(a,j)?;
+    // If no PR has been found, the original tested base must still be the
+    // current base before authorizing a new PR creation.
+    if existing.is_none() {
+        let mn = j.s("mn");
+        let url = format!("{}{}.git",gitb(),j.repo);
+        let remote = lok(a,&j.repo,&["ls-remote","--refs",&url,&format!("refs/heads/{mn}")],true,120)
+            .await.map_err(|error| X::Defer(format!("Publication base verification unavailable: {error}")))?;
+        if remote_branch_sha(&remote,&mn)?.as_deref() != Some(j.s("base").as_str()) {
+            return Err(X::Defer("Publication base changed; retain confirmed push for reconciliation".into()));
+        }
+    }
+    submission_intent_current(a,j)?;
+    let mut checkpoint = begin_submit_publication(&a.db,j,title,publication,existing)
+        .map_err(|error| X::Defer(format!("Could not persist PR publication intent: {error}")))?;
+    if existing.is_none() {
+        let head = publication["head"].as_str().unwrap_or("");
+        let branch = j.s("br");
+        let hd = if head.eq_ignore_ascii_case(&j.repo) { branch } else {
+            format!("{}:{branch}",head.split_once('/').map(|(owner,_)|owner).unwrap_or(""))
+        };
+        if let Err(error) = submission_intent_current(a,j) {
+            release_unstarted_publication(&a.db,j,&checkpoint)
+                .map_err(|error| X::Defer(format!("Could not release unstarted PR intent: {error}")))?;
+            return Err(error);
+        }
+        let output = match crate::sh::gh_input_with_spawn(&[
+            "pr","create","-R",&j.repo,"--head",&hd,"--base",&j.s("mn"),
+            "--title",title,"--body-file","-",
+        ],120,Some(body.to_string())).await {
+            Ok(output)=>output,
+            Err((error,false))=>{
+                release_unstarted_publication(&a.db,j,&checkpoint).map_err(|e|X::Defer(format!("Could not release unstarted PR intent: {e}")))?;
+                return Err(X::Defer(format!("GitHub CLI did not start: {error}")));
+            }
+            Err((error,true))=>return Err(X::Defer(format!("PR creation outcome uncertain: {error}; no resend"))),
+        };
+        let url = output.trim().lines().last().unwrap_or("");
+        let number = url.rsplit('/').next().and_then(|n| n.parse::<i64>().ok()).filter(|n| *n>0 && url.eq_ignore_ascii_case(&submitted_pr_url(&j.repo,*n)))
+            .ok_or_else(|| X::Defer("Invalid creation receipt; read-only reconciliation; no resend".into()))?;
+        save_submit_number(&a.db,j,&mut checkpoint,number).map_err(|e|X::Defer(format!("Could not persist PR creation receipt: {e}; no resend")))?;
+    }
+    recover_submit_publication(a,j,&checkpoint).await
 }
 
 async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
@@ -5732,6 +5982,9 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     a.flow("reviewer", "submit", &j.tag());
     if let Some(checkpoint) = load_submit_publication(&a.db,j).map_err(|e| X::Defer(format!("publication checkpoint unavailable: {e}")))? {
         return recover_submit_publication(a,j,&checkpoint).await;
+    }
+    if j.d.get("fix_push_intent").is_some() {
+        return recover_fix_push(a,j).await;
     }
     job_network_probe(a, j).await?;
     // The original bound SHA must also survive checkpoint/recovery paths.
@@ -5811,37 +6064,8 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         );
         return Ok((String::new(), 0));
     }
-    let me = crate::gh::login(a).await;
-    let mt = crate::gh::meta(a, &j.repo).await.map_err(X::E)?;
     let hr = if j.kind == "fix" {
-        if mt["push"].as_bool().unwrap_or(false) {
-            j.repo.clone()
-        } else {
-            let fk = ghj(
-                &[
-                    "api",
-                    "-X",
-                    "POST",
-                    &format!("repos/{}/forks", j.repo),
-                    "-f",
-                    "default_branch_only=true",
-                ],
-                120,
-            )
-            .await
-            .map_err(X::E)?;
-            let n = fk["full_name"].as_str().unwrap_or("").to_string();
-            if n.is_empty() {
-                return e("could not create a fork");
-            }
-            for _ in 0..12 {
-                if ghj(&["api", &format!("repos/{n}")], 30).await.is_ok() {
-                    break;
-                }
-                sl(5000).await;
-            }
-            n
-        }
+        fix_publication_destination(a,j).await?
     } else {
         j.s("head")
     };
@@ -5951,7 +6175,14 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let update_checkpoint = if let Some(publication) = update.as_ref() {
         Some(begin_submit_publication(&a.db,j,&ti,publication,j.pr)
             .map_err(|e| X::Defer(format!("could not persist PR update intent: {e}")))?)
-    } else { None };
+    } else {
+        let publication = json!({
+            "job":j.id,"test_cmd":f["test_cmd"],"tests":f["tests"],
+            "branch":br,"head":hr,"head_sha":sha,"base_branch":j.s("mn")
+        });
+        persist_fix_push_intent(a,j,&ti,&pb,&publication)?;
+        None
+    };
     let push_result = if let Some(fo) = lease {
         let refspec = refspec.as_deref().ok_or_else(|| X::Defer("publication refspec unavailable; no push".into()))?;
         if let Some(checkpoint) = update_checkpoint.as_ref() {
@@ -5963,6 +6194,8 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
                 .map_err(|e| X::Defer(format!("PR update intent unavailable: {e}")))? {
                 return Err(X::Defer("PR update intent or authorization changed; no push".into()));
             }
+        } else {
+            submission_intent_current(a,j)?;
         }
         lok(
             a,
@@ -5980,73 +6213,10 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         // read-only PR/commit evidence; never invoke another push on retry.
         return recover_submit_publication(a,j,checkpoint).await;
     }
-    let mut r2 = String::new();
-    for i in 0..4 {
-        if r2 == sha {
-            break;
-        }
-        if i > 0 {
-            sl(15_000).await;
-        }
-        if let Ok(output) = lok(
-            a,
-            &j.repo,
-            &["ls-remote", "--refs", &url, &format!("refs/heads/{br}")],
-            true,
-            120,
-        ).await {
-            r2 = remote_branch_sha(&output, &br)
-                .map_err(|_| X::Drop("publication inventory invalid after push; manual reconciliation required; no resend".into()))?
-                .unwrap_or_default();
-        }
+    if push_result.is_err() {
+        a.say("submit","Push receipt unavailable; reconciling the recorded candidate read-only",Some(j.id));
     }
-    let receipt_failed = push_result.is_err();
-    confirm_submit_push(&sha, &r2, push_result)?;
-    if receipt_failed {
-        a.say("submit", "push receipt failed but exact remote commit confirmed", Some(j.id));
-    }
-    // Apenas o SHA confirmado no GitHub pode ser usado por um futuro merge.
-    j.d["published_sha"] = json!(sha);
-    a.db.jd(j);
-    let hd = if hr == j.repo { br.clone() } else { format!("{}:{br}", hr.split('/').next().unwrap_or(&me)) };
-    let publication = json!({
-        "job": j.id, "test_cmd": f["test_cmd"], "tests": f["tests"],
-        "branch": br, "head": hr, "head_sha": sha.trim(), "base_branch": j.s("mn")
-    });
-    let endpoint = format!("repos/{}/pulls?state=open&sort=created&direction=asc&per_page=100",j.repo);
-    let first = crate::sh::apip_unique(&endpoint).await.map_err(X::Defer)?;
-    let second = crate::sh::apip_unique(&endpoint).await.map_err(X::Defer)?;
-    let existing = select_submit_pr(&first,&j.repo,&publication)?;
-    if existing != select_submit_pr(&second,&j.repo,&publication)? {
-        return Err(X::Defer("PR inventory changed during scan".into()));
-    }
-    kill(a,j)?;
-    let mut checkpoint = begin_submit_publication(&a.db,j,&ti,&publication,existing)
-        .map_err(|e| X::Defer(format!("could not persist PR publication intent: {e}")))?;
-    if existing.is_none() {
-        // Check cancellation again after the durable intent. If it is already
-        // cancelled, no process was invoked and the exact intent can be released.
-        if let Err(error) = kill(a,j) {
-            release_unstarted_publication(&a.db,j,&checkpoint).map_err(|e|X::Defer(format!("could not release unstarted intent: {e}")))?;
-            return Err(error);
-        }
-        let output = match crate::sh::gh_input_with_spawn(&[
-            "pr","create","-R",&j.repo,"--head",&hd,"--base",&j.s("mn"),
-            "--title",&ti,"--body-file","-",
-        ],120,Some(pb.clone())).await {
-            Ok(output)=>output,
-            Err((error,false))=>{
-                release_unstarted_publication(&a.db,j,&checkpoint).map_err(|e|X::Defer(format!("could not release unstarted intent: {e}")))?;
-                return Err(X::Defer(format!("GitHub CLI did not start: {error}")));
-            }
-            Err((error,true))=>return Err(X::Defer(format!("PR creation outcome uncertain: {error}; no resend"))),
-        };
-        let url = output.trim().lines().last().unwrap_or("");
-        let number = url.rsplit('/').next().and_then(|n| n.parse::<i64>().ok()).filter(|n| *n>0 && url.eq_ignore_ascii_case(&submitted_pr_url(&j.repo,*n)))
-            .ok_or_else(|| X::Defer("invalid creation receipt; manual reconciliation required; no resend".into()))?;
-        save_submit_number(&a.db,j,&mut checkpoint,number).map_err(|e| X::Defer(format!("could not persist PR creation receipt: {e}; no resend")))?;
-    }
-    recover_submit_publication(a,j,&checkpoint).await
+    recover_fix_push(a,j).await
 }
 
 async fn clean(a: &Ax, j: &Job) {
@@ -6785,7 +6955,8 @@ async fn go(a: &Ax, id: i64, h: &str) {
         // Reconciliation of an already attempted publication is not a new
         // push. Never rebase/rebuild its original proof or depend on checkout.
         let recovering_publication = load_submit_publication(&a.db,&j)
-            .map_err(|e|X::Defer(format!("publication checkpoint unavailable: {e}")))?.is_some();
+            .map_err(|e|X::Defer(format!("publication checkpoint unavailable: {e}")))?.is_some()
+            || j.d.get("fix_push_intent").is_some();
         if !recovering_publication && j.st != "submit" {
             check_human_review_remote(&j).await?;
             kill(a, &j)?;
@@ -7193,7 +7364,8 @@ pub fn recover(a: &Ax) -> rusqlite::Result<()> {
                 [format!("submit_publication:{id}")],
                 |row| row.get(0),
             )?;
-            if publication_exists || d["ap"].as_bool().unwrap_or(false) {
+            if publication_exists || d.get("fix_push_intent").is_some()
+                || d.get("fork_intent").is_some() || d["ap"].as_bool().unwrap_or(false) {
                 expected.push((id, st, kd, raw, None));
                 continue;
             }
