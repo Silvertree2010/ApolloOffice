@@ -5801,6 +5801,77 @@ print('{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}')
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn incomplete_provider_usage_stops_pipeline_fallbacks() {
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
+        let _quality_env = EnvVarGuard::set("APOLLO_OFFICE_QUALITY_CHECKS", std::ffi::OsStr::new("0"));
+        let _opencode_env = EnvVarGuard::set("APOLLO_OFFICE_OPENCODE_AUTHORS", std::ffi::OsStr::new(""));
+
+        for role in ["repro", "fixer", "reviewer", "diagnosis"] {
+            let (app, id, data_dir, _) = staged_fixture();
+            let cleanup = TempDirGuard::new(data_dir.clone());
+            app.db.ks("set", &json!({
+                "staged_tdd":false,"free_first":true,"quality_checks":false,
+                "tokday":0,"budday":0
+            }));
+            let approvals = data_dir.join("absent-approvals.json");
+            let _approvals_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_APPROVALS", approvals.as_os_str());
+            let marker = data_dir.join("provider-invocations");
+            let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_DEFER_MARKER", marker.as_os_str());
+            let codex = data_dir.join("codex-fixture");
+            let claude = data_dir.join("claude-fixture");
+            for cli in [&codex, &claude] {
+                std::fs::write(cli, r##"#!/usr/bin/python3
+import os, pathlib, sys
+sys.stdin.read()
+with open(os.environ["APOLLO_FIXTURE_DEFER_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write(pathlib.Path(sys.argv[0]).name + "\n")
+print('{"type":"turn.completed","usage":{}}', flush=True)
+"##).unwrap();
+                std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", codex.as_os_str());
+            let _claude_env = EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", claude.as_os_str());
+            let phase = if matches!(role, "reviewer" | "diagnosis") { "ci" } else { "repro" };
+            app.db.jset(id, &[("st", json!(phase))]);
+            let mut job = app.db.jg(id).unwrap();
+            let mut report = json!({"title":"fixture review"});
+            let result = match role {
+                "repro" => repro(&app, &mut job).await,
+                "fixer" => fix(&app, &mut job, String::new(), 0).await.map(|_| ()),
+                "reviewer" => review(&app, &mut job, &mut report).await.map(|_| ()),
+                "diagnosis" => diagnosis(&app, &mut job, &mut report).await.map(|_| ()),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(&result, Err(X::Defer(reason)) if reason.contains("provider usage is incomplete")),
+                "{role}: {result:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "codex-fixture\n", "{role}");
+            assert_eq!(app.db.try_n("select count(*) from cost where state='uncertain' and usage_complete=0", pa![]).unwrap(), 1);
+            assert_eq!(app.db.try_n("select count(*) from cost", pa![]).unwrap(), 1);
+            assert_eq!(app.db.try_n("select count(*) from tok", pa![]).unwrap(), 0);
+            let expected_routes = if matches!(role, "repro" | "fixer") { 3 } else { 1 };
+            assert_eq!(app.db.try_n("select count(*) from kv where k glob 'routing:*'", pa![]).unwrap(), expected_routes);
+            if role == "fixer" {
+                let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+                assert_eq!(attempts.len(), 3);
+                assert_eq!(attempts[2].model, "codex:");
+                assert_eq!(attempts[2].outcome, "interrupted");
+                assert!(attempts[2].finished.is_some());
+            }
+            let persisted = app.db.jg(id).unwrap();
+            assert_ne!(persisted.st, "drop", "{role}");
+            assert!(persisted.d["last_review"].is_null());
+            assert!(persisted.d["last_diagnosis"].is_null());
+            drop(app);
+            cleanup.cleanup().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn fixer_defers_before_next_model_when_attempt_finish_is_ignored() {
         let (app, id, data_dir, _) = staged_fixture();
         app.db.jset(id, &[("st", json!("repro"))]);
