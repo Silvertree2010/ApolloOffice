@@ -80,7 +80,7 @@ if a[0] == "api":
         print(5000)
         sys.exit(0)
     if p == f"repos/{R}":
-        out({"full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "permissions": {"push": True}})
+        out({"id": 2, "full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "disabled": False, "permissions": {"push": True}})
     if p.startswith(f"repos/{R}/issues?"):
         out([{**i, "state": "open", "html_url": i["url"], "user": i.get("author"),
               "created_at": i.get("createdAt", i["updatedAt"]), "updated_at": i["updatedAt"]}
