@@ -275,8 +275,8 @@ def lane_deferral_scenario(source_binary):
         print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; trees preserved", flush=True)
 
 
-def publication_recovery_scenario(source_binary):
-    """Recover a known publication after network failure without a new write."""
+def publication_recovery_scenario(source_binary, unknown_number=False):
+    """Recover a known or missing publication number without a new write."""
     with acceptance_directory(prefix="apollo-publication-recovery-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -289,6 +289,11 @@ def publication_recovery_scenario(source_binary):
                       'case "$1 $2" in\n'
                       " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
                       " 'api rate_limit') echo 5000;;\n"
+                      " 'api --paginate')\n"
+                      '   [ "$5" = "repos/fixture/recovery/pulls?state=open&sort=created&direction=asc&per_page=100" ] || exit 99;\n'
+                      '   printf "inventory:%s\\n" "$(cat "$root/stage")" >> "$root/reads";\n'
+                      '   [ "$(cat "$root/stage")" = healthy ] || exit 99;\n'
+                      '   printf "["; cat "$root/remote.json"; printf "]";;\n'
                       " 'api repos/fixture/recovery/pulls/12')\n"
                       '   printf "%s\\n" "$(cat "$root/stage")" >> "$root/reads";\n'
                       '   [ "$(cat "$root/stage")" = healthy ] || exit 99;\n'
@@ -307,14 +312,16 @@ def publication_recovery_scenario(source_binary):
         publication = {"job": 1, "test_cmd": "true", "tests": ["regression"],
                        "branch": "candidate", "head": repo, "head_sha": sha,
                        "base_branch": "main"}
+        at = int(time.time() * 1000)
         checkpoint = {"repo": repo, "title": "Fixture", "publication": publication,
-                      "auto_merge": False, "number": 12}
+                      "auto_merge": False, "number": None if unknown_number else 12}
+        if unknown_number:
+            checkpoint["identity"] = {"job": 1, "repo": repo, "num": 1, "kind": "fix", "pr": None, "t0": at}
         receipt = json.dumps(checkpoint, sort_keys=True, separators=(",", ":"))
-        remote = {"number": 12, "state": "open", "html_url": f"https://github.com/{repo}/pull/12",
+        remote = {"id": 123, "number": 12, "state": "open", "html_url": f"https://github.com/{repo}/pull/12",
                   "base": {"repo": {"full_name": repo}, "ref": "main"},
                   "head": {"repo": {"full_name": repo}, "ref": "candidate", "sha": sha}}
         (root / "remote.json").write_text(json.dumps(remote))
-        at = int(time.time() * 1000)
         data = {"ap": True, "h": "local", "br": "candidate", "ci_infra_attempts": 2}
         with closing(db_connection(root)) as db, db:
             roles = ("scout", "guard", "vet", "watcher", "hunter", "ci", "reviewer", "steward")
@@ -348,7 +355,8 @@ def publication_recovery_scenario(source_binary):
 
         def deferred():
             row = state()[0]
-            return row[4] > row[6] > 0 and "published PR verification unavailable" in row[5]
+            reason = "PR creation inventory unavailable" if unknown_number else "published PR verification unavailable"
+            return row[4] > row[6] > 0 and reason in row[5]
 
         with running(binary, root, env) as process:
             wait_for(root, process, deferred, "offline publication reconciliation", observe=state)
@@ -358,7 +366,8 @@ def publication_recovery_scenario(source_binary):
         saved = json.loads(waiting[0][1])
         assert saved["ap"] is True and saved["ci_infra_attempts"] == 2
         assert saved["deferred_checkpoint"] == "submit"
-        assert (root / "reads").read_text().splitlines() == ["offline"]
+        expected_reads = ["inventory:offline"] if unknown_number else ["offline"]
+        assert (root / "reads").read_text().splitlines() == expected_reads
 
         # Restore availability and expire only the fixture retry deadline.
         (root / "stage").write_text("healthy")
@@ -373,16 +382,20 @@ def publication_recovery_scenario(source_binary):
         assert done[0][5] == "" and done[0][6] > waiting[0][6]
         assert json.loads(done[0][1])["published_sha"] == sha
         assert json.loads(done[0][1])["ap"] is True
-        assert done[1] == (receipt,)
+        checkpoint["number"] = 12
+        final_receipt = json.dumps(checkpoint, sort_keys=True, separators=(",", ":"))
+        assert done[1] == (final_receipt,)
         assert len(done[2]) == 1 and done[2][0][:3] == (repo, 12, "open"), done
         assert json.loads(done[2][0][3])["head_sha"] == sha
         assert done[3:] == ([(repo, 12, 1, 2)], [(1,)])
-        assert (root / "reads").read_text().splitlines() == ["offline", "healthy"]
+        expected_reads.extend(["inventory:healthy", "inventory:healthy"] if unknown_number else [])
+        expected_reads.append("healthy")
+        assert (root / "reads").read_text().splitlines() == expected_reads
         # The fake CLI never permits remote writes. Detect attempts as well.
         unexpected = (root / "unexpected").read_text().splitlines() if (root / "unexpected").exists() else []
         assert not any(line.startswith(("pr create", "pr merge", "api -X", "api --method"))
                        or " -X " in line or " --method " in line for line in unexpected), unexpected
-        print("F05 publication daemon: offline defer, SIGKILL, healthy read-only reconciliation, one completion and retained CI debt", flush=True)
+        print(f"F05 publication daemon ({'missing number' if unknown_number else 'known number'}): offline defer, SIGKILL, healthy read-only reconciliation, one completion and retained CI debt", flush=True)
 
 
 def startup_recovery_scenario(source_binary):
@@ -808,6 +821,7 @@ if __name__ == "__main__":
     scenario(binary)
     lane_deferral_scenario(binary)
     publication_recovery_scenario(binary)
+    publication_recovery_scenario(binary, unknown_number=True)
     startup_recovery_scenario(binary)
     profile_scenario(binary)
     quota_policy_scenario(binary)
