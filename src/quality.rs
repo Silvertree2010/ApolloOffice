@@ -41,8 +41,9 @@ pub async fn inspect(a: &Ax, j: &mut Job) -> R<()> {
     if facts["base"] != j.d["base"] || !facts["files"].is_array() {
         return Err(X::E("repository preflight base mismatch".into()));
     }
-    j.d["preflight"] = facts;
-    a.db.jd(j);
+    let mut next = j.d.clone();
+    next["preflight"] = facts;
+    crate::pipe::persist_worker_checkpoint(a, j, next, None)?;
     a.say(
         "quality",
         "repository requirements and worker tools inspected at pinned base",

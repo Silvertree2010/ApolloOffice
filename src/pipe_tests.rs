@@ -2561,6 +2561,45 @@ mod t {
     }
 
     #[tokio::test]
+    async fn fresh_worker_checkpoints_stop_before_dispatch_on_failed_writes() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let data = json!({"h":"old","ap":true,"ci_infra_attempts":2});
+        let id = db.jnew("o/r",1,"fix","fixture","","ready","",data.clone(),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut job = a.db.jg(id).unwrap();
+        let mut next = data.clone();
+        next["h"] = json!("new");
+        for fault in [
+            "create trigger fault before update on jobs begin select raise(ignore); end",
+            "create trigger fault after update on jobs begin update jobs set why='wrong' where id=new.id; end",
+            "create trigger fault after update on jobs begin insert into kv(k,v) values('kill:'||new.id,'true'); end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(matches!(persist_worker_checkpoint(&a,&mut job,next.clone(),None),Err(X::Defer(_))));
+            assert!(matches!(repro(&a,&mut job).await,Err(X::Defer(_))));
+            assert_eq!(job.d,data);
+            assert_eq!(job.st,"ready");
+            assert_eq!(a.db.jg(id).unwrap().d,data);
+            assert_eq!(a.db.jg(id).unwrap().why,"");
+            assert!(!cancellation_requested(&a.db,id).unwrap());
+            assert_eq!(a.db.try_n("select count(*) from cost",pa![]).unwrap(),0);
+            a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        }
+        persist_worker_checkpoint(&a,&mut job,next.clone(),None).unwrap();
+        assert_eq!(a.db.jg(id).unwrap().h(),"new");
+        let stale = job.clone();
+        persist_worker_checkpoint(&a,&mut job,next.clone(),Some("repro")).unwrap();
+        assert_eq!(job.st,"repro");
+        let mut stale = stale;
+        assert!(matches!(persist_worker_checkpoint(&a,&mut stale,next.clone(),None),Err(X::Defer(_))));
+        let mut result = next.clone();
+        result["repro"] = json!({"how":"fixture"});
+        persist_worker_checkpoint(&a,&mut job,result.clone(),None).unwrap();
+        assert_eq!(a.db.jg(id).unwrap().d,result);
+    }
+
+    #[tokio::test]
     async fn prepared_transient_failure_releases_lane_without_replaying_stage() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);

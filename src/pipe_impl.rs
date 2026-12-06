@@ -315,7 +315,7 @@ pub fn cfg_ok(l: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn use_(a: &Ax, j: &mut Job, md: &str) {
+fn model_usage_update(j: &Job, md: &str) -> Option<Value> {
     let mut ms: Vec<String> = j.d["ms"]
         .as_array()
         .cloned()
@@ -325,7 +325,17 @@ fn use_(a: &Ax, j: &mut Job, md: &str) {
         .collect();
     if !ms.iter().any(|x| x == md) {
         ms.push(md.into());
-        j.d["ms"] = json!(ms);
+        let mut next = j.d.clone();
+        next["ms"] = json!(ms);
+        Some(next)
+    } else {
+        None
+    }
+}
+
+fn use_(a: &Ax, j: &mut Job, md: &str) {
+    if let Some(next) = model_usage_update(j, md) {
+        j.d = next;
         a.db.jd(j);
     }
 }
@@ -880,34 +890,46 @@ async fn restore_prepared_checkout(a: &Ax, j: &mut Job) -> R<bool> {
 // Compare and persist the exact worker observation, including its identity,
 // before releasing a checkpoint or admitting a recovered phase.
 fn persist_recovery_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&str>) -> R<()> {
+    persist_job_metadata(a, j, next, phase, false)
+}
+
+// Fresh worker stages must still match their in-memory phase and identity.
+pub(crate) fn persist_worker_checkpoint(a: &Ax, j: &mut Job, next: Value, phase: Option<&str>) -> R<()> {
+    persist_job_metadata(a, j, next, phase, true)
+}
+
+fn persist_job_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&str>, exact_phase: bool) -> R<()> {
     kill(a, j)?;
     let result = (|| -> rusqlite::Result<String> {
         let observed = observe_worker_retry(a, j)?;
         let old = &observed.job;
-        if old.d != j.d || !next.is_object()
+        let (raw_data, updated_at) = observed.version();
+        let parsed = crate::codex_usage::unique_json(raw_data).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if !parsed.is_object() || parsed != old.d || old.d != j.d || !next.is_object()
+            || (exact_phase && (old.st != j.st || old.title != j.title || old.url != j.url || old.why != j.why
+                || next.get("ap") != old.d.get("ap") || next.get("ci_infra_attempts") != old.d.get("ci_infra_attempts")))
             || !(matches!(old.st.as_str(), "ready" | "repro" | "fix" | "ci" | "review" | "gate" | "hunt")
                 || (old.st == "submit" && j.st == "submit" && phase.is_none()))
             || (phase.is_some()
-                && !(phase == Some("repro") && old.st == "ready" && j.kind == "fix")
+                && !(phase == Some("repro") && (old.st == "ready" || exact_phase && old.st == "repro") && j.kind == "fix")
                 && !(phase == Some("fix") && matches!(old.st.as_str(), "ready" | "fix") && j.kind == "rebase"))
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let state = phase.unwrap_or(&old.st).to_string();
-        let (raw_data, updated_at) = observed.version();
         let data = next.to_string();
         let at = now();
         let mut c = a.db.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !fix_acceptance_allowed(&tx, j)? || tx.execute(
-            "update jobs set st=?1,d=?2,t1=?3 where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9 and st=?10 and d=?11 and t1=?12",
-            rusqlite::params![state,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0,old.st,raw_data,updated_at],
+            "update jobs set st=?1,d=?2,t1=?3 where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9 and st=?10 and d=?11 and t1=?12 and title=?13 and url=?14 and why=?15",
+            rusqlite::params![state,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0,old.st,raw_data,updated_at,old.title,old.url,old.why],
         )? != 1 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let exact: bool = tx.query_row(
-            "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6 and st=?7 and d=?8 and t1=?9)",
-            rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,state,data,at], |row| row.get(0),
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6 and st=?7 and d=?8 and t1=?9 and title=?10 and url=?11 and why=?12)",
+            rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,state,data,at,old.title,old.url,old.why], |row| row.get(0),
         )?;
         if !exact || !fix_acceptance_allowed(&tx, j)? {
             return Err(rusqlite::Error::InvalidQuery);
@@ -1098,6 +1120,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     } else {
         j.s("branch")
     };
+    let mut next = j.d.clone();
     if j.kind == "fix" || j.kind == "hunt" {
         let at = j.s("at");
         ok(
@@ -1127,7 +1150,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         .await?;
         let actual=ok(a,j,"git rev-parse HEAD",60).await?;
         check_review_checkout(j,&actual)?;
-        j.d["old"]=json!(actual);
+        next["old"]=json!(actual);
     }
     let selection = x(a, j, &format!("bash -c {} 2>&1", q(NODE_VERSION_SELECTION)), 360).await;
     if selection.c != 0 {
@@ -1186,10 +1209,10 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         ok(a, j, "git checkout -q -- . 2>/dev/null; true", 60).await?;
     }
     let bs = ok(a, j, "git rev-parse HEAD", 60).await?;
-    j.d["br"] = json!(br);
-    j.d["mn"] = json!(mn);
-    j.d["base"] = json!(bs);
-    a.db.jd(j);
+    next["br"] = json!(br);
+    next["mn"] = json!(mn);
+    next["base"] = json!(bs);
+    persist_worker_checkpoint(a, j, next, None)?;
     if j.kind == "hunt" {
         crate::hunt_health::success(a, &j.repo);
     }
@@ -1329,7 +1352,8 @@ fn cx(a: &Ax, j: &Job) -> bool {
 }
 
 async fn repro(a: &Ax, j: &mut Job) -> R<()> {
-    a.db.jset(j.id, &[("st", json!("repro"))]);
+    let next = j.d.clone();
+    persist_worker_checkpoint(a, j, next, Some("repro"))?;
     let p = format!("Repository: {}. {}.\nVet note: {}\n\n{}", j.repo, j.orig(), j.d["hint"].as_str().unwrap_or("-"), wrap("issue", &format!("{}\n\n{}", if j.s("title").is_empty() { &j.title } else { j.d["title"].as_str().unwrap() }, j.s("body"))));
     let p = format!("{p}{}{}", rules(a,j),crate::quality::context(j));
     let planning = j.feat() || j.opt();
@@ -1337,8 +1361,10 @@ async fn repro(a: &Ax, j: &mut Job) -> R<()> {
     let mut reproduction_feedback=String::new();
     for (attempt, md) in ms.into_iter().enumerate() {
         crate::routing::event(a, Some(j.id), "repro", attempt, &md, &reproduction_feedback);
+        if let Some(next) = model_usage_update(j, &md) {
+            persist_worker_checkpoint(a, j, next, None)?;
+        }
         a.st("repro", "work", Some(j.id), "");
-        use_(a, j, &md);
         a.say("repro", &format!("{} {} {}", crate::prov::name(&md), if planning { "planning" } else { "reproducing" }, j.tag()), Some(j.id));
         let mut o = Ask::new("repro", md, P(if planning { "plan" } else { "repro" }), format!("{p}\n{}",wrap("previous-reproduction-diagnostic",&reproduction_feedback)));
         o.job = Some(j.id);
@@ -1361,8 +1387,9 @@ async fn repro(a: &Ax, j: &mut Job) -> R<()> {
             Err(e) => return Err(e),
         };
         if js["ok"].as_bool().unwrap_or(false) {
-            j.d["repro"] = json!({"how": js["how"], "where": js["where"], "test": js["test"]});
-            a.db.jd(j);
+            let mut next = j.d.clone();
+            next["repro"] = json!({"how": js["how"], "where": js["where"], "test": js["test"]});
+            persist_worker_checkpoint(a, j, next, None)?;
             a.say("repro", &format!("{}: {}", if planning { "planned" } else { "reproduced" }, js["how"].as_str().unwrap_or("")), Some(j.id));
             a.flow("repro", "fixer", &j.tag());
             a.st("repro", "idle", None, "ok");
@@ -7058,7 +7085,14 @@ async fn mergecheck(a: &Ax, j: &mut Job) -> R<()> {
 }
 
 async fn go(a: &Ax, id: i64, h: &str) {
-    let Some(mut j) = a.db.jg(id) else { return };
+    let mut j = match a.db.observe_retry(id) {
+        Ok(observed) => observed.job,
+        Err(error) => {
+            idle_all(a,id);
+            a.say("ci",&format!("Job {id}: worker observation unavailable: {error}"),Some(id));
+            return;
+        }
+    };
     if !matches!(j.st.as_str(), "ready" | "submit") {
         return;
     }
@@ -7068,13 +7102,14 @@ async fn go(a: &Ax, id: i64, h: &str) {
     // A committed Hunter result needs only local finalization. Do not
     // rewrite its host, prepare another checkout or call a provider.
     let recovering_hunter = j.kind == "hunt" && j.d.get("hunter_result").is_some();
-    if !recovering_hunter && ((j.st != "submit" && !rs && !rpp) || j.h().is_empty()) {
-        j.d["h"] = json!(h);
-        a.db.jd(&j);
-    }
-    a.say("repro", &format!("[{h}] takes {}", j.tag()), Some(id));
     let r: R<()> = async {
         kill(a, &j)?;
+        if !recovering_hunter && ((j.st != "submit" && !rs && !rpp) || j.h().is_empty()) {
+            let mut next = j.d.clone();
+            next["h"] = json!(h);
+            persist_worker_checkpoint(a, &mut j, next, None)?;
+        }
+        a.say("repro", &format!("[{h}] takes {}", j.tag()), Some(id));
         if recovering_hunter {
             let count = hunter_result_count(&j)
                 .map_err(|error| X::Defer(format!("Hunter: invalid result receipt: {error}")))?
