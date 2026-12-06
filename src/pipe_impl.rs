@@ -1744,31 +1744,9 @@ fn try_slot(a: &Ax, h: &str, restartable: bool) -> bool {
     true
 }
 
-static CI_SLOT_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
 pub(crate) fn wake_ci_slots() {
-    CI_SLOT_WAKE.notify_waiters();
-}
-
-// Non-restartable work keeps its checkout and its completion capacity.
-// However, cancellation or revoked authorization must interrupt the wait.
-async fn slot(a: &Ax, j: &Job) -> R<()> {
-    loop {
-        let wake = CI_SLOT_WAKE.notified();
-        tokio::pin!(wake);
-        wake.as_mut().enable();
-        kill(a, j)?;
-        if try_slot(a, &j.h(), false) {
-            return Ok(());
-        }
-        tokio::select! {
-            _ = sl(5_000) => {}
-            _ = wake => {
-                // Coalesce bursts from other workers without busy polling.
-                sl(1_000).await;
-            }
-        }
-    }
+    // All CI waiters are now scheduler jobs, not sleeping worker lanes.
+    crate::app::schedule_wake();
 }
 
 fn verified_checkpoint(j: &Job) -> bool {
@@ -1942,23 +1920,23 @@ async fn ci(a: &Ax, j: &mut Job) -> R<String> {
     if matches!(j.kind.as_str(), "review" | "rebase") {
         prepare_pr_ci_checkpoint(a, j).await?;
     }
-    ci_with_policy(a,j,true).await
+    ci_with_policy(a, j).await
 }
 
-async fn ci_with_policy(a: &Ax, j: &mut Job, allow_defer:bool) -> R<String> {
+async fn ci_with_policy(a: &Ax, j: &mut Job) -> R<String> {
     a.say(
         "ci",
         &format!("[{}] waiting for the build slot", j.h()),
         Some(j.id),
     );
-    let restartable = allow_defer && (verified_checkpoint(j) || pr_ci_checkpoint(j).is_some() || j.kind=="mergecheck");
-    if restartable {
-        // The candidate is committed and can be rechecked. Do not keep the
-        // lane while another build occupies all CI slots.
-        begin_ci_state(a, j)?;
-        if !try_slot(a,&j.h(),true) { return Err(X::Defer("CI capacity unavailable or resource pressure".into())); }
-    } else {
-        slot(a, j).await?;
+    // A CI wait must be restartable. Legacy rows without proof are held
+    // for recovery, not allowed to occupy a lane or start unverified CI.
+    begin_ci_state(a, j)?;
+    if !(verified_checkpoint(j) || pr_ci_checkpoint(j).is_some() || j.kind == "mergecheck") {
+        return Err(X::Defer("CI candidate lacks a restartable checkpoint; recover proof before admission".into()));
+    }
+    if !try_slot(a, &j.h(), true) {
+        return Err(X::Defer("CI capacity unavailable or resource pressure".into()));
     }
     struct SlotGuard(Ax, String);
     impl Drop for SlotGuard {
@@ -1967,9 +1945,6 @@ async fn ci_with_policy(a: &Ax, j: &mut Job, allow_defer:bool) -> R<String> {
         }
     }
     let _guard = SlotGuard(a.clone(), j.h());
-    if !restartable {
-        begin_ci_state(a, j)?;
-    }
     ci0(a, j).await
 }
 
@@ -4913,6 +4888,11 @@ async fn revalidate_gate_ci(a: &Ax, j: &mut Job) -> R<()> {
     }
     let expected = ci_snapshot(a, j).await?;
     let f = j.d["f"].clone();
+    if j.d["f0"].is_null() && f.is_object() {
+        let mut next = j.d.clone();
+        next["f0"] = f.clone();
+        persist_recovery_metadata(a, j, next, None)?;
+    }
     let v = verify(a, j, &f).await?;
     if !v.is_empty() {
         return drop(format!("gate verification: {}", v.lines().next().unwrap_or("")));
@@ -4921,7 +4901,7 @@ async fn revalidate_gate_ci(a: &Ax, j: &mut Job) -> R<()> {
     if j.d["proof"]["fix_commit"].as_str() != Some(expected.0.as_str()) {
         return drop("Gate regression proof does not match candidate");
     }
-    let c = ci_with_policy(a, j, true).await?;
+    let c = ci_with_policy(a, j).await?;
     if !c.is_empty() {
         return drop(rbw(j, &c));
     }
@@ -6690,6 +6670,39 @@ async fn desc(a: &Ax, j: &mut Job) -> R<Value> {
     Ok(js)
 }
 
+// Older active rows may predate the durable regression proof. Rebuild that
+// proof on the reserved, unchanged checkout before admitting repository CI.
+async fn restore_legacy_ci_proof(a: &Ax, j: &mut Job, f: &Value) -> R<()> {
+    kill(a, j)?;
+    if j.kind != "fix" || j.d["sq"] == true || !f.is_object()
+        || !crate::db::valid_git_sha(&j.s("base")) || j.h().is_empty() || j.s("br").is_empty()
+    {
+        return Err(X::Defer("Legacy CI candidate identity unavailable; checkout preserved".into()));
+    }
+    if ok(a, j, "git symbolic-ref --short HEAD", 60).await? != j.s("br")
+        || !ok(a, j, "git status --porcelain", 60).await?.is_empty()
+    {
+        return Err(X::Defer("Legacy CI candidate is not on its clean reserved branch".into()));
+    }
+    let expected = ci_snapshot(a, j).await?;
+    let result = verify(a, j, f).await?;
+    if !result.is_empty() {
+        return Err(X::Defer(format!("Legacy CI regression proof rejected: {result}")));
+    }
+    require_ci_snapshot(&expected, &ci_snapshot(a, j).await?)?;
+    kill(a, j)?;
+    if !verified_checkpoint(j) || j.d["proof"]["fix_commit"].as_str() != Some(expected.0.as_str()) {
+        return Err(X::Defer("Legacy CI regression proof does not identify the reserved candidate".into()));
+    }
+    // A failed or ignored write must not admit CI with in-memory-only proof.
+    let observed = observe_worker_retry(a, j)
+        .map_err(|error| X::Defer(format!("Legacy CI proof unavailable: {error}")))?;
+    if observed.job.d != j.d || observed.job.st != "ci" {
+        return Err(X::Defer("Legacy CI proof was not persisted; checkout preserved".into()));
+    }
+    Ok(())
+}
+
 async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
     a.say(
         "ci",
@@ -6722,19 +6735,27 @@ async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
         }
         require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
     }
-    if j.d["deferred_checkpoint"]=="verified" {
+    if j.kind == "fix" && (j.d["deferred_checkpoint"] == "verified" || verified_checkpoint(j)) {
         // Recheck exact branch identity AND rerun regression proof before the
-        // regular resume gates. A checkout changed while waiting is rejected.
+        // regular resume gates, including legacy restart rows with proof.
         if !verified_checkpoint(j) || ok(a,j,"git rev-parse HEAD",60).await?!=j.d["proof"]["fix_commit"].as_str().unwrap_or("") {
             return drop("deferred checkpoint no longer matches verified candidate");
         }
         let proof=verify(a,j,&f).await?;
         if !proof.is_empty() { return drop(format!("deferred regression proof no longer valid: {proof}")); }
-    }
-    if f.is_null() {
-        f = desc(a, j).await?;
-        j.d["f0"] = f.clone();
-        a.db.jd(j);
+    } else {
+        if f.is_null() {
+            if j.kind == "fix" && j.d["sq"] == true {
+                return Err(X::Defer("Squashed legacy CI candidate has no recoverable regression proof".into()));
+            }
+            f = desc(a, j).await?;
+            let mut next = j.d.clone();
+            next["f0"] = f.clone();
+            persist_recovery_metadata(a, j, next, None)?;
+        }
+        if j.kind == "fix" {
+            restore_legacy_ci_proof(a, j, &f).await?;
+        }
     }
     let k = j.d["k"].as_u64().unwrap_or(0);
     let mut fb = match crate::quality::check(a, j).await {
@@ -7845,6 +7866,13 @@ fn mark_deferred_checkpoint(j: &mut Job, initial_submit: bool, was_resume: bool,
     } else if verified_checkpoint(j) && (was_resume || matches!(j.st.as_str(),"ci"|"gate"|"review")) {
         j.d["rs"]=json!(true);
         j.d["deferred_checkpoint"]=json!("verified");
+    } else if j.kind == "fix" && (was_resume || j.st == "ci")
+        && !j.h().is_empty() && !j.s("br").is_empty()
+    {
+        // Preserve the reserved checkout even if the historical proof is
+        // missing. A retry must recover it, not dispatch a new Fixer.
+        j.d["rs"] = json!(true);
+        j.d["deferred_checkpoint"] = json!("legacy_ci");
     } else if was_prep || prepared_checkpoint(j) || (j.kind == "fix" && has_staged_checkpoint(j))
         || (matches!(j.kind.as_str(), "review" | "rebase") && !j.s("br").is_empty() && !j.h().is_empty())
     {
