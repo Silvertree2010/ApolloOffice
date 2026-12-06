@@ -1001,6 +1001,48 @@ mod t {
     }
 
     #[test]
+    fn worker_outcomes_require_exact_commit_and_protect_publication() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let id = a.db.jnew("o/r",1,"fix","fixture","","fix","",json!({"ap":true,"h":"local","ci_infra_attempts":1}),None,0.0);
+        let observed = a.db.observe_retry(id).unwrap();
+        let before = a.db.try_all("select * from jobs where id=?",pa![id]).unwrap();
+        let mut next = observed.job.clone();
+        next.d["failure"] = json!({"reason":"fixture"});
+        for fault in [
+            "create trigger fault before update on jobs begin select raise(ignore); end",
+            "create trigger fault after update on jobs begin update jobs set why='wrong' where id=new.id; end",
+            "create trigger fault after update on jobs begin insert into kv(k,v) values('submit_publication:'||new.id,'{}'); end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(persist_worker_outcome(&a,&observed,&next,"drop","failed").is_err());
+            assert!(persist_worker_outcome(&a,&observed,&observed.job,"ready","").is_err());
+            assert_eq!(a.db.try_all("select * from jobs where id=?",pa![id]).unwrap(),before);
+            assert_eq!(a.db.try_n("select count(*) from kv where k=?",pa![submit_publication_key(&next)]).unwrap(),0);
+            a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        }
+        let key = submit_publication_key(&next);
+        a.db.ks(&key,&json!({}));
+        assert!(persist_worker_outcome(&a,&observed,&next,"drop","failed").is_err());
+        a.db.kd(&key);
+        let mut wrong = next.clone();
+        wrong.d["ap"] = json!(false);
+        assert!(persist_worker_outcome(&a,&observed,&wrong,"drop","failed").is_err());
+        persist_worker_outcome(&a,&observed,&observed.job,"ready","").unwrap();
+        assert_eq!(a.db.jg(id).unwrap().st,"ready");
+        assert!(persist_worker_outcome(&a,&observed,&next,"drop","stale").is_err());
+        let current = a.db.observe_retry(id).unwrap();
+        persist_worker_outcome(&a,&current,&next,"drop","failed").unwrap();
+        let saved = a.db.jg(id).unwrap();
+        assert_eq!(saved.st,"drop");
+        assert_eq!(saved.why,"failed");
+        assert_eq!(saved.d["ap"],true);
+        assert_eq!(saved.d["ci_infra_attempts"],1);
+        assert!(persist_worker_outcome(&a,&current,&next,"drop","replay").is_err());
+    }
+
+    #[test]
     fn approval_publication_preserves_cancellation_and_complete_preview() {
         let db = crate::db::Db::mem();
         // Exercise the production job constructor: repo, num and t0 must

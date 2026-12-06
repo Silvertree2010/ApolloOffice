@@ -6251,11 +6251,70 @@ fn observe_worker_retry(a: &Ax, j: &Job) -> rusqlite::Result<crate::db::RetryObs
     Ok(observed)
 }
 
+// A terminal result must be durable before its checkout can be cleaned.
+// Recheck publication intent inside the same transaction, not just before it.
+fn persist_worker_outcome(
+    a: &Ax,
+    observed: &crate::db::RetryObservation,
+    next: &Job,
+    state: &str,
+    why: &str,
+) -> rusqlite::Result<()> {
+    let old = &observed.job;
+    let (raw, updated_at) = observed.version();
+    let metadata = crate::codex_usage::unique_json(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if !metadata.is_object() || metadata != old.d || !next.d.is_object()
+        || !matches!(state, "ready" | "drop")
+        || !matches!(old.st.as_str(), "ready" | "repro" | "fix" | "ci" | "review" | "gate" | "hunt" | "submit")
+        || next.id != old.id || next.repo != old.repo || next.kind != old.kind
+        || next.num != old.num || next.pr != old.pr || next.t0 != old.t0
+        || next.d.get("ci_infra_attempts") != old.d.get("ci_infra_attempts")
+        || next.d.get("ap") != old.d.get("ap")
+        || metadata.get("fork_intent").is_some() || metadata.get("fix_push_intent").is_some()
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut c = a.db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let publication_absent = || -> rusqlite::Result<bool> {
+        tx.query_row("select not exists(select 1 from kv where k=?)",
+            [submit_publication_key(old)], |row| row.get(0))
+    };
+    if !publication_absent()? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let at = now();
+    let data = next.d.to_string();
+    if tx.execute(
+        "update jobs set st=?1,why=?2,d=?3,t1=?4
+         where id=?5 and repo=?6 and kind=?7 and num=?8 and pr is ?9 and t0=?10
+         and st=?11 and d=?12 and t1=?13 and title=?14 and url=?15 and why=?16",
+        rusqlite::params![state,why,data,at,old.id,old.repo,old.kind,old.num,old.pr,old.t0,old.st,raw,updated_at,old.title,old.url,old.why],
+    )? != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let exact: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and kind=?3 and num=?4 and pr is ?5 and t0=?6
+         and st=?7 and d=?8 and t1=?9 and why=?10 and title=?11 and url=?12)",
+        rusqlite::params![old.id,old.repo,old.kind,old.num,old.pr,old.t0,state,data,at,why,old.title,old.url],
+        |row| row.get(0),
+    )?;
+    if !exact || !publication_absent()? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    if state == "ready" {
+        crate::app::schedule_wake();
+    }
+    Ok(())
+}
+
 // A worker can lose its response after the durable intent was recorded by
 // a cloned stage job. Reobserve that exact job before treating any error as
 // terminal; a cancellation or revoked policy must not erase the reservation.
 fn preserve_publication_failure(a: &Ax, j: &Job, error: X) -> X {
-    if matches!(&error, X::Defer(_) | X::Back(_)) {
+    if matches!(&error, X::Defer(_)) || matches!(&error, X::Back(reason) if reason.is_empty()) {
         return error;
     }
     let observed = match observe_worker_retry(a, j) {
@@ -7293,13 +7352,26 @@ async fn go(a: &Ax, id: i64, h: &str) {
         }
         Err(X::Back(m)) => {
             if !m.is_empty() {
-                a.db.jset(id, &[("st", json!("ready"))]);
+                let observed = match observe_worker_retry(a, &j) {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        idle_all(a,id);
+                        a.say("ci",&format!("{}: could not observe queue return: {error}",j.tag()),Some(id));
+                        return;
+                    }
+                };
+                let current = &observed.job;
+                if let Err(error) = persist_worker_outcome(a, &observed, current, "ready", &current.why) {
+                    idle_all(a,id);
+                    a.say("ci",&format!("{}: queue return not confirmed; checkout preserved: {error}",j.tag()),Some(id));
+                    return;
+                }
                 a.say(
                     "ci",
-                    &format!("{m}, {} goes back to the queue", j.tag()),
+                    &format!("{m}, {} goes back to the queue", current.tag()),
                     Some(id),
                 );
-                clean(a, &j).await;
+                clean(a, current).await;
             }
             idle_all(a, id);
         }
@@ -7319,20 +7391,11 @@ async fn go(a: &Ax, id: i64, h: &str) {
             if n > 5 {
                 let detail = crate::hunt_health::safe_tail(&m);
                 crate::hunt_health::host_diagnostic(&mut jj, &hh, &detail);
-                a.db.jset(
-                    id,
-                    &[
-                        ("st", json!("drop")),
-                        ("d", jj.d.clone()),
-                        (
-                            "why",
-                            json!(format!(
-                                "machine kept failing: {}",
-                                crate::sh::head(&crate::hunt_health::safe_tail(&m), 260)
-                            )),
-                        ),
-                    ],
-                );
+                let why = format!("machine kept failing: {}", crate::sh::head(&detail, 260));
+                if let Err(error) = persist_worker_outcome(a, &observed, &jj, "drop", &why) {
+                    a.say("ci",&format!("{}: host failure not confirmed: {error}",jj.tag()),Some(id));
+                    return;
+                }
                 a.say(
                     "submit",
                     &format!(
@@ -7368,19 +7431,23 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 o => format!("error: {}", crate::sh::head(&o.to_string(), 300)),
             };
             let m = crate::hunt_health::safe_tail(&m);
-            let mut jj = a.db.jg(id).unwrap_or(j.clone());
+            let observed = match observe_worker_retry(a, &j) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    idle_all(a,id);
+                    a.say("ci",&format!("{}: terminal outcome unavailable; checkout preserved: {error}",j.tag()),Some(id));
+                    return;
+                }
+            };
+            let mut jj = observed.job.clone();
             let stage = jj.st.clone();
             let host = jj.h();
             jj.d["failure"] = failure_details(&stage, &host, &jj.d, &m, now());
-            a.db.jset(
-                id,
-                &[
-                    ("st", json!("drop")),
-                    ("why", json!(crate::sh::last(&m, 300))),
-                    ("d", jj.d.clone()),
-                ],
-            );
             idle_all(a, id);
+            if let Err(error) = persist_worker_outcome(a, &observed, &jj, "drop", &crate::sh::last(&m,300)) {
+                a.say("ci",&format!("{}: terminal outcome not confirmed; checkout preserved: {error}",jj.tag()),Some(id));
+                return;
+            }
             a.say("submit", &format!("{} dropped: {m}", jj.tag()), Some(id));
             if Regex::new(r"faster|conflict|error|rounds|gave up|CI")
                 .unwrap()
