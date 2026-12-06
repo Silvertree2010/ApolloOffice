@@ -4813,8 +4813,9 @@ fn record_submitted_pr(db: &crate::db::Db, j: &Job, number: i64, title: &str, ur
     // A newly published fix had no PR number during its CI. Transfer its
     // debt in the receipt transaction, before exposing the PR to Steward.
     let (raw, bound): (String, Option<i64>) = tx.query_row(
-        "select d,pr from jobs where id=?1 and repo=?2 and kind=?3 and st='submit'",
-        rusqlite::params![j.id,j.repo,j.kind],
+        "select d,pr from jobs where id=?1 and repo=?2 and kind=?3 and st='submit'
+         and num=?4 and t0=?5 and pr is ?6",
+        rusqlite::params![j.id,j.repo,j.kind,j.num,j.t0,j.pr],
         |row| Ok((row.get(0)?,row.get(1)?)),
     )?;
     let persisted: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -4892,8 +4893,9 @@ fn record_submitted_pr(db: &crate::db::Db, j: &Job, number: i64, title: &str, ur
     let retained: bool = tx.query_row(
         "select exists(select 1 from ci_pr_budget where repo=lower(?1) and number=?2 and job=?3 and charged=?4)
          and exists(select 1 from prs where repo=?1 and num=?2 and st='open' and d=?5)
-         and exists(select 1 from jobs where id=?3 and repo=?1 and kind=?6 and st='submit' and pr is ?7 and d=?8)",
-        rusqlite::params![j.repo,number,j.id,charged,encoded,j.kind,bound,raw],
+         and exists(select 1 from jobs where id=?3 and repo=?1 and kind=?6 and st='submit' and pr is ?7 and d=?8
+         and num=?9 and t0=?10)",
+        rusqlite::params![j.repo,number,j.id,charged,encoded,j.kind,bound,raw,j.num,j.t0],
         |row| row.get(0),
     )?;
     if !retained {

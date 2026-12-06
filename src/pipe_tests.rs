@@ -4102,7 +4102,7 @@ mod t {
         let published = "b".repeat(40);
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
         db.run("insert into rp(full) values('o/r')", pa![]);
-        db.run("insert into jobs(id,repo,kind,st) values(7,'o/r','fix','submit')",pa![]);
+        db.run("insert into jobs(id,repo,num,kind,st,t0) values(7,'o/r',0,'fix','submit',0)",pa![]);
         db.run("insert into prs(repo,num,st,upd,d) values('o/r',1,'open','fresh',?)",pa![json!({"watcher_head":head,"comment_seen_at":"fresh","seen":true,"auto_merge":false,"head_sha":head}).to_string()]);
         db.ack_pr_comments_with_reply("o/r",1,"fresh",&head,&["r1".into()],&json!({"author":"owner","body":"Thanks"})).unwrap();
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":published,"base_branch":"main","watcher_head":"stale","comment_seen_at":"old","auto_merge":true});
@@ -4125,7 +4125,7 @@ mod t {
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":"a".repeat(40),"base_branch":"main"});
         db.run("insert into rp(full) values('o/r')",pa![]);
-        db.run("insert into jobs(id,repo,kind,st) values(7,'o/r','fix','submit')",pa![]);
+        db.run("insert into jobs(id,repo,num,kind,st,t0) values(7,'o/r',0,'fix','submit',0)",pa![]);
         record_submitted_pr(&db,&j,1,"Title","https://example.test",true,publication.clone()).unwrap();
         assert_eq!(db.one("select d from prs where num=1",pa![]).unwrap()["d"]["auto_merge"],true);
         db.run("update prs set d='invalid' where num=1",pa![]);
@@ -4139,11 +4139,39 @@ mod t {
         let db = crate::db::Db::mem();
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
         db.run("insert into rp(full) values('o/r')",pa![]);
-        db.run("insert into jobs(id,repo,kind,st) values(7,'o/r','fix','submit')",pa![]);
+        db.run("insert into jobs(id,repo,num,kind,st,t0) values(7,'o/r',0,'fix','submit',0)",pa![]);
         let sha = "a".repeat(40);
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":sha,"base_branch":"main"});
         let remote = json!({"id":123,"number":12,"state":"open","html_url":"https://github.com/o/r/pull/12","base":{"repo":{"full_name":"o/r"},"ref":"main"},"head":{"repo":{"full_name":"o/r"},"ref":"fix","sha":sha}});
         (db,j,publication,remote)
+    }
+
+    #[test]
+    fn submitted_pr_rejects_replaced_job_before_and_during_receipt_registration() {
+        let (db, j, publication, remote) = submission_fixture();
+        let checkpoint = begin_submit_publication(&db, &j, "Title", &publication, Some(12)).unwrap();
+        for field in ["num", "t0"] {
+            db.run(&format!("update jobs set {field}=1 where id=7"), pa![]);
+            assert!(persist_submit_receipt(&db, &j, &checkpoint, &remote).is_err());
+            assert_eq!(db.n("select count(*) from prs", pa![]), 0);
+            assert_eq!(db.n("select count(*) from ci_pr_budget", pa![]), 0);
+            db.run(&format!("update jobs set {field}=0 where id=7"), pa![]);
+
+            db.0.lock().unwrap().execute_batch(&format!(
+                "create trigger fault after insert on prs begin update jobs set {field}=1 where id=7; end"
+            )).unwrap();
+            assert!(persist_submit_receipt(&db, &j, &checkpoint, &remote).is_err());
+            assert_eq!(db.n("select count(*) from prs", pa![]), 0);
+            assert_eq!(db.n("select count(*) from ci_pr_budget", pa![]), 0);
+            let restored = db.jg(j.id).unwrap();
+            assert_eq!(restored.num, j.num);
+            assert_eq!(restored.t0, j.t0);
+            assert_eq!(load_submit_publication(&db, &j).unwrap(), Some(checkpoint.clone()));
+            db.run("drop trigger fault", pa![]);
+        }
+        assert_eq!(persist_submit_receipt(&db, &j, &checkpoint, &remote).unwrap().1, 12);
+        assert_eq!(db.n("select count(*) from prs", pa![]), 1);
+        assert_eq!(db.n("select count(*) from ci_pr_budget", pa![]), 1);
     }
 
     #[test]
