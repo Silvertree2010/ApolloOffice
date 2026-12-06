@@ -1732,11 +1732,82 @@ fn persist_vet_ready(a: &Ax, observed: &VetJobObservation, intent: VetReadyInten
     complete_vet_ready(a, &staged, &stored)
 }
 
-async fn vet1(a: &Ax, id: i64) -> R<()> {
-    let Some(observed) = observe_vet_job(a, id)? else {
-        return Ok(());
-    };
-    if resume_vet_ready(a, &observed)? {
+// Bind rejection and retry outcomes to the same observation as approval.
+fn persist_vet_outcome(
+    a: &Ax,
+    observed: &VetJobObservation,
+    rejection: Option<&str>,
+    error_count: Option<i64>,
+) -> R<()> {
+    let job = &observed.job;
+    let persisted = (|| -> rusqlite::Result<()> {
+        let (state, why, data) = match (rejection, error_count) {
+            (Some(reason), None) => ("drop", reason, observed.raw_data.clone()),
+            (None, Some(count)) if count > 0 && count < 3 => {
+                let mut next = job.d.clone();
+                next["vt"] = json!(count);
+                ("vet", job.why.as_str(), next.to_string())
+            }
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        let mut connection = a.db.0.lock().unwrap();
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let no_intent = || -> rusqlite::Result<bool> {
+            transaction.query_row(
+                "select not exists(select 1 from vet_ready_intents where job=?)",
+                [job.id],
+                |row| row.get(0),
+            )
+        };
+        if !vet_job_matches_observation(&transaction, observed)? || !no_intent()? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let at = now();
+        if transaction.execute(
+            "update jobs set st=?,why=?,d=?,t1=? where id=? and st='vet'",
+            rusqlite::params![state, why, data, at, job.id],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let exact: bool = transaction.query_row(
+            "select exists(select 1 from jobs where id=?1 and repo=?2 and kind='fix'
+             and num=?3 and pr is ?4 and title=?5 and url=?6 and st=?7 and why=?8
+             and d=?9 and prio=?10 and t0=?11 and t1=?12)",
+            rusqlite::params![
+                job.id,
+                job.repo,
+                job.num,
+                job.pr,
+                job.title,
+                job.url,
+                state,
+                why,
+                data,
+                observed.priority,
+                job.t0,
+                at,
+            ],
+            |row| row.get(0),
+        )?;
+        if !exact || !no_intent()? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        transaction.commit()?;
+        Ok(())
+    })();
+    persisted.map_err(|error| {
+        eprintln!("Vet outcome persistence failed: {error}");
+        X::Defer("Vet outcome could not be confirmed; retrying after storage recovery".into())
+    })?;
+    crate::app::chg();
+    Ok(())
+}
+
+async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
+    let id = observed.job.id;
+    if resume_vet_ready(a, observed)? {
         return Ok(());
     }
     need(a, "vet", &["gh"]).await?;
@@ -1770,16 +1841,8 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
             )
             .await?;
             if g["r"]["inj"].as_bool().unwrap_or(false) {
-                a.db.jset(
-                    id,
-                    &[
-                        ("st", json!("drop")),
-                        (
-                            "why",
-                            json!(format!("Guard: {}", g["r"]["why"].as_str().unwrap_or(""))),
-                        ),
-                    ],
-                );
+                let reason = format!("Guard: {}", g["r"]["why"].as_str().unwrap_or(""));
+                persist_vet_outcome(a, observed, Some(&reason), None)?;
                 a.say(
                     "guard",
                     &format!(
@@ -1811,19 +1874,8 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
         o.ef = Some("low");
         let (_, js) = ask(a, o).await?;
         if !js["ok"].as_bool().unwrap_or(false) {
-            a.db.jset(
-                id,
-                &[
-                    ("st", json!("drop")),
-                    (
-                        "why",
-                        json!(format!(
-                            "Vet: {}",
-                            js["why"].as_str().unwrap_or("no answer")
-                        )),
-                    ),
-                ],
-            );
+            let reason = format!("Vet: {}", js["why"].as_str().unwrap_or("no answer"));
+            persist_vet_outcome(a, observed, Some(&reason), None)?;
             return Ok(());
         }
         let (h, ot) = crate::gh::twins(a, &j.repo, &j.wh()).await.map_err(X::E)?;
@@ -1944,7 +1996,7 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
                             dj["why"].as_str().unwrap_or("")
                         )
                     };
-                    a.db.jset(id, &[("st", json!("drop")), ("why", json!(w))]);
+                    persist_vet_outcome(a, observed, Some(&w), None)?;
                     return Ok(());
                 }
             }
@@ -1961,7 +2013,7 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
         let message = format!("{} {} approved: {}", j.repo, k.to_lowercase(), j.s("title"));
         persist_vet_ready(
             a,
-            &observed,
+            observed,
             VetReadyIntent {
                 title: j.title.clone(),
                 why,
@@ -1977,7 +2029,7 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
     a.say("vet", &format!("checking {}", j.tag()), Some(id));
     let i = thread(&j.repo, j.num).await?;
     if i["state"] != "OPEN" {
-        a.db.jset(id, &[("st", json!("drop")), ("why", json!("issue closed"))]);
+        persist_vet_outcome(a, observed, Some("issue closed"), None)?;
         return Ok(());
     }
     let me = crate::gh::login(a).await;
@@ -1990,33 +2042,20 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
         .filter(|x| *x != me)
         .collect();
     if !oa.is_empty() {
-        a.db.jset(
-            id,
-            &[
-                ("st", json!("drop")),
-                ("why", json!(format!("assigned to {}", oa.join(", ")))),
-            ],
-        );
+        let reason = format!("assigned to {}", oa.join(", "));
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
         return Ok(());
     }
     let lv = crate::gh::live(crate::gh::refs(&j.repo, j.num).await.map_err(X::E)?);
     if !lv.is_empty() {
-        a.db.jset(
-            id,
-            &[
-                ("st", json!("drop")),
-                (
-                    "why",
-                    json!(format!(
-                        "PR already exists: {}",
-                        lv.iter()
-                            .map(|p| format!("{}#{} ({})", p.rp, p.n, p.st))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )),
-                ),
-            ],
+        let reason = format!(
+            "PR already exists: {}",
+            lv.iter()
+                .map(|p| format!("{}#{} ({})", p.rp, p.n, p.st))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
         return Ok(());
     }
     let cs: Vec<Value> = i["comments"].as_array().cloned().unwrap_or_default();
@@ -2048,20 +2087,12 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
             .as_object()
             .and_then(|o| o.iter().find(|(_, v)| v["inj"].as_bool().unwrap_or(false)))
         {
-            a.db.jset(
-                id,
-                &[
-                    ("st", json!("drop")),
-                    (
-                        "why",
-                        json!(format!(
-                            "Guard: {} {}",
-                            if k == "issue" { "issue" } else { "comment" },
-                            v["why"].as_str().unwrap_or("")
-                        )),
-                    ),
-                ],
+            let reason = format!(
+                "Guard: {} {}",
+                if k == "issue" { "issue" } else { "comment" },
+                v["why"].as_str().unwrap_or("")
             );
+            persist_vet_outcome(a, observed, Some(&reason), None)?;
             return Ok(());
         }
     }
@@ -2104,19 +2135,8 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
     o.ef = Some("low");
     let (_, js) = ask(a, o).await?;
     if !js["ok"].as_bool().unwrap_or(false) {
-        a.db.jset(
-            id,
-            &[
-                ("st", json!("drop")),
-                (
-                    "why",
-                    json!(format!(
-                        "Vet: {}",
-                        js["why"].as_str().unwrap_or("no answer")
-                    )),
-                ),
-            ],
-        );
+        let reason = format!("Vet: {}", js["why"].as_str().unwrap_or("no answer"));
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
         return Ok(());
     }
     let mut d = j.d.clone();
@@ -2141,7 +2161,7 @@ async fn vet1(a: &Ax, id: i64) -> R<()> {
     let message = format!("{} approved: {why}", j.tag());
     persist_vet_ready(
         a,
-        &observed,
+        observed,
         VetReadyIntent {
             title,
             why,
@@ -2248,7 +2268,13 @@ async fn vetl(a: Ax) {
             sl(30_000).await;
             continue;
         };
-        let r = vet1(&a, id).await;
+        // Retain the pre-dispatch observation through provider I/O.
+        let observed = observe_vet_job(&a, id);
+        let r = match &observed {
+            Ok(Some(snapshot)) => vet1(&a, snapshot).await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(X::Defer(error.to_string())),
+        };
         let mut result_read_error = false;
         let current_job = match read_vet_job_after_run(&a.db, id) {
             Ok(job) => job,
@@ -2266,27 +2292,20 @@ async fn vetl(a: Ax) {
         if let Err(x) = r {
             a.say("vet", &errm(&x), Some(id));
             if !matches!(x, X::Lim(_) | X::Net(_) | X::Defer(_)) {
-                if let Some(state) = current_job.as_ref() {
-                    let j = &state.job;
-                    let vt = state.next_error_count;
-                    if vt >= 3 {
-                        a.db.jset(
-                            id,
-                            &[
-                                ("st", json!("drop")),
-                                (
-                                    "why",
-                                    json!(format!(
-                                        "Vet error: {}",
-                                        crate::sh::head(&x.to_string(), 150)
-                                    )),
-                                ),
-                            ],
-                        );
-                    } else {
-                        let mut d = j.d.clone();
-                        d["vt"] = json!(vt);
-                        a.db.jset(id, &[("d", d)]);
+                if let (Ok(Some(snapshot)), Some(state)) = (&observed, current_job.as_ref()) {
+                    if state.job.st == "vet" {
+                        let vt = state.next_error_count;
+                        let result = if vt >= 3 {
+                            let reason =
+                                format!("Vet error: {}", crate::sh::head(&x.to_string(), 150));
+                            persist_vet_outcome(&a, snapshot, Some(&reason), None)
+                        } else {
+                            persist_vet_outcome(&a, snapshot, None, Some(vt))
+                        };
+                        if let Err(error) = result {
+                            result_read_error = true;
+                            a.say("vet", &errm(&error), Some(id));
+                        }
                     }
                 }
             }
@@ -4068,6 +4087,83 @@ mod t {
         );
         assert_eq!(a.db.n("select count(*) from ev", crate::pa![]), 1);
         assert_eq!(a.lv.lock().unwrap().fl.len(), 1);
+    }
+
+    #[test]
+    fn vet_outcomes_reject_ignored_mutated_and_stale_writes() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let id = a.db.run(
+            "insert into jobs(repo,num,kind,title,url,st,t0,t1)
+             values('o/r',1,'fix','fixture','fixture','vet',1,1)",
+            pa![],
+        );
+        let observed = observe_vet_job(&a, id).unwrap().unwrap();
+        let original = observed.job.d.clone();
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_vet_outcome before update on jobs
+                 begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert!(persist_vet_outcome(&a, &observed, Some("rejected"), None).is_err());
+        assert!(persist_vet_outcome(&a, &observed, None, Some(1)).is_err());
+        assert_eq!(a.db.jg(id).unwrap().st, "vet");
+        assert_eq!(a.db.jg(id).unwrap().d, original);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "drop trigger ignore_vet_outcome;
+                 create trigger mutate_vet_outcome after update on jobs
+                 when new.st='drop'
+                 begin update jobs set why='wrong' where id=new.id; end;",
+            )
+            .unwrap();
+        assert!(persist_vet_outcome(&a, &observed, Some("rejected"), None).is_err());
+        assert_eq!(a.db.jg(id).unwrap().st, "vet");
+        assert_eq!(a.db.jg(id).unwrap().why, "");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger mutate_vet_outcome")
+            .unwrap();
+        persist_vet_outcome(&a, &observed, None, Some(1)).unwrap();
+        assert_eq!(a.db.jg(id).unwrap().d["vt"], 1);
+        assert!(persist_vet_outcome(&a, &observed, Some("stale"), None).is_err());
+        let current = observe_vet_job(&a, id).unwrap().unwrap();
+        let intent = VetReadyIntent {
+            title: "fixture".into(),
+            why: "approved".into(),
+            data: current.job.d.clone(),
+            priority: current.priority,
+            flow_target: "o/r".into(),
+            message: "approved".into(),
+            created_at: now(),
+        };
+        stage_vet_ready(&a, &current, &intent).unwrap();
+        assert!(persist_vet_outcome(&a, &current, Some("rejected"), None).is_err());
+        assert!(persist_vet_outcome(&a, &current, None, Some(2)).is_err());
+        assert_eq!(a.db.jg(id).unwrap().st, "vet");
+        assert!(resume_vet_ready(&a, &current).unwrap());
+        assert_eq!(a.db.jg(id).unwrap().st, "ready");
+
+        let other = a.db.run(
+            "insert into jobs(repo,num,kind,title,url,st,t0,t1)
+             values('o/r',2,'fix','fixture','fixture','vet',1,1)",
+            pa![],
+        );
+        let current = observe_vet_job(&a, other).unwrap().unwrap();
+        persist_vet_outcome(&a, &current, Some("rejected"), None).unwrap();
+        assert_eq!(a.db.jg(other).unwrap().st, "drop");
+        assert_eq!(a.db.jg(other).unwrap().why, "rejected");
+        assert!(persist_vet_outcome(&a, &current, Some("replay"), None).is_err());
     }
 
     #[test]
