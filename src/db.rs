@@ -913,7 +913,7 @@ fn daily_token_usage(c: &Connection, day: &str) -> rusqlite::Result<i64> {
         .ok_or(rusqlite::Error::InvalidQuery)
 }
 
-const INVALID_DAILY_COST_SQL: &str = concat!(
+pub(crate) const INVALID_DAILY_COST_SQL: &str = concat!(
     "state is null or typeof(state)<>'text' or state not in ('reserved','settled','uncertain') ",
     "or usage_complete is null or typeof(usage_complete)<>'integer' or usage_complete not in (0,1) ",
     "or (state='settled' and usage_complete<>1) ",
