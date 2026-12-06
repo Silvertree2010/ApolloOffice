@@ -2436,6 +2436,52 @@ mod t {
     }
 
     #[tokio::test]
+    async fn disabled_worker_defers_reserved_checkout_and_allows_fresh_fallback() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,on_) values('fixture-off',0)", pa![]);
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut job = Job::of(json!({"id":42,"kind":"fix","repo":"o/r","st":"ready","d":{"h":"fixture-off"}}));
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Back(_))));
+        for key in ["rp", "rs"] {
+            job.d[key] = json!(true);
+            assert!(matches!(job_network_probe(&a,&job).await,Err(X::Defer(reason)) if reason.contains("reserved checkout preserved")));
+            job.d.as_object_mut().unwrap().remove(key);
+        }
+        job.d["br"] = json!("candidate");
+        job.d["base"] = json!("a".repeat(40));
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Defer(reason)) if reason.contains("reserved checkout preserved")));
+        a.db.ks("kill:42",&json!(true));
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Drop(_))));
+    }
+
+    #[test]
+    fn recovery_metadata_compare_and_swap_rejects_stale_and_mutated_checkpoint() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let data = json!({"h":"local","rp":true,"ap":true,"ci_infra_attempts":2});
+        let id = db.jnew("o/r",1,"fix","fixture","","ready","",data.clone(),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut job = a.db.jg(id).unwrap();
+        let mut next = data.clone();
+        next.as_object_mut().unwrap().remove("rp");
+        a.db.run("update jobs set d=json_set(d,'$.newer',1) where id=?",pa![id]);
+        assert!(matches!(persist_recovery_metadata(&a,&mut job,next.clone(),Some("repro")),Err(X::Defer(_))));
+        assert_eq!(a.db.jg(id).unwrap().d["newer"],1);
+        assert_eq!(job.d,data);
+        a.db.jset(id,&[("d",data.clone())]);
+        a.db.0.lock().unwrap().execute_batch("create trigger fault after update on jobs begin update jobs set t0=t0+1 where id=new.id; end").unwrap();
+        assert!(matches!(persist_recovery_metadata(&a,&mut job,next.clone(),Some("repro")),Err(X::Defer(_))));
+        assert_eq!(a.db.jg(id).unwrap().t0,job.t0);
+        assert_eq!(a.db.jg(id).unwrap().d,data);
+        a.db.run("drop trigger fault",pa![]);
+        persist_recovery_metadata(&a,&mut job,next.clone(),Some("repro")).unwrap();
+        assert_eq!(job.st,"repro");
+        assert_eq!(job.d,next);
+        assert_eq!(a.db.jg(id).unwrap().d,next);
+    }
+
+    #[tokio::test]
     async fn prepared_transient_failure_releases_lane_without_replaying_stage() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
