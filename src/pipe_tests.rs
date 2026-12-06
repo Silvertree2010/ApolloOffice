@@ -2443,6 +2443,9 @@ mod t {
         let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
         let mut job = Job::of(json!({"id":42,"kind":"fix","repo":"o/r","st":"ready","d":{"h":"fixture-off"}}));
         assert!(matches!(job_network_probe(&a,&job).await,Err(X::Back(_))));
+        job.d["h"] = json!("");
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Defer(reason)) if reason.contains("identity missing")));
+        job.d["h"] = json!("fixture-off");
         for key in ["rp", "rs"] {
             job.d[key] = json!(true);
             assert!(matches!(job_network_probe(&a,&job).await,Err(X::Defer(reason)) if reason.contains("reserved checkout preserved")));
@@ -5231,7 +5234,8 @@ else:
         let _github_env = EnvVarGuard::set("APOLLO_OFFICE_GH", github.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_SUBMISSION_PHASE_MARKER", marker.as_os_str());
         let db = crate::db::Db::mem();
-        let id = db.jnew("o/r", 17, "review", "fixture PR", "", "submit", "", json!({"h":""}), Some(17), 0.0);
+        db.run("insert into hs(id,ssh,dk,raw,on_) values('fixture-gate','',0,1,1)", pa![]);
+        let id = db.jnew("o/r", 17, "review", "fixture PR", "", "submit", "", json!({"h":"fixture-gate"}), Some(17), 0.0);
         db.0.lock().unwrap().execute_batch(&format!(
             "create trigger ignore_gate_admission before update of st on jobs
              when old.id={id} and new.st='gate'
@@ -5276,6 +5280,7 @@ else:
         let _github_env = EnvVarGuard::set("APOLLO_OFFICE_GH", github.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_SUBMISSION_PHASE_MARKER", marker.as_os_str());
         let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,dk,raw,on_) values('fixture-submit','',0,1,1)", pa![]);
         let id = db.jnew(
             "o/r",
             17,
@@ -5284,7 +5289,7 @@ else:
             "",
             "gate",
             "",
-            json!({"h":"", "source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "old":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+            json!({"h":"fixture-submit", "source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "old":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
             Some(17),
             0.0,
         );
@@ -5311,7 +5316,7 @@ else:
         app.db.run("drop trigger ignore_submit_admission", pa![]);
         crate::net::down(&app, "gh");
         let resumed = submit(&app, &mut job).await;
-        assert!(resumed.is_err(), "incomplete source evidence must not publish");
+        assert!(matches!(resumed, Err(X::Drop(reason)) if reason.contains("source HEAD changed")), "mismatched source evidence must not publish");
         assert_eq!(job.st, "submit");
         assert_eq!(app.db.jg(id).unwrap().st, "submit");
         assert!(load_submit_publication(&app.db, &job).unwrap().is_none());
