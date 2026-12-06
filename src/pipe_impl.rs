@@ -890,13 +890,14 @@ fn persist_recovery_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&st
             return Err(rusqlite::Error::InvalidQuery);
         }
         let state = phase.unwrap_or(&old.st).to_string();
+        let (raw_data, updated_at) = observed.version();
         let data = next.to_string();
         let at = now();
         let mut c = a.db.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !fix_acceptance_allowed(&tx, j)? || tx.execute(
             "update jobs set st=?1,d=?2,t1=?3 where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9 and st=?10 and d=?11 and t1=?12",
-            rusqlite::params![state,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0,old.st,observed.raw_data,observed.updated_at],
+            rusqlite::params![state,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0,old.st,raw_data,updated_at],
         )? != 1 {
             return Err(rusqlite::Error::InvalidQuery);
         }
