@@ -5915,7 +5915,6 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
     }
     // ---- staged RED/GREEN two-phase TDD ----
 
-    #[cfg(unix)]
     fn staged_fixture() -> (Ax, i64, std::path::PathBuf, std::path::PathBuf) {
         let dd = std::env::temp_dir().join(format!("apollo-staged-{}", hex::encode(rand::random::<[u8; 8]>())));
         let repo = dd.join("work/o__r");
