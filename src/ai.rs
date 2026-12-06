@@ -1557,7 +1557,12 @@ mod t {
             None,
             0.0,
         );
-        let mut request = Ask::new("reviewer", "codex:".into(), "fixture".into(), "fixture".into());
+        let mut request = Ask::new(
+            "reviewer",
+            "codex:".into(),
+            "fixture".into(),
+            "fixture".into(),
+        );
         request.job = Some(job);
         a.tok("fixture", 1, 0);
         a.db.run(
@@ -1570,7 +1575,11 @@ mod t {
             (json!({}), true, "office manually paused"),
             (json!({"tokday":1}), false, "daily token limit"),
             (json!({"budday":0.5}), false, "daily budget"),
-            (json!({"tokday":"invalid"}), false, "budget configuration invalid"),
+            (
+                json!({"tokday":"invalid"}),
+                false,
+                "budget configuration invalid",
+            ),
             (json!({}), false, "o/r reached its daily budget"),
         ] {
             a.db.ks("set", &settings);
