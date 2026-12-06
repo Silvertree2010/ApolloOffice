@@ -2294,6 +2294,64 @@ mod t {
         assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and admitted_at>0 and retry_after=0 and retry_reason=''",pa![first]).unwrap(),1);
     }
 
+    #[tokio::test]
+    async fn repository_budget_deferral_preserves_candidate_and_allows_other_repo() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd,bud) values('o/a','true',1,0,0,1.0),('o/b','true',1,0,0,0.0)", pa![]);
+        let checkpoint = json!({
+            "h":"local","br":"candidate","rs":true,"ap":true,
+            "f0":{"title":"verified candidate"},
+            "proof":{"b_exit":0,"fix_commit":"a".repeat(40)}
+        });
+        let first = db.jnew("o/a",1,"fix","candidate","","ready","",checkpoint.clone(),None,0.0);
+        let other = db.jnew("o/b",2,"fix","independent","","ready","",json!({}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        assert!(admit(&a,"o/a","local",first));
+        a.db.jset(first,&[("st",json!("review"))]);
+        // Budget is exhausted after the lane was admitted.
+        a.db.run("insert into cost(day,repo,sub,usd) values(?,'o/a',0,1.0)",pa![crate::db::day()]);
+        let ledger = a.db.try_all("select * from cost",pa![]).unwrap();
+        let job = a.db.jg(first).unwrap();
+        let mut request = Ask::new("reviewer","codex:".into(),"fixture".into(),"fixture".into());
+        request.job = Some(first);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2),
+            stage(&a,&job,"reviewer",|| ask(&a,request.clone()))).await;
+        let Ok(Err(X::Defer(reason))) = result else {
+            panic!("budget must defer through stage, got {result:?}");
+        };
+        assert!(reason.contains("o/a reached its daily budget"));
+        assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
+
+        // Exercise the same retry transition and lane-release sequence as go/lane.
+        let observed = a.db.observe_retry(first).unwrap();
+        let mut deferred = observed.job.clone();
+        let delay = deferred_delay(&mut deferred,false,true,false);
+        let deadline = now().saturating_add(delay);
+        a.db.defer_host_retry(&observed,&deferred,deadline,&reason).unwrap();
+        assert!(a.act.lock().unwrap().remove("o/a local"));
+        assert!(a.lk.lock().unwrap().remove(&first));
+        let waiting = a.db.jg(first).unwrap();
+        assert_eq!(waiting.st,"ready");
+        assert_eq!(waiting.d["deferred_checkpoint"],"verified");
+        for key in ["h","br","rs","ap","f0","proof"] {
+            assert_eq!(waiting.d[key],checkpoint[key],"{key}");
+        }
+        assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![first]).unwrap(),deadline);
+        assert_eq!(pick(&a,"local",false).await,Some(other));
+        assert!(a.lk.lock().unwrap().remove(&other));
+        assert!(a.act.lock().unwrap().remove("o/b local"));
+        a.db.jset(other,&[("st",json!("done"))]);
+        a.db.run("update rp set bud=2.0 where full='o/a'",pa![]);
+        assert_eq!(pick(&a,"local",false).await,None);
+        // Advance the persisted retry deadline in the fixture, not wall time.
+        a.db.run("update job_schedule set retry_after=0 where job=?",pa![first]);
+        assert_eq!(pick(&a,"local",false).await,Some(first));
+        assert_eq!(a.db.jg(first).unwrap().d,waiting.d);
+        assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
+        assert_eq!(pick(&a,"local",false).await,None);
+    }
+
     #[test]
     fn safe_defer_preserves_verified_checkpoint_and_approval() {
         let mut job=Job::of(json!({"id":1,"repo":"o/r","kind":"fix","st":"ci","d":{"h":"local","br":"fix","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}}}));

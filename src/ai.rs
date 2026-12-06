@@ -1,6 +1,6 @@
 #[cfg(all(test, unix))]
 pub static CLI_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-use crate::app::{sl, Ax, Rn, R, X};
+use crate::app::{Ax, Rn, R, X};
 use crate::sh::{run, tool, Rq};
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
@@ -109,27 +109,9 @@ pub fn mname(md: &str) -> String {
 const LIM: &str = r"(?i)usage limit|rate.?limit|limit reached|429|overloaded";
 
 pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
-    a.tick();
-    let mut lp = String::new();
-    loop {
-        a.tick();
-        if o.job.is_some_and(|id| a.db.jg(id).is_none()) {
-            return Err(X::Defer("provider job context unavailable".into()));
-        }
-        if !a.lv.lock().unwrap().o.pause.is_empty() {
-            sl(60_000).await;
-            continue;
-        }
-        let p = rbud(a, o.job).unwrap_or_default();
-        if p.is_empty() {
-            break;
-        }
-        if p != lp {
-            a.say(o.w, &p, o.job);
-            lp = p;
-        }
-        sl(60_000).await;
-    }
+    // The scheduler owns retry deadlines and checkout checkpoints. Sleeping
+    // here would keep a lane occupied by work that cannot dispatch.
+    owner_admission(a, o.job, o.repo.as_deref())?;
     // Coding/reproduction retries are controlled by the pipeline, where actual
     // verification failures (rather than just provider errors) are available.
     if !crate::routing::enabled(a) || matches!(o.w, "fixer" | "repro" | "reviewer") {
@@ -1548,6 +1530,82 @@ mod t {
         a.db.run("delete from cost", vec![]);
         assert!(owner_admission(&a, request.job, None).is_ok());
         assert_eq!(a.db.kg(key), cooldown);
+    }
+
+    #[tokio::test]
+    async fn owner_admission_returns_to_scheduler_without_sleeping() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = crate::db::now();
+        let key = "provider:cooldown:codex";
+        let cooldown = json!({"kind":"network","at":at,"count":1,"until":at+600_000});
+        a.db.ks(key, &cooldown);
+        a.db.run("insert into rp(full,bud) values('o/r',1.0)", vec![]);
+        let job = a.db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let mut request = Ask::new(
+            "reviewer",
+            "codex:".into(),
+            "fixture".into(),
+            "fixture".into(),
+        );
+        request.job = Some(job);
+        a.tok("fixture", 1, 0);
+        a.db.run(
+            "insert into cost(day,repo,sub,usd) values(?,'o/r',0,1.0)",
+            crate::pa![crate::db::day()],
+        );
+        let cost = a.db.try_all("select * from cost", vec![]).unwrap();
+        let tokens = a.db.try_all("select * from tok", vec![]).unwrap();
+        for (settings, manual, reason) in [
+            (json!({}), true, "office manually paused"),
+            (json!({"tokday":1}), false, "daily token limit"),
+            (json!({"budday":0.5}), false, "daily budget"),
+            (
+                json!({"tokday":"invalid"}),
+                false,
+                "budget configuration invalid",
+            ),
+            (json!({}), false, "o/r reached its daily budget"),
+        ] {
+            a.db.ks("set", &settings);
+            a.lv.lock().unwrap().o.man = manual;
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), ask(&a, request.clone())).await;
+            assert!(
+                matches!(&result, Ok(Err(X::Defer(message))) if message.contains(reason)),
+                "{reason}: {result:?}"
+            );
+            assert_eq!(a.db.kg(key), cooldown);
+            assert_eq!(a.db.try_all("select * from cost", vec![]).unwrap(), cost);
+            assert_eq!(a.db.try_all("select * from tok", vec![]).unwrap(), tokens);
+        }
+
+        // Releasing the repository budget reaches the next admission gate;
+        // the independent active cooldown prevents a real provider call.
+        a.db.run("update rp set bud=2.0 where full='o/r'", vec![]);
+        let result = tokio::time::timeout(Duration::from_secs(2), ask(&a, request)).await;
+        assert!(
+            matches!(&result, Ok(Err(X::Lim(reason))) if reason.contains("codex cooldown")),
+            "{result:?}"
+        );
+        assert_eq!(a.db.kg(key), cooldown);
+        assert_eq!(a.db.try_all("select * from cost", vec![]).unwrap(), cost);
+        assert_eq!(a.db.try_all("select * from tok", vec![]).unwrap(), tokens);
     }
 
     #[tokio::test]
