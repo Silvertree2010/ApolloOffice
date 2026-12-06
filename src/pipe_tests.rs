@@ -964,6 +964,43 @@ mod t {
     }
 
     #[test]
+    fn active_publication_failure_and_queued_cancellation_preserve_uncertain_effects() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        for (number, key) in [(1,"fork_intent"),(2,"fix_push_intent"),(3,"pr_receipt")] {
+            let id = a.db.jnew("o/r",number,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
+            let worker = a.db.jg(id).unwrap();
+            let mut current = worker.clone();
+            if key == "pr_receipt" {
+                a.db.ks(&submit_publication_key(&worker), &json!({}));
+            } else {
+                current.d[key] = json!({"uncertain":true});
+                a.db.jd(&current);
+            }
+            a.db.ks(&format!("kill:{id}"), &json!(true));
+            assert!(matches!(preserve_publication_failure(&a,&worker,X::Drop("dropped by the owner".into())),X::Defer(reason) if reason.contains("no replay")));
+            let observed = a.db.observe_retry(id).unwrap();
+            let mut retry = observed.job.clone();
+            let delay = deferred_delay(&mut retry,true,false,false);
+            a.db.defer_host_retry(&observed,&retry,now()+delay,"cancelled publication").unwrap();
+            let saved = a.db.jg(id).unwrap();
+            assert_eq!(saved.st,"submit");
+            assert_eq!(saved.d["ap"],true);
+            assert_eq!(settle_queued_cancellations(&a).unwrap(),0);
+            assert_eq!(a.db.jg(id).unwrap().d,saved.d);
+            recover(&a).unwrap();
+            assert_eq!(a.db.jg(id).unwrap().d,saved.d);
+        }
+        let id = a.db.jnew("o/r",4,"fix","control","","submit","",json!({"ap":true}),None,0.0);
+        let worker = a.db.jg(id).unwrap();
+        assert!(matches!(preserve_publication_failure(&a,&worker,X::Drop("cancelled".into())),X::Drop(_)));
+        a.db.ks(&format!("kill:{id}"), &json!(true));
+        assert_eq!(settle_queued_cancellations(&a).unwrap(),1);
+        assert_eq!(a.db.jg(id).unwrap().st,"drop");
+    }
+
+    #[test]
     fn approval_publication_preserves_cancellation_and_complete_preview() {
         let db = crate::db::Db::mem();
         // Exercise the production job constructor: repo, num and t0 must
@@ -2573,10 +2610,38 @@ mod t {
         assert_eq!(deferred_delay(&mut job,false,true,false),60_000);
         job.d["ap"]=json!(true);
         job.st="gate".into();
-        assert_eq!(deferred_delay(&mut job,true,false,false),120_000);
+        assert_eq!(deferred_delay(&mut job,true,false,false),30_000);
         assert_eq!(job.st,"submit");
         assert_eq!(job.d["ap"],true);
         assert_eq!(job.d["deferred_checkpoint"],"submit");
+    }
+
+    #[test]
+    fn backoff_resets_only_at_durable_forward_progress() {
+        let mut job = Job::of(json!({"id":1,"repo":"o/r","kind":"fix","st":"ci",
+            "d":{"h":"local","br":"fix","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}}}));
+        assert_eq!(deferred_delay(&mut job,false,false,false),30_000);
+        assert_eq!(deferred_delay(&mut job,false,false,false),60_000);
+        job.st = "submit".into();
+        assert_eq!(deferred_delay(&mut job,true,false,false),30_000);
+        job.d["fork_intent"] = json!({});
+        assert_eq!(deferred_delay(&mut job,true,false,false),30_000);
+        assert_eq!(deferred_delay(&mut job,true,false,false),60_000);
+        job.d["fix_push_intent"] = json!({});
+        assert_eq!(deferred_delay(&mut job,true,false,false),30_000);
+        assert_eq!(deferred_delay(&mut job,true,false,false),60_000);
+        job.d["published_sha"] = json!("a".repeat(40));
+        assert_eq!(deferred_delay(&mut job,true,false,false),30_000);
+        job.d.as_object_mut().unwrap().remove("published_sha");
+        assert_eq!(deferred_delay(&mut job,true,false,false),60_000);
+        job.d["published_sha"] = json!("a".repeat(40));
+        assert_eq!(deferred_delay(&mut job,true,false,false),120_000);
+        for _ in 0..10 {
+            deferred_delay(&mut job,true,false,false);
+        }
+        assert_eq!(deferred_delay(&mut job,true,false,false),300_000);
+        let mut legacy = Job::of(json!({"kind":"fix","st":"submit","d":{"deferred_count":3}}));
+        assert_eq!(deferred_delay(&mut legacy,true,false,false),240_000);
     }
 
     #[test]

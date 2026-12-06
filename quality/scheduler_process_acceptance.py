@@ -104,8 +104,14 @@ def scenario(source_binary):
                                   "auto_merge": False, "number": job}
                     db.execute("insert into kv(k,v) values(?,?)",
                                (f"submit_publication:{job}", json.dumps(checkpoint)))
+            for job, key in ((11, "fork_intent"), (12, "fix_push_intent")):
+                data = {"ap": True, "h": "local", key: {"uncertain": True}}
+                db.execute("insert into jobs(id,repo,num,kind,st,d,t0,t1) "
+                           "values(?,'fixture/r',?,'fix','submit',?,1,1)",
+                           (job, job, json.dumps(data)))
+                db.execute("insert into kv(k,v) values(?, 'true')", (f"kill:{job}",))
             db.executemany("insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) values(?,1,?,'offline',42)",
-                           [(i, future) for i in range(1, 11)])
+                           [(i, future) for i in range(1, 13)])
             db.execute("create table cancellation_audit(job integer not null)")
             db.execute("create trigger audit_cancel after update on jobs when new.st='drop' and old.st<>'drop' begin insert into cancellation_audit values(new.id); end")
             db.execute("create trigger fail_cancel before update on jobs when new.id=2 and new.st='drop' begin select raise(ignore); end")
@@ -135,10 +141,11 @@ def scenario(source_binary):
         after = snapshot(root)
         assert after[1:] == (before[1], before[2], [(1,), (2,), (9,), (10,)])
         assert [row[1] for row in after[0]] == ["drop", "drop", "submit", "ready", "ready", "ready",
-                                               "submit", "submit", "drop", "drop"]
+                                               "submit", "submit", "drop", "drop", "submit", "submit"]
         assert [row[2] for row in after[0]] == [row[2] for row in before[0]]
         assert all(after[0][i][3] == "dropped by the owner" for i in (0, 1, 8, 9))
         assert after[0][2:8] == before[0][2:8]
+        assert after[0][10:] == before[0][10:]
 
         # A new cancellation proves the next daemon actually executed a pass;
         # earlier cancellations must not be replayed or rewrite their evidence.

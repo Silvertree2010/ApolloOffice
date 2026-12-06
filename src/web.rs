@@ -279,8 +279,21 @@ fn owner_job_transition(
         tx.query_row("select st,d from jobs where id=?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
+    let metadata = crate::codex_usage::unique_json(&raw)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if !metadata.is_object() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let publication_pending: bool = tx.query_row(
+        "select exists(select 1 from kv where k=?)",
+        [format!("submit_publication:{id}")],
+        |row| row.get(0),
+    )?;
+    let publication_pending = publication_pending
+        || metadata.get("fork_intent").is_some()
+        || metadata.get("fix_push_intent").is_some();
     if approve {
-        if st != "approve" {
+        if st != "approve" || publication_pending {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         let mut d: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -308,7 +321,9 @@ fn owner_job_transition(
         if changed != 1 || !retained {
             return Err(rusqlite::Error::InvalidQuery);
         }
-    } else if st == "approve" || (!assigned && matches!(st.as_str(), "ready" | "vet" | "park")) {
+    } else if !publication_pending
+        && (st == "approve" || (!assigned && matches!(st.as_str(), "ready" | "vet" | "park")))
+    {
         let at = now();
         let changed = tx.execute(
             "update jobs set st='drop',why='dropped by the owner',t1=? where id=?",
@@ -352,7 +367,11 @@ fn remove_repository(db: &crate::db::Db, repo: &str) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let active: bool = tx.query_row(
-        "select exists(select 1 from jobs where repo=? and st in ('hunt','repro','fix','ci','review','gate'))",
+        "select exists(select 1 from jobs where repo=? and
+          (st in ('hunt','repro','fix','ci','review','gate') or
+           (st<>'done' and (json_type(d,'$.fork_intent') is not null
+            or json_type(d,'$.fix_push_intent') is not null
+            or exists(select 1 from kv where k='submit_publication:'||jobs.id)))))",
         [repo],
         |row| row.get(0),
     )?;
@@ -4750,6 +4769,26 @@ mod t {
         clear_job_history(&db).unwrap();
 
         assert_eq!(db.n("select count(*) from jobs", pa![]), 2);
+    }
+
+    #[test]
+    fn owner_cancellation_and_repository_removal_preserve_publication_intents() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full) values('o/r')", pa![]);
+        for (id, key) in [(1, "fork_intent"), (2, "fix_push_intent")] {
+            let mut data = json!({"ap":true});
+            data[key] = json!({"uncertain":true});
+            db.run(
+                "insert into jobs(id,repo,kind,st,d) values(?,'o/r','fix','ready',?)",
+                pa![id, data.to_string()],
+            );
+            owner_job_transition(&db, id, false, false, &json!({})).unwrap();
+            assert_eq!(db.jg(id).unwrap().st, "ready");
+            assert_eq!(db.jg(id).unwrap().d, data);
+            assert_eq!(db.kg(&format!("kill:{id}")), true);
+            assert!(remove_repository(&db, "o/r").is_err());
+        }
+        assert_eq!(db.n("select count(*) from rp where full='o/r'", pa![]), 1);
     }
 
     #[test]
