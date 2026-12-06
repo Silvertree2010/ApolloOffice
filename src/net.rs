@@ -661,12 +661,11 @@ mod gpu_telemetry_tests {
             vec![(true, None)]
         ));
         assert_eq!(
-            a.db
-                .try_n(
-                    "select retry_after from job_schedule where job=?",
-                    crate::pa![id]
-                )
-                .unwrap(),
+            a.db.try_n(
+                "select retry_after from job_schedule where job=?",
+                crate::pa![id]
+            )
+            .unwrap(),
             deadline
         );
         assert!(!a.db.schedule_eligible(id, "o/r", now()).unwrap());
