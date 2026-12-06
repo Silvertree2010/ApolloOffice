@@ -1062,14 +1062,13 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     result
 }
 
-async fn post(
+fn prepare_post(
     a: &Ax,
     u: &str,
     h: &[(&'static str, String)],
     b: &Value,
     t: Duration,
-    dispatched: &mut bool,
-) -> R<Value> {
+) -> R<(reqwest::Client, reqwest::Request)> {
     #[cfg(unix)]
     let bridge_client = if u == "unix://apollo-opencode/chat/completions" {
         // A private local socket avoids exposing an inference server over TCP.
@@ -1108,8 +1107,23 @@ async fn post(
             q = q.header(*k, v);
         }
     }
+    let request = q
+        .build()
+        .map_err(|_| X::E("could not construct provider request".into()))?;
+    if !matches!(request.url().scheme(), "http" | "https") {
+        return Err(X::E("unsupported provider request scheme".into()));
+    }
+    Ok((client.clone(), request))
+}
+
+async fn post(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    t: Duration,
+    dispatched: &mut bool,
+) -> R<Value> {
     *dispatched = true;
-    let r = q.send().await.map_err(|e| {
+    let r = client.execute(request).await.map_err(|e| {
         if e.is_timeout() {
             X::E(format!("request timed out after {} s", t.as_secs()))
         } else {
@@ -1159,17 +1173,17 @@ async fn post_accounted(
     post_request: AccountedPost<'_>,
     dispatched: &mut bool,
 ) -> R<Value> {
-    let receipt = reserve_cost(a, request)?;
-    match post(
+    // Request construction is local: reject before creating a durable receipt.
+    // Once execute starts, failures remain ambiguous even if no reply arrives.
+    let (client, prepared) = prepare_post(
         a,
         post_request.url,
         post_request.headers,
         post_request.body,
         post_request.timeout,
-        dispatched,
-    )
-    .await
-    {
+    )?;
+    let receipt = reserve_cost(a, request)?;
+    match post(&client, prepared, post_request.timeout, dispatched).await {
         Ok(response) => {
             if response["usage_unavailable"] == true {
                 a.say(
@@ -2322,6 +2336,56 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             }
             let _ = std::fs::remove_dir_all(dd);
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_http_request_does_not_create_provider_debt() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        a.db.ks("set", &json!({"tokday":100,"budday":1.0}));
+        let request = Ask::new(
+            "guard",
+            "anthropic:fixture".into(),
+            "sys".into(),
+            "go".into(),
+        );
+        let body = json!({"model":"fixture"});
+        let bad_headers = [("x-test", "invalid\nheader".to_string())];
+        let cases: [(&str, &[(&str, String)]); 3] = [
+            ("not a URL", &[]),
+            ("ftp://localhost/path", &[]),
+            ("http://127.0.0.1:1", &bad_headers),
+        ];
+        for previous_dispatch in [false, true] {
+            for (url, headers) in cases {
+                let mut dispatched = previous_dispatch;
+                let result = post_accounted(
+                    &a,
+                    &request,
+                    AccountedPost {
+                        provider: "anthropic",
+                        format: "anthropic",
+                        url,
+                        headers,
+                        body: &body,
+                        timeout: Duration::from_secs(1),
+                    },
+                    &mut dispatched,
+                )
+                .await;
+                assert!(matches!(result, Err(X::E(_))));
+                assert_eq!(dispatched, previous_dispatch);
+                assert_eq!(a.db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
+                assert_eq!(a.db.try_n("select count(*) from tok", vec![]).unwrap(), 0);
+            }
+        }
+        let receipt = reserve_cost(&a, &request).unwrap();
+        a.db.finish_provider_usage(&receipt, [1, 0, 0, 0], Some(0.0), true)
+            .unwrap();
     }
 
     #[tokio::test]
