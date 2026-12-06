@@ -291,7 +291,8 @@ fn owner_job_transition(
     )?;
     let publication_pending = publication_pending
         || metadata.get("fork_intent").is_some()
-        || metadata.get("fix_push_intent").is_some();
+        || metadata.get("fix_push_intent").is_some()
+        || metadata.get("local_rewrite_intent").is_some();
     if approve {
         if st != "approve" || publication_pending {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -371,6 +372,7 @@ fn remove_repository(db: &crate::db::Db, repo: &str) -> rusqlite::Result<()> {
           (st in ('hunt','repro','fix','ci','review','gate') or
            (st<>'done' and (json_type(d,'$.fork_intent') is not null
             or json_type(d,'$.fix_push_intent') is not null
+            or json_type(d,'$.local_rewrite_intent') is not null
             or exists(select 1 from kv where k='submit_publication:'||jobs.id)))))",
         [repo],
         |row| row.get(0),
@@ -4775,7 +4777,11 @@ mod t {
     fn owner_cancellation_and_repository_removal_preserve_publication_intents() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full) values('o/r')", pa![]);
-        for (id, key) in [(1, "fork_intent"), (2, "fix_push_intent")] {
+        for (id, key) in [
+            (1, "fork_intent"),
+            (2, "fix_push_intent"),
+            (3, "local_rewrite_intent"),
+        ] {
             let mut data = json!({"ap":true});
             data[key] = json!({"uncertain":true});
             db.run(

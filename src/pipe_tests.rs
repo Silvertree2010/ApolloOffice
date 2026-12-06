@@ -968,7 +968,7 @@ mod t {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
-        for (number, key) in [(1,"fork_intent"),(2,"fix_push_intent"),(3,"pr_receipt")] {
+        for (number, key) in [(1,"fork_intent"),(2,"fix_push_intent"),(3,"pr_receipt"),(4,"local_rewrite_intent")] {
             let id = a.db.jnew("o/r",number,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
             let worker = a.db.jg(id).unwrap();
             let mut current = worker.clone();
@@ -992,7 +992,7 @@ mod t {
             recover(&a).unwrap();
             assert_eq!(a.db.jg(id).unwrap().d,saved.d);
         }
-        let id = a.db.jnew("o/r",4,"fix","control","","submit","",json!({"ap":true}),None,0.0);
+        let id = a.db.jnew("o/r",5,"fix","control","","submit","",json!({"ap":true}),None,0.0);
         let worker = a.db.jg(id).unwrap();
         assert!(matches!(preserve_publication_failure(&a,&worker,X::Drop("cancelled".into())),X::Drop(_)));
         a.db.ks(&format!("kill:{id}"), &json!(true));
@@ -6043,6 +6043,60 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         let id = db.jnew("o/r", 0, "fix", "wrong addition", "", "fix", "", json!({"h":"local","base":base,"br":"work","repro":{"how":"add 2 3 prints -1"}}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "apollo-office".into()));
         (a, id, dd, repo)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_publication_rewrite_recovers_partial_reset_and_ignored_receipt() {
+        let (a,id,root,repo)=staged_fixture();
+        let _cleanup=crate::test_support::TempDirGuard::new(root.clone());
+        let git=|args:&[&str]|{
+            let out=std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(),"git {args:?}: {}",String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let base=git(&["rev-parse","HEAD"]);
+        std::fs::write(repo.join("add.sh"),"add() { echo $(( $1 + $2 )); }\n").unwrap();
+        git(&["add","add.sh"]);
+        git(&["commit","-qm","fix"]);
+        let source=git(&["rev-parse","HEAD"]);
+        let tree=git(&["rev-parse","HEAD^{tree}"]);
+        let mut job=a.db.jg(id).unwrap();
+        job.d["ap"]=json!(true);
+        job.d["ci_tree"]=json!(tree);
+        job.d["ci_verified_at"]=json!(now());
+        a.db.jset(id,&[("st",json!("submit")),("d",job.d.clone())]);
+        let mut job=a.db.jg(id).unwrap();
+        a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs when json_type(new.d,'$.local_rewrite_intent') is not null begin select raise(ignore); end").unwrap();
+        assert!(matches!(start_local_rewrite(&a,&mut job,"Fix addition",&[]).await,Err(X::Defer(_))));
+        assert_eq!(git(&["rev-parse","HEAD"]),source);
+        assert!(job.d.get("local_rewrite_intent").is_none());
+        a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        start_local_rewrite(&a,&mut job,"Fix addition",&[]).await.unwrap();
+        git(&["reset","--soft",&base]);
+        recover(&a).unwrap();
+        let mut job=a.db.jg(id).unwrap();
+        assert_eq!(job.st,"submit");
+        std::fs::write(repo.join("untracked"),"do not erase").unwrap();
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job).await,Err(X::Defer(_))));
+        assert_eq!(git(&["rev-parse","HEAD"]),base);
+        std::fs::remove_file(repo.join("untracked")).unwrap();
+        a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs when json_extract(new.d,'$.sq')=1 begin select raise(ignore); end").unwrap();
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job).await,Err(X::Defer(_))));
+        let candidate=git(&["rev-parse","HEAD"]);
+        assert_ne!(candidate,base);
+        assert_eq!(git(&["rev-parse","HEAD^{tree}"]),tree);
+        assert!(job.d.get("local_rewrite_intent").is_some());
+        assert_ne!(job.d["sq"],true);
+        a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        recover(&a).unwrap();
+        let mut job=a.db.jg(id).unwrap();
+        reconcile_local_rewrite(&a,&mut job).await.unwrap();
+        assert_eq!(git(&["rev-parse","HEAD"]),candidate);
+        assert_eq!(job.d["sq"],true);
+        assert_eq!(job.d["publish_tree"],tree);
+        assert!(job.d.get("local_rewrite_intent").is_none());
+        assert_eq!(a.db.jg(id).unwrap().d,job.d);
     }
 
     #[cfg(unix)]

@@ -5648,7 +5648,7 @@ fn persist_approval_preview(db: &crate::db::Db, j: &Job, next: &Value, reason: &
             permitted[field] = value.clone();
         }
     }
-    if &permitted != next || j.d.get("fix_push_intent").is_some() || j.d.get("fork_intent").is_some() {
+    if &permitted != next || j.d.get("fix_push_intent").is_some() || j.d.get("fork_intent").is_some() || j.d.get("local_rewrite_intent").is_some() {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let key = format!("kill:{}", j.id);
@@ -6002,12 +6002,113 @@ async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, pu
     recover_submit_publication(a,j,&checkpoint).await
 }
 
+// Keep the original git commit hooks, but journal the exact local rewrite
+// before touching HEAD or the index. A resumed worker must identify the
+// tested tree and expected parent/message, not merely trust a successful exit.
+async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<()> {
+    submission_intent_current(a,j)?;
+    if j.d.get("local_rewrite_intent").is_some() || j.d["sq"] == true {
+        return Err(X::Defer("Local publication rewrite already recorded".into()));
+    }
+    let (source,tree)=ci_snapshot(a,j).await?;
+    if !ci_tree_verified(&j.d,&tree)
+        || ok(a,j,"git symbolic-ref --short HEAD",60).await? != j.s("br")
+        || !ok(a,j,"git status --porcelain",60).await?.is_empty()
+    {
+        return Err(X::Defer("Local rewrite requires the clean tested checkout".into()));
+    }
+    let (parents,message) = if j.kind == "fix" {
+        let base=j.s("base");
+        if !crate::db::valid_git_sha(&base) || base==source {
+            return Err(X::Defer("Local rewrite base invalid".into()));
+        }
+        let rf = if j.ext() { "Reported to us directly".to_string() } else if j.hunt() || j.num == 0 { format!("Found while testing {}", j.wh()) } else if j.opt() { format!("Closes #{}", j.num) } else { format!("Fixes #{}", j.num) };
+        let subject=if j.opt() {optimization_commit_subject(ti)?} else {commit_subject(ti,j.feat())?};
+        (base,format!("{subject}\n\n{rf}\n\n{}",tr.join("\n")).trim().to_string())
+    } else if matches!(j.kind.as_str(),"review"|"rebase") && !tr.is_empty() {
+        let parents=ok(a,j,"git show -s --format=%P HEAD",60).await?;
+        let args=tr.iter().map(|t|format!("--trailer {}",q(t))).collect::<Vec<_>>().join(" ");
+        let message=ok(a,j,&format!("git log -1 --format=%B | git interpret-trailers {args}"),60).await?;
+        (parents,message)
+    } else {
+        return Err(X::Defer("Local rewrite kind invalid".into()));
+    };
+    if parents.is_empty() || !parents.split_whitespace().all(crate::db::valid_git_sha) || message.is_empty() {
+        return Err(X::Defer("Local rewrite parent/message unavailable".into()));
+    }
+    let mut next=j.d.clone();
+    next["local_rewrite_intent"]=json!({"identity":publication_job_identity(j),"branch":j.s("br"),
+        "base":j.s("base"),"source":source,"tree":tree,"parents":parents,"message":message});
+    persist_worker_checkpoint(a,j,next,None)
+}
+
+async fn reconcile_local_rewrite(a:&Ax,j:&mut Job)->R<()> {
+    submission_intent_current(a,j)?;
+    let intent=j.d["local_rewrite_intent"].clone();
+    let source=intent["source"].as_str().filter(|s|crate::db::valid_git_sha(s));
+    let tree=intent["tree"].as_str().filter(|s|ci_tree_verified(&j.d,s));
+    let parents=intent["parents"].as_str().filter(|s|!s.is_empty() && s.split_whitespace().all(crate::db::valid_git_sha));
+    let message=intent["message"].as_str().filter(|s|!s.is_empty());
+    let (Some(source),Some(tree),Some(parents),Some(message))=(source,tree,parents,message) else {
+        return Err(X::Defer("Local rewrite intent malformed; checkout preserved".into()));
+    };
+    if intent["identity"]!=publication_job_identity(j) || intent["branch"]!=j.s("br")
+        || intent["base"]!=j.s("base") || j.d["sq"]==true
+        || !matches!(j.kind.as_str(),"fix"|"review"|"rebase")
+        || (j.kind=="fix" && (parents!=j.s("base") || parents==source))
+        || ok(a,j,"git symbolic-ref --short HEAD",60).await?!=j.s("br")
+    {
+        return Err(X::Defer("Local rewrite identity changed; checkout preserved".into()));
+    }
+    let (head,head_tree)=ci_snapshot(a,j).await?;
+    let complete=head_tree==tree
+        && ok(a,j,"git status --porcelain",60).await?.is_empty()
+        && ok(a,j,"git show -s --format=%P HEAD",60).await?==parents
+        && ok(a,j,"git log -1 --format=%B",60).await?==message;
+    if !complete {
+        // A soft reset can leave HEAD at the intended parent with the tested
+        // tree in the index. Resume only that exact state, with no unstaged
+        // or untracked changes. Never reset an unrelated HEAD.
+        let partial=j.kind=="fix" && head==parents;
+        if !(partial || head==source && head_tree==tree)
+            || ok(a,j,"git write-tree",60).await?!=tree
+            || !ok(a,j,"git ls-files --others --exclude-standard",60).await?.is_empty()
+            || x(a,j,"git diff --quiet --",60).await.c!=0
+        {
+            return Err(X::Defer("Local rewrite checkout differs from intent; no replay".into()));
+        }
+        if !partial && !ok(a,j,"git status --porcelain",60).await?.is_empty() {
+            return Err(X::Defer("Local rewrite source is not clean; no replay".into()));
+        }
+        submission_intent_current(a,j)?;
+        if j.kind=="fix" && !partial {
+            ok(a,j,&format!("git reset -q --soft {}",q(parents)),120).await?;
+        }
+        submission_intent_current(a,j)?;
+        let amend=if j.kind=="fix" {""} else {" --amend"};
+        ok(a,j,&format!("printf '%s\\n' {} | git commit -q{amend} -F -",q(message)),120).await?;
+    }
+    let (_,actual_tree)=ci_snapshot(a,j).await?;
+    if actual_tree!=tree || ok(a,j,"git symbolic-ref --short HEAD",60).await?!=j.s("br")
+        || !ok(a,j,"git status --porcelain",60).await?.is_empty()
+        || ok(a,j,"git show -s --format=%P HEAD",60).await?!=parents
+        || ok(a,j,"git log -1 --format=%B",60).await?!=message
+    {
+        return Err(X::Defer("Local rewrite result unconfirmed; checkout preserved".into()));
+    }
+    let mut next=j.d.clone();
+    next["sq"]=json!(true);
+    next["publish_tree"]=json!(tree);
+    next.as_object_mut().unwrap().remove("local_rewrite_intent");
+    persist_worker_checkpoint(a,j,next,None)
+}
+
 async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     kill(a, j)?;
     // Every path, including recovery/resume, must pass this boundary before any
     // squash, push or GitHub request. A resumed job is not an approval grant.
     if needs_owner_approval(a,j) {
-        if j.d.get("fix_push_intent").is_some()
+        if j.d.get("fix_push_intent").is_some() || j.d.get("local_rewrite_intent").is_some()
             || load_submit_publication(&a.db,j)
                 .map_err(|error| X::Defer(format!("Publication checkpoint unavailable: {error}")))?
                 .is_some()
@@ -6060,43 +6161,18 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let ft = stored_pr_footer(j, fo(a, j));
     let tr = trs(j);
     let ti = pr_title(j.d["pt"].as_str(), &f, &j.title)?;
-    if j.kind == "fix" && !j.d["sq"].as_bool().unwrap_or(false) {
-        let rf = if j.ext() { "Reported to us directly".to_string() } else if j.hunt() || j.num == 0 { format!("Found while testing {}", j.wh()) } else if j.opt() { format!("Closes #{}", j.num) } else { format!("Fixes #{}", j.num) };
-        let subject = if j.opt() {
-            optimization_commit_subject(&ti)?
-        } else {
-            commit_subject(&ti, j.feat())?
-        };
-        ok(a, j, &format!("git reset -q --soft {} && git commit -q -F - <<'MSG'\n{subject}\n\n{rf}\n\n{}\nMSG", j.s("base"), tr.join("\n")), 120).await?;
-        j.d["sq"] = json!(true);
-        a.db.jd(j);
+    let rewrite=(j.kind=="fix" || (j.kind=="review" || j.kind=="rebase" && !j.s("fx").is_empty()) && !tr.is_empty())
+        && j.d["sq"]!=true;
+    if rewrite && j.d.get("local_rewrite_intent").is_none() {
+        start_local_rewrite(a,j,&ti,&tr).await?;
     }
-    if (j.kind == "review" || j.kind == "rebase" && !j.s("fx").is_empty())
-        && !j.d["sq"].as_bool().unwrap_or(false)
-        && !tr.is_empty()
-    {
-        ok(
-            a,
-            j,
-            &format!(
-                "git commit -q --amend --no-edit {}",
-                tr.iter()
-                    .map(|t| format!("--trailer {}", q(t)))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            120,
-        )
-        .await?;
-        j.d["sq"] = json!(true);
-        a.db.jd(j);
+    if j.d.get("local_rewrite_intent").is_some() {
+        reconcile_local_rewrite(a,j).await?;
     }
-    let sha = ok(a, j, "git rev-parse HEAD", 60).await?;
-    // Prova de publicação: árvore da PR final e commit explícitos.
-    // É necessário que o CI tenha executado nesta mesma árvore.
-    let publish_tree = ok(a, j, "git rev-parse HEAD^{tree}", 60).await?;
-    j.d["publish_tree"] = json!(publish_tree);
-    a.db.jd(j);
+    let (sha,publish_tree)=ci_snapshot(a,j).await?;
+    let mut next=j.d.clone();
+    next["publish_tree"]=json!(publish_tree);
+    persist_worker_checkpoint(a,j,next,None)?;
     let pb = j.d["pb"].as_str().map(String::from).unwrap_or_else(|| {
         body_lang(
             j,
@@ -6326,6 +6402,7 @@ fn persist_worker_outcome(
         || next.d.get("ci_infra_attempts") != old.d.get("ci_infra_attempts")
         || next.d.get("ap") != old.d.get("ap")
         || metadata.get("fork_intent").is_some() || metadata.get("fix_push_intent").is_some()
+        || metadata.get("local_rewrite_intent").is_some()
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -6383,6 +6460,7 @@ fn preserve_publication_failure(a: &Ax, j: &Job, error: X) -> X {
     let receipt = a.db.try_n("select count(*) from kv where k=?", pa![submit_publication_key(current)]);
     if current.d.get("fork_intent").is_some()
         || current.d.get("fix_push_intent").is_some()
+        || current.d.get("local_rewrite_intent").is_some()
         || !matches!(receipt, Ok(0))
     {
         if let X::Host(host, _) = &error {
@@ -7189,6 +7267,9 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 return Err(X::Defer("existing publication requires reconciliation under its original authorization".into()));
             }
         } else if j.st == "submit" {
+            if j.d.get("local_rewrite_intent").is_some() {
+                reconcile_local_rewrite(a,&mut j).await?;
+            }
             ok(a, &j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
             stage(a, &j, "submit", || {
                 let mut jj = j.clone();
@@ -7590,7 +7671,8 @@ pub fn recover(a: &Ax) -> rusqlite::Result<()> {
                 |row| row.get(0),
             )?;
             if publication_exists || d.get("fix_push_intent").is_some()
-                || d.get("fork_intent").is_some() || d["ap"].as_bool().unwrap_or(false) {
+                || d.get("fork_intent").is_some() || d.get("local_rewrite_intent").is_some()
+                || d["ap"].as_bool().unwrap_or(false) {
                 expected.push((id, st, kd, raw, None));
                 continue;
             }
@@ -9309,7 +9391,8 @@ fn settle_queued_cancellations(a: &Ax) -> rusqlite::Result<usize> {
         if !metadata.is_object() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        if metadata.get("fork_intent").is_some() || metadata.get("fix_push_intent").is_some() {
+        if metadata.get("fork_intent").is_some() || metadata.get("fix_push_intent").is_some()
+            || metadata.get("local_rewrite_intent").is_some() {
             continue;
         }
         if tx.execute(
