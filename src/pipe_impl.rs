@@ -1231,6 +1231,7 @@ async fn repro(a: &Ax, j: &mut Job) -> R<()> {
             Ok(v) => v,
             Err(X::Back(e)) => return Err(X::Back(e)),
             Err(X::Drop(e)) => return Err(X::Drop(e)),
+            Err(X::Defer(e)) => return Err(X::Defer(e)),
             Err(e) if crate::routing::enabled(a) => {
                 a.say("repro", &format!("attempt failed: {e}"), Some(j.id));
                 reproduction_feedback = crate::sh::head(&e.to_string(), 3000);
@@ -2451,6 +2452,7 @@ async fn diagnosis(a: &Ax, j: &mut Job, f: &mut Value) -> R<String> {
     match review_mode_admitted(a, j, f, true).await {
         Ok(text)=>Ok(text),
         Err(X::Drop(reason))=>Err(X::Drop(reason)),
+        Err(X::Defer(reason))=>Err(X::Defer(reason)),
         Err(error)=>Ok(format!("Diagnosis unavailable: {error}; retain the concrete verification failure and continue repair.")),
     }
 }
@@ -2773,6 +2775,7 @@ async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bo
             }
             Err(X::Drop(reason)) => return Err(X::Drop(reason)),
             Err(X::Back(reason)) => return Err(X::Back(reason)),
+            Err(X::Defer(reason)) => return Err(X::Defer(reason)),
             Err(e) if !crate::routing::enabled(a) => return Err(e),
             Err(error) => {
                 reviewer_feedback = format!("Reviewer {md} failed: {error}");
@@ -4109,6 +4112,10 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
                     fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
                     return Err(X::Back(e));
                 }
+                Err(X::Defer(e)) => {
+                    // A staged checkpoint can still be resumed; do not score a deferral as a failure.
+                    return Err(X::Defer(e));
+                }
                 Err(X::Drop(e)) => {
                     fix_attempt_finish(a, j.id, attempt_id, attempt_started, "failed", "staged")?;
                     return Err(X::Drop(e));
@@ -4136,6 +4143,10 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
                 Err(X::Back(e)) => {
                     fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
                     return Err(X::Back(e));
+                }
+                Err(X::Defer(e)) => {
+                    fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
+                    return Err(X::Defer(e));
                 }
                 Err(X::Drop(e)) if fallback => {
                     fix_attempt_finish(a, j.id, attempt_id, attempt_started, "failed", "model")?;
@@ -4253,7 +4264,10 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
         fb = match review(a, j, &mut f).await {
             Ok(value) => value,
             Err(e) => {
-                fix_attempt_finish(a, j.id, attempt_id, attempt_started, "failed", "review")?;
+                // A verified candidate can resume review with the same attempt.
+                if !matches!(e, X::Defer(_)) {
+                    fix_attempt_finish(a, j.id, attempt_id, attempt_started, "failed", "review")?;
+                }
                 return Err(e);
             }
         };
@@ -6157,7 +6171,9 @@ async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
         fb = match review(a, j, &mut f).await {
             Ok(value) => value,
             Err(e) => {
-                fix_attempt_finish_active(a, j, "failed", "review")?;
+                if !matches!(e, X::Defer(_)) {
+                    fix_attempt_finish_active(a, j, "failed", "review")?;
+                }
                 return Err(e);
             }
         };
