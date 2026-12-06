@@ -2899,7 +2899,9 @@ impl Db {
         let eligible = if resume {
             job.st == "ready"
                 && old.st == "ready"
-                && old.kind == "fix"
+                && (old.kind == "fix"
+                    || (matches!(old.kind.as_str(), "review" | "rebase")
+                        && old.d["pr_ci_checkpoint"].is_object()))
                 && old.d["rs"] == true
                 && !old.h().is_empty()
                 && !old.s("br").is_empty()
