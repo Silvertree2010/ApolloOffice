@@ -867,7 +867,7 @@ mod t {
     }
 
     #[tokio::test]
-    async fn job_wait_rejects_cancelled_or_unreadable_authorization_before_sleep() {
+    async fn stage_rejects_cancelled_or_unreadable_authorization_before_dispatch() {
         let db = crate::db::Db::mem();
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -876,12 +876,19 @@ mod t {
             "x".into(),
         ));
         let j = Job::of(json!({"id":42,"kind":"fix","d":{}}));
+        let calls = std::cell::Cell::new(0);
+        let work = || {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(7))
+        };
         a.db.ks("kill:42", &json!(true));
-        assert!(matches!(job_wait(&a, &j, 600_000).await, Err(X::Drop(_))));
+        assert!(matches!(stage(&a, &j, "fixer", work).await, Err(X::Drop(_))));
         a.db.ks("kill:42", &json!("invalid"));
-        assert!(matches!(job_wait(&a, &j, 600_000).await, Err(X::Defer(_))));
+        assert!(matches!(stage(&a, &j, "fixer", work).await, Err(X::Defer(_))));
+        assert_eq!(calls.get(), 0);
         a.db.ks("kill:42", &json!(false));
-        assert!(job_wait(&a, &j, 1).await.is_ok());
+        assert_eq!(stage(&a, &j, "fixer", work).await.unwrap(), 7);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
