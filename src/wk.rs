@@ -1874,10 +1874,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         o.ef = Some("low");
         let (_, js) = ask(a, o).await?;
         if !js["ok"].as_bool().unwrap_or(false) {
-            let reason = format!(
-                "Vet: {}",
-                js["why"].as_str().unwrap_or("no answer")
-            );
+            let reason = format!("Vet: {}", js["why"].as_str().unwrap_or("no answer"));
             persist_vet_outcome(a, observed, Some(&reason), None)?;
             return Ok(());
         }
@@ -2138,10 +2135,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     o.ef = Some("low");
     let (_, js) = ask(a, o).await?;
     if !js["ok"].as_bool().unwrap_or(false) {
-        let reason = format!(
-            "Vet: {}",
-            js["why"].as_str().unwrap_or("no answer")
-        );
+        let reason = format!("Vet: {}", js["why"].as_str().unwrap_or("no answer"));
         persist_vet_outcome(a, observed, Some(&reason), None)?;
         return Ok(());
     }
