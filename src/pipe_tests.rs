@@ -867,7 +867,7 @@ mod t {
     }
 
     #[tokio::test]
-    async fn job_wait_rejects_cancelled_or_unreadable_authorization_before_sleep() {
+    async fn stage_rejects_cancelled_or_unreadable_authorization_before_dispatch() {
         let db = crate::db::Db::mem();
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -876,12 +876,19 @@ mod t {
             "x".into(),
         ));
         let j = Job::of(json!({"id":42,"kind":"fix","d":{}}));
+        let calls = std::cell::Cell::new(0);
+        let work = || {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(7))
+        };
         a.db.ks("kill:42", &json!(true));
-        assert!(matches!(job_wait(&a, &j, 600_000).await, Err(X::Drop(_))));
+        assert!(matches!(stage(&a, &j, "fixer", work).await, Err(X::Drop(_))));
         a.db.ks("kill:42", &json!("invalid"));
-        assert!(matches!(job_wait(&a, &j, 600_000).await, Err(X::Defer(_))));
+        assert!(matches!(stage(&a, &j, "fixer", work).await, Err(X::Defer(_))));
+        assert_eq!(calls.get(), 0);
         a.db.ks("kill:42", &json!(false));
-        assert!(job_wait(&a, &j, 1).await.is_ok());
+        assert_eq!(stage(&a, &j, "fixer", work).await.unwrap(), 7);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
@@ -2426,6 +2433,84 @@ mod t {
         let result = stage(&a,&job,"submit",|| std::future::ready(Err::<(),_>(X::E("terminal failure".into())))).await;
         assert!(matches!(result,Err(X::E(reason)) if reason=="terminal failure"));
         assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and retry_after>0",pa![id]).unwrap(),0);
+    }
+
+    #[tokio::test]
+    async fn disabled_worker_defers_reserved_checkout_and_allows_fresh_fallback() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,on_) values('fixture-off',0)", pa![]);
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut job = Job::of(json!({"id":42,"kind":"fix","repo":"o/r","st":"ready","d":{"h":"fixture-off"}}));
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Back(_))));
+        job.d["h"] = json!("");
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Defer(reason)) if reason.contains("identity missing")));
+        job.d["h"] = json!("fixture-off");
+        for key in ["rp", "rs"] {
+            job.d[key] = json!(true);
+            assert!(matches!(job_network_probe(&a,&job).await,Err(X::Defer(reason)) if reason.contains("reserved checkout preserved")));
+            job.d.as_object_mut().unwrap().remove(key);
+        }
+        job.d["br"] = json!("candidate");
+        job.d["base"] = json!("a".repeat(40));
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Defer(reason)) if reason.contains("reserved checkout preserved")));
+        a.db.ks("kill:42",&json!(true));
+        assert!(matches!(job_network_probe(&a,&job).await,Err(X::Drop(_))));
+    }
+
+    #[test]
+    fn recovery_metadata_compare_and_swap_rejects_stale_and_mutated_checkpoint() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let data = json!({"h":"local","rp":true,"ap":true,"ci_infra_attempts":2});
+        let id = db.jnew("o/r",1,"fix","fixture","","ready","",data.clone(),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut job = a.db.jg(id).unwrap();
+        let mut next = data.clone();
+        next.as_object_mut().unwrap().remove("rp");
+        a.db.run("update jobs set d=json_set(d,'$.newer',1) where id=?",pa![id]);
+        assert!(matches!(persist_recovery_metadata(&a,&mut job,next.clone(),Some("repro")),Err(X::Defer(_))));
+        assert_eq!(a.db.jg(id).unwrap().d["newer"],1);
+        assert_eq!(job.d,data);
+        a.db.jset(id,&[("d",data.clone())]);
+        a.db.0.lock().unwrap().execute_batch("create trigger fault after update on jobs begin update jobs set t0=t0+1 where id=new.id; end").unwrap();
+        assert!(matches!(persist_recovery_metadata(&a,&mut job,next.clone(),Some("repro")),Err(X::Defer(_))));
+        assert_eq!(a.db.jg(id).unwrap().t0,job.t0);
+        assert_eq!(a.db.jg(id).unwrap().d,data);
+        a.db.run("drop trigger fault",pa![]);
+        persist_recovery_metadata(&a,&mut job,next.clone(),Some("repro")).unwrap();
+        assert_eq!(job.st,"repro");
+        assert_eq!(job.d,next);
+        assert_eq!(a.db.jg(id).unwrap().d,next);
+    }
+
+    #[tokio::test]
+    async fn prepared_transient_failure_releases_lane_without_replaying_stage() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+        let data = json!({"h":"local","br":"candidate","base":"a".repeat(40),
+                          "repro":{"how":"fixture"},"ap":true});
+        let id = db.jnew("o/r", 1, "fix", "fixture", "", "fix", "", data.clone(), None, 0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let job = a.db.jg(id).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = stage(&a,&job,"fixer",|| {
+            calls.set(calls.get()+1);
+            std::future::ready(Err::<(),_>(X::Lim("fixture quota".into())))
+        }).await;
+        assert!(matches!(result,Err(X::Defer(reason)) if reason=="fixture quota"));
+        assert_eq!(calls.get(),1);
+        let observed = a.db.observe_retry(id).unwrap();
+        let mut retry = observed.job.clone();
+        let delay = deferred_delay(&mut retry,false,false,false);
+        a.db.defer_host_retry(&observed,&retry,now()+delay,"fixture quota").unwrap();
+        let saved = a.db.jg(id).unwrap();
+        assert_eq!(saved.st,"ready");
+        assert_eq!(saved.d["deferred_checkpoint"],"prep");
+        assert_eq!(saved.d["rp"],true);
+        for key in ["h","br","base","repro","ap"] {
+            assert_eq!(saved.d[key],data[key]);
+        }
     }
 
     #[test]
@@ -5149,7 +5234,8 @@ else:
         let _github_env = EnvVarGuard::set("APOLLO_OFFICE_GH", github.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_SUBMISSION_PHASE_MARKER", marker.as_os_str());
         let db = crate::db::Db::mem();
-        let id = db.jnew("o/r", 17, "review", "fixture PR", "", "submit", "", json!({"h":""}), Some(17), 0.0);
+        db.run("insert into hs(id,ssh,dk,raw,on_) values('fixture-gate','',0,1,1)", pa![]);
+        let id = db.jnew("o/r", 17, "review", "fixture PR", "", "submit", "", json!({"h":"fixture-gate"}), Some(17), 0.0);
         db.0.lock().unwrap().execute_batch(&format!(
             "create trigger ignore_gate_admission before update of st on jobs
              when old.id={id} and new.st='gate'
@@ -5194,6 +5280,7 @@ else:
         let _github_env = EnvVarGuard::set("APOLLO_OFFICE_GH", github.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_SUBMISSION_PHASE_MARKER", marker.as_os_str());
         let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,dk,raw,on_) values('fixture-submit','',0,1,1)", pa![]);
         let id = db.jnew(
             "o/r",
             17,
@@ -5202,7 +5289,7 @@ else:
             "",
             "gate",
             "",
-            json!({"h":"", "source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "old":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+            json!({"h":"fixture-submit", "source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "old":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
             Some(17),
             0.0,
         );
@@ -5229,7 +5316,7 @@ else:
         app.db.run("drop trigger ignore_submit_admission", pa![]);
         crate::net::down(&app, "gh");
         let resumed = submit(&app, &mut job).await;
-        assert!(resumed.is_err(), "incomplete source evidence must not publish");
+        assert!(matches!(resumed, Err(X::Drop(reason)) if reason.contains("source HEAD changed")), "mismatched source evidence must not publish");
         assert_eq!(job.st, "submit");
         assert_eq!(app.db.jg(id).unwrap().st, "submit");
         assert!(load_submit_publication(&app.db, &job).unwrap().is_none());
@@ -6427,6 +6514,83 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         assert!(red_commit(&a, &mut job, tc, &tests, "t").await.unwrap().is_none());
         assert_ne!(git(), base);
         std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_provider_budget_defers_red_and_green_without_resetting_checkpoint() {
+        for phase in ["red","green"] {
+            let (a,id,dd,repo) = staged_fixture();
+            let mut job = a.db.jg(id).unwrap();
+            let base = job.s("base");
+            if phase == "green" {
+                std::fs::write(repo.join("t/sum_test.sh"),RED_FAIL).unwrap();
+                assert!(red_fixture_commit(&a,&mut job,"bash t/run.sh",&["sum".into()],"cover sum").await.unwrap().is_none());
+                let red = head_sha(&repo);
+                persist_staged_handoff(&a.db,&mut job,&[("staged_red",json!({
+                    "stage":"committed","test_commit":red,"test_cmd":"bash t/run.sh",
+                    "tests":["sum"],"red_files":["t/sum_test.sh"],"title":"cover sum"
+                }))]).unwrap();
+            }
+            let head = head_sha(&repo);
+            a.db.run("update rp set bud=1 where full='o/r'",pa![]);
+            a.db.run("insert into cost(day,repo,sub,usd) values(?,'o/r',0,1.0)",pa![crate::db::day()]);
+            let ledger = a.db.try_all("select * from cost",pa![]).unwrap();
+            let mut feedback = String::new();
+            let result = staged_author(&a,&mut job,&mut feedback,"codex:").await;
+            assert!(matches!(result,Err(X::Defer(reason)) if reason.contains("daily budget")), "{phase}");
+            assert_eq!(head_sha(&repo),head);
+            assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
+            let observed = a.db.observe_retry(id).unwrap();
+            let mut retry = observed.job.clone();
+            let delay = deferred_delay(&mut retry,false,false,false);
+            a.db.defer_host_retry(&observed,&retry,now()+delay,"budget").unwrap();
+            let mut saved = a.db.jg(id).unwrap();
+            assert_eq!(saved.d["rp"],true);
+            assert_eq!(saved.d["deferred_checkpoint"],"prep");
+            assert!(restore_prepared_checkout(&a,&mut saved).await.unwrap());
+            assert_eq!(saved.st,"repro");
+            assert_eq!(head_sha(&repo),head);
+            assert_eq!(saved.s("base"),base);
+            if phase=="green" {
+                assert_eq!(saved.d["staged_red"]["test_commit"],head);
+            }
+            std::fs::remove_dir_all(dd).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pr_candidate_ci_slot_defers_and_recovers_exact_checkout() {
+        for kind in ["review","rebase"] {
+            let (a,_,dd,repo) = staged_fixture();
+            let base = head_sha(&repo);
+            let id = a.db.jnew("o/r",12,kind,"fixture","","fix","",json!({
+                "h":"local","br":"work","base":base,"old":base,"head":"o/r","mn":"main",
+                "f0":{"title":"review"},"f":{"title":"rebase"},"ap":true
+            }),Some(12),0.0);
+            let mut job = a.db.jg(id).unwrap();
+            assert!(try_slot(&a,"local",true));
+            let result = ci(&a,&mut job).await;
+            assert!(matches!(result,Err(X::Defer(reason)) if reason.contains("CI capacity")), "{kind}");
+            unslot(&a,"local");
+            let observed = a.db.observe_retry(id).unwrap();
+            let mut retry = observed.job.clone();
+            let delay = deferred_delay(&mut retry,false,false,false);
+            a.db.defer_host_retry(&observed,&retry,now()+delay,"CI capacity").unwrap();
+            let waiting = a.db.jg(id).unwrap();
+            assert_eq!(waiting.d["rs"],true);
+            assert_eq!(waiting.d["deferred_checkpoint"],"candidate");
+            assert_eq!(waiting.d["ap"],true);
+            a.db.resume_ci_state(&waiting).unwrap();
+            let expected = resume_pr_candidate(&a,&waiting).await.unwrap();
+            assert_eq!(expected.0,base);
+            std::fs::write(repo.join("add.sh"),"changed").unwrap();
+            assert!(matches!(resume_pr_candidate(&a,&waiting).await,Err(X::Defer(_))));
+            assert_eq!(std::fs::read_to_string(repo.join("add.sh")).unwrap(),"changed");
+            assert_eq!(head_sha(&repo),base);
+            std::fs::remove_dir_all(dd).unwrap();
+        }
     }
 
     #[cfg(unix)]

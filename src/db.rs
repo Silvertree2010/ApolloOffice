@@ -35,6 +35,13 @@ pub struct RetryObservation {
     updated_at: i64,
 }
 
+impl RetryObservation {
+    // Read-only compare-and-swap token for guarded recovery transitions.
+    pub(crate) fn version(&self) -> (&str, i64) {
+        (&self.raw_data, self.updated_at)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HunterFinding {
     Queued,
@@ -2899,7 +2906,9 @@ impl Db {
         let eligible = if resume {
             job.st == "ready"
                 && old.st == "ready"
-                && old.kind == "fix"
+                && (old.kind == "fix"
+                    || (matches!(old.kind.as_str(), "review" | "rebase")
+                        && old.d["pr_ci_checkpoint"].is_object()))
                 && old.d["rs"] == true
                 && !old.h().is_empty()
                 && !old.s("br").is_empty()
