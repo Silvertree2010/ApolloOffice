@@ -885,7 +885,9 @@ fn persist_recovery_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&st
         let old = &observed.job;
         if old.d != j.d || !next.is_object()
             || !matches!(old.st.as_str(), "ready" | "repro" | "fix" | "ci" | "review" | "gate" | "hunt")
-            || (phase.is_some() && !(phase == Some("repro") && old.st == "ready" && j.kind == "fix"))
+            || (phase.is_some()
+                && !(phase == Some("repro") && old.st == "ready" && j.kind == "fix")
+                && !(phase == Some("fix") && matches!(old.st.as_str(), "ready" | "fix") && j.kind == "rebase"))
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -4549,10 +4551,122 @@ fn rebase_target<'a>(j: &Job, actual_ref: &str, actual_sha: &'a str) -> R<&'a st
     Ok(actual_sha)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RebaseLocalState {
+    NotStarted,
+    Conflicted,
+    Complete,
+}
+
+fn rebase_intent_target(j: &Job) -> R<String> {
+    let intent = &j.d["rebase_intent"];
+    let target = intent["target"].as_str().unwrap_or("");
+    let source = j.s("old");
+    if j.kind != "rebase" || !j.pr.is_some_and(|number| number > 0)
+        || intent["job"] != j.id || intent["repo"] != j.repo
+        || intent["number"] != json!(j.pr) || intent["t0"] != j.t0
+        || intent["host"] != j.h() || j.h().is_empty()
+        || intent["branch"] != j.s("br") || j.s("br").is_empty()
+        || intent["head_repo"] != j.s("head") || j.s("head").is_empty()
+        || intent["base_ref"] != j.s("mn") || j.s("mn").is_empty()
+        || intent["source"] != source || !crate::db::valid_git_sha(&source)
+        || !crate::db::valid_git_sha(target)
+        || (j.s("base") != source && j.s("base") != target)
+        || !intent["resolution_started"].is_boolean()
+    {
+        return Err(X::Defer("Rebase intent identity invalid; checkout preserved".into()));
+    }
+    check_review_checkout(j, &source)?;
+    rebase_target(j, &j.s("mn"), target)?;
+    Ok(target.to_string())
+}
+
+// Reconciliation must observe, not retry an uncertain mutating command.
+async fn rebase_read(a: &Ax, j: &Job, command: &str) -> R<String> {
+    kill(a, j)?;
+    let result = x(a, j, command, 60).await;
+    if result.c != 0 {
+        return Err(X::Defer(format!("Rebase observation unavailable; checkout preserved: {}", oe(&result, command, &j.h()))));
+    }
+    Ok(result.o.trim().to_string())
+}
+
+async fn observe_local_rebase(a: &Ax, j: &Job, target: &str) -> R<RebaseLocalState> {
+    let source = j.s("old");
+    let reference = format!("refs/heads/{}", j.s("br"));
+    let branch = rebase_read(a, j, &format!("git rev-parse --verify {}", q(&reference))).await?;
+    if !crate::db::valid_git_sha(&branch) {
+        return Err(X::Defer("Rebase branch identity unavailable".into()));
+    }
+    let metadata = rebase_read(a, j, "if test -d .git/rebase-merge && test -d .git/rebase-apply; then exit 2; elif test -d .git/rebase-merge; then cat .git/rebase-merge/head-name .git/rebase-merge/orig-head .git/rebase-merge/onto; elif test -d .git/rebase-apply; then cat .git/rebase-apply/head-name .git/rebase-apply/orig-head .git/rebase-apply/onto; else printf 'none\\n'; fi").await?;
+    if metadata != "none" {
+        if metadata.lines().collect::<Vec<_>>() != [reference.as_str(), source.as_str(), target]
+            || branch != source
+        {
+            return Err(X::Defer("Active rebase does not match the recorded intent; checkout preserved".into()));
+        }
+        let conflicts = rebase_read(a, j, "git diff --name-only --diff-filter=U").await?;
+        if conflicts.is_empty() {
+            return Err(X::Defer("Active rebase has no unresolved paths; reconcile before continuing".into()));
+        }
+        return Ok(RebaseLocalState::Conflicted);
+    }
+    let head = rebase_read(a, j, "git rev-parse HEAD").await?;
+    let checked_branch = rebase_read(a, j, "git symbolic-ref --short HEAD").await?;
+    let status = rebase_read(a, j, "git status --porcelain").await?;
+    if head != branch || checked_branch != j.s("br") || !status.is_empty() {
+        return Err(X::Defer("Rebase checkout is not the expected clean branch; checkout preserved".into()));
+    }
+    kill(a, j)?;
+    let ancestor = x(a, j, &format!("git merge-base --is-ancestor {} {}", q(target), q(&head)), 60).await;
+    if ancestor.c != 0 && ancestor.c != 1 {
+        return Err(X::Defer("Rebase ancestry observation unavailable".into()));
+    }
+    if head == source {
+        return if ancestor.c == 0 {
+            Ok(RebaseLocalState::Complete)
+        } else if j.d["rebase_intent"]["resolution_started"] == true {
+            Err(X::Defer("Conflict resolution outcome uncertain; checkout preserved".into()))
+        } else {
+            Ok(RebaseLocalState::NotStarted)
+        };
+    }
+    // A changed branch is not enough: require the actual Git finish record
+    // linking the original tip to the exact candidate and intended target.
+    let log = rebase_read(a, j, &format!("git reflog show -2 --format='%H%n%gs' {}", q(&reference))).await?;
+    let rows: Vec<&str> = log.lines().collect();
+    let finish = format!("rebase (finish): {reference} onto {target}");
+    if ancestor.c != 0 || rows.len() != 4 || rows[0] != head || rows[1] != finish || rows[2] != source {
+        return Err(X::Defer("Changed rebase branch lacks exact finish evidence; checkout preserved".into()));
+    }
+    Ok(RebaseLocalState::Complete)
+}
+
+async fn start_rebase_intent(a: &Ax, j: &mut Job, target: &str) -> R<()> {
+    let mut next = j.d.clone();
+    next["rebase_intent"] = json!({
+        "job": j.id, "repo": j.repo, "number": j.pr, "t0": j.t0,
+        "host": j.h(), "branch": j.s("br"), "head_repo": j.s("head"),
+        "base_ref": j.s("mn"), "source": j.s("old"), "target": target,
+        "resolution_started": false
+    });
+    let mut proposed = j.clone();
+    proposed.d = next.clone();
+    rebase_intent_target(&proposed)?;
+    let state = observe_local_rebase(a, &proposed, target).await?;
+    // A first intent must not adopt a branch that has already changed.
+    if state == RebaseLocalState::Conflicted
+        || rebase_read(a, &proposed, "git rev-parse HEAD").await? != j.s("old")
+    {
+        return Err(X::Defer("Rebase source changed before intent; checkout preserved".into()));
+    }
+    persist_recovery_metadata(a, j, next, Some("fix"))
+}
+
 async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     kill(a, j)?;
     steward_rebase_work_authorized(&a.db, j)?;
-    a.db.jset(j.id, &[("st", json!("fix"))]);
+    let recovering = j.d.get("rebase_intent").is_some();
     a.st("fixer", "work", Some(j.id), "");
     let mn = j.s("mn");
     a.say(
@@ -4560,20 +4674,46 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
         &format!("rebasing {}#{} onto {mn}", j.repo, j.pr.unwrap_or(0)),
         Some(j.id),
     );
-    pull(
-        a,
-        j,
-        &format!("{}{}.git", gitb(), j.repo),
-        &mn,
-        &format!("refs/remotes/origin/{mn}"),
-    )
-    .await?;
-    let fetched_base = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
-    let target = rebase_target(j, &mn, &fetched_base)?;
-    kill(a, j)?;
-    steward_rebase_work_authorized(&a.db, j)?;
-    let r = x(a, j, &format!("git rebase -q {}", q(target)), 600).await;
-    if r.c != 0 {
+    let target = if recovering {
+        let target = rebase_intent_target(j)?;
+        persist_recovery_metadata(a, j, j.d.clone(), Some("fix"))?;
+        target
+    } else {
+        pull(
+            a,
+            j,
+            &format!("{}{}.git", gitb(), j.repo),
+            &mn,
+            &format!("refs/remotes/origin/{mn}"),
+        ).await?;
+        let fetched = rebase_read(a, j, &format!("git rev-parse origin/{}", q(&mn))).await?;
+        let target = rebase_target(j, &mn, &fetched)?.to_string();
+        start_rebase_intent(a, j, &target).await?;
+        target
+    };
+    if rebase_read(a, j, &format!("git rev-parse origin/{}", q(&mn))).await? != target {
+        return Err(X::Defer("Recorded rebase target changed; checkout preserved".into()));
+    }
+    let mut state = observe_local_rebase(a, j, &target).await?;
+    if state == RebaseLocalState::NotStarted {
+        kill(a, j)?;
+        steward_rebase_work_authorized(&a.db, j)?;
+        // The outcome is established by Git state even when the transport
+        // does not return a definitive receipt.
+        let result = x(a, j, &format!("git rebase -q {}", q(&target)), 600).await;
+        state = observe_local_rebase(a, j, &target).await?;
+        if state == RebaseLocalState::NotStarted {
+            return Err(X::Defer(format!("Rebase not completed: {}", oe(&result, "git rebase", &j.h()))));
+        }
+    }
+    let mut resolution = j.s("fx");
+    if state == RebaseLocalState::Conflicted {
+        if j.d["rebase_intent"]["resolution_started"] == true {
+            return Err(X::Defer("Previous conflict resolution outcome uncertain; checkout preserved without redispatch".into()));
+        }
+        let mut next = j.d.clone();
+        next["rebase_intent"]["resolution_started"] = json!(true);
+        persist_recovery_metadata(a, j, next, None)?;
         let fs = x(a, j, "git diff --name-only --diff-filter=U", 60)
             .await
             .o
@@ -4613,12 +4753,14 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
             x(a, j, "git rebase --abort", 60).await;
             return drop("rebase left unfinished");
         }
-        j.d["fx"] = json!(js["title"].as_str().unwrap_or("resolved conflicts"));
+        resolution = js["title"].as_str().unwrap_or("resolved conflicts").to_string();
+    } else if recovering && j.d["rebase_intent"]["resolution_started"] == true && resolution.is_empty() {
+        resolution = "recovered conflict resolution; independent review required".into();
     }
     if x(
         a,
         j,
-        &format!("git merge-base --is-ancestor {} HEAD", q(target)),
+        &format!("git merge-base --is-ancestor {} HEAD", q(&target)),
         60,
     )
     .await
@@ -4639,10 +4781,15 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     }
     kill(a, j)?;
     steward_rebase_work_authorized(&a.db, j)?;
-    j.d["base"] = json!(target);
-    let fx = j.s("fx");
-    j.d["f"] = json!({"title": if fx.is_empty() { format!("Rebase onto {mn}") } else { format!("Rebase onto {mn}: {fx}") }, "tests": [], "test_cmd": j.s("test_cmd"), "cause": "", "fix": ""});
-    a.db.jd(j);
+    if observe_local_rebase(a, j, &target).await? != RebaseLocalState::Complete {
+        return Err(X::Defer("Rebase completion not confirmed; checkout preserved".into()));
+    }
+    let mut next = j.d.clone();
+    next["base"] = json!(target);
+    next["fx"] = json!(resolution);
+    next["rebase_recovered_review"] = json!(recovering);
+    next["f"] = json!({"title": if resolution.is_empty() { format!("Rebase onto {mn}") } else { format!("Rebase onto {mn}: {resolution}") }, "tests": [], "test_cmd": j.s("test_cmd"), "cause": "", "fix": ""});
+    persist_recovery_metadata(a, j, next, None)?;
     prepare_pr_ci_checkpoint(a, j).await?;
     finish_rebase_validation(a, j).await
 }
@@ -4667,7 +4814,8 @@ async fn finish_rebase_validation(a: &Ax, j: &mut Job) -> R<()> {
     if !c.is_empty() {
         return drop(rbw(j, &c));
     }
-    if !fx.is_empty() {
+    if !fx.is_empty() || j.d["rebase_recovered_review"] == true {
+        let note = if fx.is_empty() { "recovered rebase; verify the exact candidate" } else { &fx };
         let df = ok(a, j, &format!("git range-diff {o}~$(git rev-list --count {b}..HEAD)..{o} {b}..HEAD | head -c 40000", o = j.s("old"), b = j.s("base")), 120).await.unwrap_or_default();
         let fd = ok(
             a,
@@ -4679,7 +4827,7 @@ async fn finish_rebase_validation(a: &Ax, j: &mut Job) -> R<()> {
         .unwrap_or_default();
         let md = a.md("reviewer");
         use_(a, j, &md);
-        let mut o = Ask::new("reviewer", md, P("rebrev"), format!("PR #{} {}\nResolution note: {fx}\n\ngit range-diff (old PR commits vs rebased commits):\n{df}\n\nFinal diff {mn}..HEAD:\n{fd}", j.pr.unwrap_or(0), wrap("title", &j.title)));
+        let mut o = Ask::new("reviewer", md, P("rebrev"), format!("PR #{} {}\nResolution note: {note}\n\ngit range-diff (old PR commits vs rebased commits):\n{df}\n\nFinal diff {mn}..HEAD:\n{fd}", j.pr.unwrap_or(0), wrap("title", &j.title)));
         o.job = Some(j.id);
         o.ef = Some("medium");
         let (_, js) = ask(a, o).await?;
@@ -6718,6 +6866,15 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 j.d["pbase"] = json!(j.s("base"));
                 a.db.jd(&j);
             }
+        } else if j.kind == "rebase" && j.d.get("rebase_intent").is_some() {
+            // Do not run prep, setup or checkout cleanup over an unresolved
+            // rebase intent. Reconcile its exact local Git state first.
+            job_network_probe(a, &j).await?;
+            reb(a, &mut j).await?;
+            gate(a, &mut j).await?;
+            mkbody(a, &mut j).await?;
+            j.d["pbase"] = json!(j.s("base"));
+            a.db.jd(&j);
         } else {
             let mut jj = j.clone();
             stage(a, &j, "repro", || {
