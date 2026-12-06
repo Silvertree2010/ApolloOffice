@@ -410,7 +410,10 @@ async fn full_run(pv: bool) {
     let interrupted_intent = if !pv {
         while !fk.join("push-receipt-fault").is_file() {
             assert!(server.0.try_wait().unwrap().is_none());
-            assert!(t0.elapsed() < submission_timeout, "push was never dispatched");
+            assert!(
+                t0.elapsed() < submission_timeout,
+                "push was never dispatched"
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let (state, before) = read_job();
@@ -560,14 +563,21 @@ async fn full_run(pv: bool) {
         assert_eq!(state, "done");
         assert_eq!(finished["ap"], true);
         let original = interrupted_intent.as_ref().unwrap();
-        assert_eq!(finished["published_sha"], original["publication"]["head_sha"]);
+        assert_eq!(
+            finished["published_sha"],
+            original["publication"]["head_sha"]
+        );
         let db = rusqlite::Connection::open_with_flags(
             data.join("office.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
         let jobs: i64 = db
-            .query_row("select count(*) from jobs where repo='o/r' and kind='fix' and num=1", [], |row| row.get(0))
+            .query_row(
+                "select count(*) from jobs where repo='o/r' and kind='fix' and num=1",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(jobs, 1, "restart must not queue a duplicate fix");
     }
