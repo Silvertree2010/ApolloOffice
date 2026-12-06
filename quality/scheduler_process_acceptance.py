@@ -271,6 +271,115 @@ def lane_deferral_scenario(source_binary):
         print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; trees preserved", flush=True)
 
 
+def publication_recovery_scenario(source_binary):
+    """Recover a known publication after network failure without a new write."""
+    with acceptance_directory(prefix="apollo-publication-recovery-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        home = root / "home"
+        home.mkdir()
+        gh = root / "gh"
+        gh.write_text("#!/bin/sh\n"
+                      'root=$(dirname "$0")\n'
+                      'case "$1 $2" in\n'
+                      " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
+                      " 'api rate_limit') echo 5000;;\n"
+                      " 'api repos/fixture/recovery/pulls/12')\n"
+                      '   printf "%s\\n" "$(cat "$root/stage")" >> "$root/reads";\n'
+                      '   [ "$(cat "$root/stage")" = healthy ] || exit 99;\n'
+                      '   cat "$root/remote.json";;\n'
+                      ' *) printf "%s\\n" "$*" >> "$root/unexpected"; exit 99;;\n'
+                      "esac\n")
+        gh.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_GH": str(gh), "APOLLO_OFFICE_CLAUDE": "/bin/false",
+               "APOLLO_OFFICE_CODEX": "/bin/false", "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        (root / "stage").write_text("offline")
+        repo = "fixture/recovery"
+        sha = "a" * 40
+        publication = {"job": 1, "test_cmd": "true", "tests": ["regression"],
+                       "branch": "candidate", "head": repo, "head_sha": sha,
+                       "base_branch": "main"}
+        checkpoint = {"repo": repo, "title": "Fixture", "publication": publication,
+                      "auto_merge": False, "number": 12}
+        receipt = json.dumps(checkpoint, sort_keys=True, separators=(",", ":"))
+        remote = {"number": 12, "state": "open", "html_url": f"https://github.com/{repo}/pull/12",
+                  "base": {"repo": {"full_name": repo}, "ref": "main"},
+                  "head": {"repo": {"full_name": repo}, "ref": "candidate", "sha": sha}}
+        (root / "remote.json").write_text(json.dumps(remote))
+        at = int(time.time() * 1000)
+        data = {"ap": True, "h": "local", "br": "candidate", "ci_infra_attempts": 2}
+        with closing(db_connection(root)) as db, db:
+            roles = ("scout", "guard", "vet", "watcher", "hunter", "ci", "reviewer", "steward")
+            db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps({"resource_profile": "manual", "hunters": 0}),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into hs(id,ssh,ln,ci,dk,on_) values('local','',1,1,0,1) "
+                       "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
+            db.execute("insert into rp(full,on_,ci,hunt,maxo,maxd,bud,merge) values(?,1,'true',0,0,0,0,0)",
+                       (repo,))
+            db.execute("insert into jobs(id,repo,num,kind,st,d,t0,t1) "
+                       "values(1,?,1,'fix','submit',?,?,?)",
+                       (repo, json.dumps(data), at, at))
+            db.execute("insert into kv(k,v) values('submit_publication:1',?)", (receipt,))
+            db.execute("insert into job_schedule(job,retry_after) values(1,0)")
+            db.execute("create table finish_audit(job integer not null)")
+            db.execute("create trigger audit_finish after update on jobs "
+                       "when new.st='done' and old.st<>'done' "
+                       "begin insert into finish_audit values(new.id); end")
+
+        def state():
+            with closing(db_connection(root)) as db:
+                row = db.execute("select j.st,j.d,j.pr,j.why,s.retry_after,s.retry_reason,s.admitted_at "
+                                 "from jobs j join job_schedule s on s.job=j.id where j.id=1").fetchone()
+                return (row, db.execute("select v from kv where k='submit_publication:1'").fetchone(),
+                        db.execute("select repo,num,st,d from prs order by num").fetchall(),
+                        db.execute("select repo,number,job,charged from ci_pr_budget").fetchall(),
+                        db.execute("select job from finish_audit").fetchall())
+
+        def deferred():
+            row = state()[0]
+            return row[4] > row[6] > 0 and "published PR verification unavailable" in row[5]
+
+        with running(binary, root, env) as process:
+            wait_for(root, process, deferred, "offline publication reconciliation")
+        waiting = state()
+        assert waiting[0][0] == "submit" and waiting[0][2] is None
+        assert waiting[1:] == ((receipt,), [], [], [])
+        saved = json.loads(waiting[0][1])
+        assert saved["ap"] is True and saved["ci_infra_attempts"] == 2
+        assert saved["deferred_checkpoint"] == "submit"
+        assert (root / "reads").read_text().splitlines() == ["offline"]
+
+        # Restore availability and expire only the fixture retry deadline.
+        (root / "stage").write_text("healthy")
+        with closing(db_connection(root)) as db, db:
+            db.execute("update job_schedule set retry_after=0 where job=1")
+
+        with running(binary, root, env) as process:
+            wait_for(root, process, lambda: state()[0][0] == "done", "healthy publication reconciliation")
+        done = state()
+        assert done[0][2:5] == (12, remote["html_url"], 0), done
+        assert done[0][5] == "" and done[0][6] > waiting[0][6]
+        assert json.loads(done[0][1])["published_sha"] == sha
+        assert json.loads(done[0][1])["ap"] is True
+        assert done[1] == (receipt,)
+        assert len(done[2]) == 1 and done[2][0][:3] == (repo, 12, "open"), done
+        assert json.loads(done[2][0][3])["head_sha"] == sha
+        assert done[3:] == ([(repo, 12, 1, 2)], [(1,)])
+        assert (root / "reads").read_text().splitlines() == ["offline", "healthy"]
+        # The fake CLI never permits remote writes. Detect attempts as well.
+        unexpected = (root / "unexpected").read_text().splitlines() if (root / "unexpected").exists() else []
+        assert not any(line.startswith(("pr create", "pr merge", "api -X", "api --method"))
+                       or " -X " in line or " --method " in line for line in unexpected), unexpected
+        print("F05 publication daemon: offline defer, SIGKILL, healthy read-only reconciliation, one completion and retained CI debt", flush=True)
+
+
 def startup_recovery_scenario(source_binary):
     """Test the startup transaction before the daemon can dispatch any work."""
     with acceptance_directory(prefix="apollo-startup-recovery-") as directory:
@@ -693,6 +802,7 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     scenario(binary)
     lane_deferral_scenario(binary)
+    publication_recovery_scenario(binary)
     startup_recovery_scenario(binary)
     profile_scenario(binary)
     quota_policy_scenario(binary)
