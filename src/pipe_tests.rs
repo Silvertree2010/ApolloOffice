@@ -5808,12 +5808,12 @@ print('{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}')
         let _quality_env = EnvVarGuard::set("APOLLO_OFFICE_QUALITY_CHECKS", std::ffi::OsStr::new("0"));
         let _opencode_env = EnvVarGuard::set("APOLLO_OFFICE_OPENCODE_AUTHORS", std::ffi::OsStr::new(""));
 
-        for role in ["repro", "fixer", "reviewer", "diagnosis"] {
+        for role in ["repro", "fixer-paused", "fixer-incomplete", "reviewer", "diagnosis"] {
             let (app, id, data_dir, _) = staged_fixture();
             let cleanup = TempDirGuard::new(data_dir.clone());
             app.db.ks("set", &json!({
-                "staged_tdd":false,"free_first":true,"quality_checks":false,
-                "tokday":0,"budday":0
+                "staged_tdd":false,"free_first":role!="fixer-incomplete","quality_checks":false,
+                "tokday":0,"budday":0,"md":{"fixer":"codex:","big":"codex:"}
             }));
             let approvals = data_dir.join("absent-approvals.json");
             let _approvals_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_APPROVALS", approvals.as_os_str());
@@ -5835,37 +5835,50 @@ print('{"type":"turn.completed","usage":{}}', flush=True)
             let _claude_env = EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", claude.as_os_str());
             let phase = if matches!(role, "reviewer" | "diagnosis") { "ci" } else { "repro" };
             app.db.jset(id, &[("st", json!(phase))]);
+            if role == "fixer-paused" {
+                app.db.ks("man", &json!(true));
+                app.lv.lock().unwrap().o.man = true;
+            }
             let mut job = app.db.jg(id).unwrap();
             let mut report = json!({"title":"fixture review"});
             let result = match role {
                 "repro" => repro(&app, &mut job).await,
-                "fixer" => fix(&app, &mut job, String::new(), 0).await.map(|_| ()),
+                "fixer-paused" | "fixer-incomplete" => fix(&app, &mut job, String::new(), 0).await.map(|_| ()),
                 "reviewer" => review(&app, &mut job, &mut report).await.map(|_| ()),
                 "diagnosis" => diagnosis(&app, &mut job, &mut report).await.map(|_| ()),
                 _ => unreachable!(),
             };
+            let paused = role == "fixer-paused";
+            let expected_reason = if paused { "office manually paused" } else { "provider usage is incomplete" };
             assert!(
-                matches!(&result, Err(X::Defer(reason)) if reason.contains("provider usage is incomplete")),
+                matches!(&result, Err(X::Defer(reason)) if reason.contains(expected_reason)),
                 "{role}: {result:?}"
             );
-            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "codex-fixture\n", "{role}");
-            assert_eq!(app.db.try_n("select count(*) from cost where state='uncertain' and usage_complete=0", pa![]).unwrap(), 1);
-            assert_eq!(app.db.try_n("select count(*) from cost", pa![]).unwrap(), 1);
+            if paused {
+                assert!(!marker.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(&marker).unwrap(), "codex-fixture\n", "{role}");
+            }
+            let expected_cost = if paused { 0 } else { 1 };
+            assert_eq!(app.db.try_n("select count(*) from cost where state='uncertain' and usage_complete=0", pa![]).unwrap(), expected_cost);
+            assert_eq!(app.db.try_n("select count(*) from cost", pa![]).unwrap(), expected_cost);
             assert_eq!(app.db.try_n("select count(*) from tok", pa![]).unwrap(), 0);
-            let expected_routes = if matches!(role, "repro" | "fixer") { 3 } else { 1 };
+            let expected_routes = match role { "repro" => 3, "fixer-incomplete" => 0, _ => 1 };
             assert_eq!(app.db.try_n("select count(*) from kv where k glob 'routing:*'", pa![]).unwrap(), expected_routes);
-            if role == "fixer" {
+            if role.starts_with("fixer-") {
                 let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
-                assert_eq!(attempts.len(), 3);
-                assert_eq!(attempts[2].model, "codex:");
-                assert_eq!(attempts[2].outcome, "interrupted");
-                assert!(attempts[2].finished.is_some());
+                assert_eq!(attempts.len(), 1);
+                if !paused {
+                    assert_eq!(attempts[0].model, "codex:");
+                }
+                assert_eq!(attempts[0].outcome, "interrupted");
+                assert!(attempts[0].finished.is_some());
             }
             let persisted = app.db.jg(id).unwrap();
             assert_ne!(persisted.st, "drop", "{role}");
             assert!(persisted.d["last_review"].is_null());
             assert!(persisted.d["last_diagnosis"].is_null());
-            drop(app);
+            std::mem::drop(app);
             cleanup.cleanup().unwrap();
         }
     }
