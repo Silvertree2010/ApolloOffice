@@ -2428,6 +2428,35 @@ mod t {
         assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and retry_after>0",pa![id]).unwrap(),0);
     }
 
+    #[tokio::test]
+    async fn prepared_transient_failure_releases_lane_without_replaying_stage() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+        let data = json!({"h":"local","br":"candidate","base":"a".repeat(40),
+                          "repro":{"how":"fixture"},"ap":true});
+        let id = db.jnew("o/r", 1, "fix", "fixture", "", "fix", "", data.clone(), None, 0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let job = a.db.jg(id).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = stage(&a,&job,"fixer",|| {
+            calls.set(calls.get()+1);
+            std::future::ready(Err::<(),_>(X::Lim("fixture quota".into())))
+        }).await;
+        assert!(matches!(result,Err(X::Defer(reason)) if reason=="fixture quota"));
+        assert_eq!(calls.get(),1);
+        let observed = a.db.observe_retry(id).unwrap();
+        let mut retry = observed.job.clone();
+        let delay = deferred_delay(&mut retry,false,false,false);
+        a.db.defer_host_retry(&observed,&retry,now()+delay,"fixture quota").unwrap();
+        let saved = a.db.jg(id).unwrap();
+        assert_eq!(saved.st,"ready");
+        assert_eq!(saved.d["deferred_checkpoint"],"prep");
+        assert_eq!(saved.d["rp"],true);
+        for key in ["h","br","base","repro","ap"] {
+            assert_eq!(saved.d[key],data[key]);
+        }
+    }
+
     #[test]
     fn host_failure_preserves_restartable_checkpoint_and_retry_identity() {
         for (state, initial_submit, was_prep, verified, checkpoint) in [
@@ -6427,6 +6456,83 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         assert!(red_commit(&a, &mut job, tc, &tests, "t").await.unwrap().is_none());
         assert_ne!(git(), base);
         std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_provider_budget_defers_red_and_green_without_resetting_checkpoint() {
+        for phase in ["red","green"] {
+            let (a,id,dd,repo) = staged_fixture();
+            let mut job = a.db.jg(id).unwrap();
+            let base = job.s("base");
+            if phase == "green" {
+                std::fs::write(repo.join("t/sum_test.sh"),RED_FAIL).unwrap();
+                assert!(red_fixture_commit(&a,&mut job,"bash t/run.sh",&["sum".into()],"cover sum").await.unwrap().is_none());
+                let red = head_sha(&repo);
+                persist_staged_handoff(&a.db,&mut job,&[("staged_red",json!({
+                    "stage":"committed","test_commit":red,"test_cmd":"bash t/run.sh",
+                    "tests":["sum"],"red_files":["t/sum_test.sh"],"title":"cover sum"
+                }))]).unwrap();
+            }
+            let head = head_sha(&repo);
+            a.db.run("update rp set bud=1 where full='o/r'",pa![]);
+            a.db.run("insert into cost(day,repo,sub,usd) values(?,'o/r',0,1.0)",pa![crate::db::day()]);
+            let ledger = a.db.try_all("select * from cost",pa![]).unwrap();
+            let mut feedback = String::new();
+            let result = staged_author(&a,&mut job,&mut feedback,"codex:").await;
+            assert!(matches!(result,Err(X::Defer(reason)) if reason.contains("daily budget")), "{phase}");
+            assert_eq!(head_sha(&repo),head);
+            assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
+            let observed = a.db.observe_retry(id).unwrap();
+            let mut retry = observed.job.clone();
+            let delay = deferred_delay(&mut retry,false,false,false);
+            a.db.defer_host_retry(&observed,&retry,now()+delay,"budget").unwrap();
+            let mut saved = a.db.jg(id).unwrap();
+            assert_eq!(saved.d["rp"],true);
+            assert_eq!(saved.d["deferred_checkpoint"],"prep");
+            assert!(restore_prepared_checkout(&a,&mut saved).await.unwrap());
+            assert_eq!(saved.st,"repro");
+            assert_eq!(head_sha(&repo),head);
+            assert_eq!(saved.s("base"),base);
+            if phase=="green" {
+                assert_eq!(saved.d["staged_red"]["test_commit"],head);
+            }
+            std::fs::remove_dir_all(dd).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pr_candidate_ci_slot_defers_and_recovers_exact_checkout() {
+        for kind in ["review","rebase"] {
+            let (a,_,dd,repo) = staged_fixture();
+            let base = head_sha(&repo);
+            let id = a.db.jnew("o/r",12,kind,"fixture","","fix","",json!({
+                "h":"local","br":"work","base":base,"old":base,"head":"o/r","mn":"main",
+                "f0":{"title":"review"},"f":{"title":"rebase"},"ap":true
+            }),Some(12),0.0);
+            let mut job = a.db.jg(id).unwrap();
+            assert!(try_slot(&a,"local",true));
+            let result = ci(&a,&mut job).await;
+            assert!(matches!(result,Err(X::Defer(reason)) if reason.contains("CI capacity")), "{kind}");
+            unslot(&a,"local");
+            let observed = a.db.observe_retry(id).unwrap();
+            let mut retry = observed.job.clone();
+            let delay = deferred_delay(&mut retry,false,false,false);
+            a.db.defer_host_retry(&observed,&retry,now()+delay,"CI capacity").unwrap();
+            let waiting = a.db.jg(id).unwrap();
+            assert_eq!(waiting.d["rs"],true);
+            assert_eq!(waiting.d["deferred_checkpoint"],"candidate");
+            assert_eq!(waiting.d["ap"],true);
+            a.db.resume_ci_state(&waiting).unwrap();
+            let expected = resume_pr_candidate(&a,&waiting).await.unwrap();
+            assert_eq!(expected.0,base);
+            std::fs::write(repo.join("add.sh"),"changed").unwrap();
+            assert!(matches!(resume_pr_candidate(&a,&waiting).await,Err(X::Defer(_))));
+            assert_eq!(std::fs::read_to_string(repo.join("add.sh")).unwrap(),"changed");
+            assert_eq!(head_sha(&repo),base);
+            std::fs::remove_dir_all(dd).unwrap();
+        }
     }
 
     #[cfg(unix)]
