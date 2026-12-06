@@ -44,12 +44,16 @@ def record_exit():
 
 
 R = os.environ.get("FAKE_GH_REPO", "o/r")
+FORK = os.environ.get("FAKE_GH_FORK") == "1"
+FORK_REPO = "tester/" + R.split("/", 1)[1]
+REMOTES = os.path.join(os.path.dirname(D), "remotes")
 
 
 def rest_pr(pr):
     # Resolve the actual pushed SHA from the isolated bare Git fixture.
     branch = pr["head"]
-    remote = os.path.join(os.path.dirname(D), "remotes", R + ".git")
+    head_repo = pr.get("head_repo", R)
+    remote = os.path.join(REMOTES, head_repo + ".git")
     sha = subprocess.check_output(
         ["git", "--git-dir", remote, "rev-parse", "refs/heads/" + branch],
         text=True,
@@ -61,7 +65,7 @@ def rest_pr(pr):
         "html_url": pr["url"],
         "title": pr["title"],
         "body": pr["body"],
-        "head": {"repo": {"full_name": R}, "ref": branch, "sha": sha},
+        "head": {"repo": {"full_name": head_repo}, "ref": branch, "sha": sha},
         "base": {"repo": {"full_name": R}, "ref": pr["base"]},
     }
 
@@ -69,6 +73,17 @@ if a[:2] == ["auth", "token"]:
     print("fake-token")
     sys.exit(0)
 if a[0] == "api":
+    if a == ["api", "-X", "POST", f"repos/{R}/forks", "-F", "default_branch_only=true"]:
+        if not FORK or os.path.exists(os.path.join(REMOTES, FORK_REPO + ".git")):
+            sys.stderr.write("unexpected or repeated fork creation")
+            sys.exit(1)
+        destination = os.path.join(REMOTES, FORK_REPO + ".git")
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        subprocess.check_call(["git", "clone", "-q", "--bare",
+                               os.path.join(REMOTES, R + ".git"), destination])
+        sv("fork-receipt-fault.json", {"target": FORK_REPO})
+        sys.stderr.write("injected connection loss after fork creation")
+        sys.exit(1)
     p = [x for x in a[1:] if not x.startswith("-") and x not in ("Accept: application/vnd.github+json", "default_branch_only=true", ".rate.remaining", ".login", "{s: .sha}")]
     p = p[0] if p else ""
     if p == "user":
@@ -80,7 +95,14 @@ if a[0] == "api":
         print(5000)
         sys.exit(0)
     if p == f"repos/{R}":
-        out({"id": 2, "full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "disabled": False, "permissions": {"push": True}})
+        out({"id": 2, "full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "disabled": False, "permissions": {"push": not FORK}})
+    if p == f"repos/{FORK_REPO}" and FORK:
+        if not os.path.isdir(os.path.join(REMOTES, FORK_REPO + ".git")):
+            sys.stderr.write("gh: Not Found (HTTP 404)")
+            sys.exit(1)
+        out({"id": 3, "full_name": FORK_REPO, "fork": True,
+             "owner": {"id": 1}, "parent": {"id": 2, "full_name": R},
+             "permissions": {"push": True}, "archived": False, "disabled": False})
     if p.startswith(f"repos/{R}/issues?"):
         out([{**i, "state": "open", "html_url": i["url"], "user": i.get("author"),
               "created_at": i.get("createdAt", i["updatedAt"]), "updated_at": i["updatedAt"]}
@@ -157,7 +179,13 @@ if a[:2] == ["pr", "create"]:
     body = sys.stdin.buffer.read().decode("utf-8")
     ps = ld("prs.json", [])
     n = 100 + len(ps)
-    ps.append({"number": n, "url": f"https://github.com/{R}/pull/{n}", "head": opt("--head"), "base": opt("--base"), "title": opt("--title"), "body": body, "headRepositoryOwner": {"login": "tester"}})
+    head = opt("--head")
+    if FORK:
+        if not head.startswith("tester:"):
+            sys.stderr.write("expected fork-qualified PR head")
+            sys.exit(1)
+        head = head.split(":", 1)[1]
+    ps.append({"number": n, "url": f"https://github.com/{R}/pull/{n}", "head": head, "head_repo": FORK_REPO if FORK else R, "base": opt("--base"), "title": opt("--title"), "body": body, "headRepositoryOwner": {"login": "tester"}})
     sv("prs.json", ps)
     marker = os.path.join(D, "creation-receipt-fault.json")
     if os.environ.get("FAKE_GH_FAIL_CREATION_RECEIPT") == "1" and not os.path.exists(marker):
