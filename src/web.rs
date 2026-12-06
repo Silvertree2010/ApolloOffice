@@ -3336,6 +3336,24 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             Err(error) => er(StatusCode::CONFLICT, &error),
         },
         ("GET", "/api/cost") => js(costs(a)),
+        ("GET", "/api/provider-reconciliation") => {
+            let raw = qv("after");
+            let after = if raw.is_empty() {
+                None
+            } else {
+                match raw.parse::<i64>() {
+                    Ok(id) => Some(id),
+                    Err(_) => return er(StatusCode::BAD_REQUEST, "invalid receipt cursor"),
+                }
+            };
+            match a.db.unresolved_provider_usage_page(after) {
+                Ok(page) => js(page),
+                Err(_) => er(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "provider receipt inventory unavailable",
+                ),
+            }
+        }
         ("GET", "/api/health") => js(health(a, qv("f") == "1").await),
         ("GET", "/api/export") => js(export(a)),
         ("POST", "/api/import") => match import(a, &b) {
@@ -5287,6 +5305,91 @@ mod t {
         drop(reader);
         drop(writer);
         cleanup.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_reconciliation_inventory_is_authenticated_bounded_and_read_only() {
+        let db = crate::db::Db::mem();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into cost(id,state,usage_complete) values
+                (-1,'settled',0),(0,'settled',1),(101,'uncertain',0);
+             with recursive n(i) as (select 1 union all select i+1 from n where i<100)
+             insert into cost(id,state,usage_complete) select i,'reserved',0 from n;
+             update cost set repo=printf('%0600d',1) where id=-1;",
+            )
+            .unwrap();
+        db.run(
+            "insert into ses(id,exp) values('fixture',?)",
+            pa![now() + 60_000],
+        );
+        let before = db.try_all("select * from cost order by id", pa![]).unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let request = |path: &str, authenticated: bool| {
+            let mut builder = Request::builder().uri(path).header("host", "localhost:1");
+            if authenticated {
+                builder = builder.header("cookie", "ao=fixture");
+            }
+            h(State(a.clone()), builder.body(Body::empty()).unwrap())
+        };
+        let path = "/api/provider-reconciliation";
+        assert_eq!(
+            request(path, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = request(path, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 262_144).await.unwrap();
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["read_only"], true);
+        assert_eq!(page["scope"], "wipe_blocking_receipts");
+        assert_eq!(page["rows"].as_array().unwrap().len(), 100);
+        assert_eq!(page["rows"][0]["receipt_id"], "-1");
+        assert_eq!(page["rows"][0]["reason"], "malformed");
+        assert!(page["rows"][0]["repo"].is_null());
+        assert_eq!(page["rows"][99]["receipt_id"], "99");
+        assert_eq!(page["truncated"], true);
+        assert_eq!(page["next_after"], "99");
+
+        let response = request("/api/provider-reconciliation?after=99", true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 262_144).await.unwrap();
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(page["rows"][0]["receipt_id"], "100");
+        assert_eq!(page["rows"][0]["reason"], "reserved");
+        assert_eq!(page["rows"][1]["receipt_id"], "101");
+        assert_eq!(page["rows"][1]["reason"], "uncertain");
+        assert_eq!(page["truncated"], false);
+        assert!(page["next_after"].is_null());
+
+        let response = request("/api/provider-reconciliation?after=101", true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 262_144).await.unwrap();
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["rows"], json!([]));
+        assert_eq!(
+            request("/api/provider-reconciliation?after=invalid", true)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            a.db.try_all("select * from cost order by id", pa![])
+                .unwrap(),
+            before
+        );
+        a.db.run("alter table cost rename to unavailable_cost", pa![]);
+        assert_eq!(
+            request(path, true).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]

@@ -1110,6 +1110,42 @@ impl Db {
         rows.collect()
     }
 
+    // Diagnostic inventory only; never authorize settlement from a displayed row.
+    pub(crate) fn unresolved_provider_usage_page(
+        &self,
+        after: Option<i64>,
+    ) -> rusqlite::Result<Value> {
+        let sql = format!(
+            "select cast(id as text) receipt_id,
+             case when ({INVALID_DAILY_COST_SQL}) then 'malformed' else state end reason,
+             case when typeof(attempt)='text' and length(cast(attempt as blob))<=256 then attempt end attempt,
+             case when typeof(repo)='text' and length(cast(repo as blob))<=512 then repo end repo,
+             case when typeof(w)='text' and length(cast(w as blob))<=128 then w end worker,
+             case when typeof(md)='text' and length(cast(md as blob))<=512 then md end model,
+             case when typeof(day)='text' and length(cast(day as blob))<=32 then day end day,
+             case when typeof(job)='integer' then cast(job as text) end job,
+             case when typeof(t)='integer' then cast(t as text) end started_at
+             from cost where (?1 is null or id>?1)
+             and (state in ('reserved','uncertain') or ({INVALID_DAILY_COST_SQL}))
+             order by id limit 101"
+        );
+        let mut rows = self.try_all(&sql, crate::pa![after])?;
+        let truncated = rows.len() > 100;
+        rows.truncate(100);
+        let next_after = if truncated {
+            rows.last().map(|row| row["receipt_id"].clone())
+        } else {
+            None
+        };
+        Ok(json!({
+            "scope":"wipe_blocking_receipts",
+            "read_only":true,
+            "rows":rows,
+            "truncated":truncated,
+            "next_after":next_after
+        }))
+    }
+
     pub fn try_n(&self, s: &str, p: P) -> rusqlite::Result<i64> {
         let c = self.0.lock().unwrap();
         c.query_row(s, params_from_iter(p.iter().map(|x| x.as_ref())), |r| {
