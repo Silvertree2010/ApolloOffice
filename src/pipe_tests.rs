@@ -2352,6 +2352,82 @@ mod t {
         assert_eq!(pick(&a,"local",false).await,None);
     }
 
+    #[tokio::test]
+    async fn transient_submission_errors_defer_without_replaying_stage() {
+        for (initial, persisted, limit) in [
+            ("review", "gate", false),
+            ("submit", "gate", true),
+            ("gate", "submit", false),
+        ] {
+            let db = crate::db::Db::mem();
+            db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+            let data = json!({
+                "h":"local","br":"candidate","ap":true,
+                "f0":{"title":"verified candidate"},
+                "proof":{"b_exit":0,"fix_commit":"a".repeat(40)}
+            });
+            let id = db.jnew("o/r",1,"fix","fixture","","ready","",data.clone(),None,0.0);
+            let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+            a.db.jset(id,&[("st",json!(initial))]);
+            let job = a.db.jg(id).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2),
+                stage(&a,&job,"submit",|| {
+                    calls.set(calls.get()+1);
+                    a.db.jset(id,&[("st",json!(persisted))]);
+                    std::future::ready(Err::<(),_>(if limit {
+                        X::Lim("fixture quota limit".into())
+                    } else {
+                        X::Net("fixture connection reset".into())
+                    }))
+                })).await;
+            let expected = if limit { "fixture quota limit" } else { "fixture connection reset" };
+            assert!(matches!(&result,Ok(Err(X::Defer(reason))) if reason==expected),"{result:?}");
+            assert_eq!(calls.get(),1);
+            let observed = a.db.observe_retry(id).unwrap();
+            assert_eq!(observed.job.st,persisted);
+            assert_eq!(observed.job.d,data);
+            let mut deferred = observed.job.clone();
+            let delay = deferred_delay(&mut deferred,initial=="submit",false,false);
+            let deadline = now().saturating_add(delay);
+            a.db.defer_host_retry(&observed,&deferred,deadline,expected).unwrap();
+            let waiting = a.db.jg(id).unwrap();
+            let submission = initial=="submit" || persisted=="submit";
+            assert_eq!(waiting.st,if submission {"submit"} else {"ready"});
+            assert_eq!(waiting.d["deferred_checkpoint"],if submission {"submit"} else {"verified"});
+            assert_eq!(waiting.d["ap"],true);
+            assert_eq!(waiting.d["proof"],data["proof"]);
+            assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![id]).unwrap(),deadline);
+            assert_eq!(a.db.try_all("select retry_reason from job_schedule where job=?",pa![id]).unwrap()[0]["retry_reason"],expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn submission_retry_requires_current_checkpoint_and_authorization() {
+        let db = crate::db::Db::mem();
+        let data = json!({"h":"local","br":"candidate","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}});
+        let id = db.jnew("o/r",1,"fix","fixture","","ready","",data.clone(),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        a.db.jset(id,&[("st",json!("gate"))]);
+        let job = a.db.jg(id).unwrap();
+        assert!(submission_stage_can_defer(&a,&job).unwrap());
+        // Changed gate metadata may mean a rebase invalidated the proof.
+        let mut changed = data.clone();
+        changed["base"] = json!("b".repeat(40));
+        a.db.jset(id,&[("d",changed)]);
+        assert!(!submission_stage_can_defer(&a,&job).unwrap());
+        a.db.jset(id,&[("d",data)]);
+        a.db.ks(&format!("kill:{id}"),&json!(true));
+        let result = stage(&a,&job,"submit",|| std::future::ready(Err::<(),_>(X::Net("fixture offline".into())))).await;
+        assert!(matches!(result,Err(X::Drop(_))));
+        a.db.ks(&format!("kill:{id}"),&json!(false));
+        let result = stage(&a,&job,"submit",|| std::future::ready(Ok(7))).await;
+        assert_eq!(result.unwrap(),7);
+        let result = stage(&a,&job,"submit",|| std::future::ready(Err::<(),_>(X::E("terminal failure".into())))).await;
+        assert!(matches!(result,Err(X::E(reason)) if reason=="terminal failure"));
+        assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and retry_after>0",pa![id]).unwrap(),0);
+    }
+
     #[test]
     fn safe_defer_preserves_verified_checkpoint_and_approval() {
         let mut job=Job::of(json!({"id":1,"repo":"o/r","kind":"fix","st":"ci","d":{"h":"local","br":"fix","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}}}));
