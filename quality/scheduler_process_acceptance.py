@@ -104,8 +104,14 @@ def scenario(source_binary):
                                   "auto_merge": False, "number": job}
                     db.execute("insert into kv(k,v) values(?,?)",
                                (f"submit_publication:{job}", json.dumps(checkpoint)))
+            for job, key in ((11, "fork_intent"), (12, "fix_push_intent")):
+                data = {"ap": True, "h": "local", key: {"uncertain": True}}
+                db.execute("insert into jobs(id,repo,num,kind,st,d,t0,t1) "
+                           "values(?,'fixture/r',?,'fix','submit',?,1,1)",
+                           (job, job, json.dumps(data)))
+                db.execute("insert into kv(k,v) values(?, 'true')", (f"kill:{job}",))
             db.executemany("insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) values(?,1,?,'offline',42)",
-                           [(i, future) for i in range(1, 11)])
+                           [(i, future) for i in range(1, 13)])
             db.execute("create table cancellation_audit(job integer not null)")
             db.execute("create trigger audit_cancel after update on jobs when new.st='drop' and old.st<>'drop' begin insert into cancellation_audit values(new.id); end")
             db.execute("create trigger fail_cancel before update on jobs when new.id=2 and new.st='drop' begin select raise(ignore); end")
@@ -135,10 +141,11 @@ def scenario(source_binary):
         after = snapshot(root)
         assert after[1:] == (before[1], before[2], [(1,), (2,), (9,), (10,)])
         assert [row[1] for row in after[0]] == ["drop", "drop", "submit", "ready", "ready", "ready",
-                                               "submit", "submit", "drop", "drop"]
+                                               "submit", "submit", "drop", "drop", "submit", "submit"]
         assert [row[2] for row in after[0]] == [row[2] for row in before[0]]
         assert all(after[0][i][3] == "dropped by the owner" for i in (0, 1, 8, 9))
         assert after[0][2:8] == before[0][2:8]
+        assert after[0][10:] == before[0][10:]
 
         # A new cancellation proves the next daemon actually executed a pass;
         # earlier cancellations must not be replayed or rewrite their evidence.
@@ -268,11 +275,29 @@ def lane_deferral_scenario(source_binary):
 
         with running(binary, root, env) as process:
             wait_for(root, process, a_deferred_again, "A readmitted after SIGKILL and due deadline")
-        after, replay = state()
-        assert [row[0] for row in replay] == [1, 2, 1], replay
-        assert after[1] == before_restart[1], "B must not be replayed before its deadline"
-        check_waiting(after, (2, 1))
-        print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; trees preserved", flush=True)
+            after, replay = state()
+            assert [row[0] for row in replay] == [1, 2, 1], replay
+            assert after[1] == before_restart[1], "B must not be replayed before its deadline"
+            check_waiting(after, (2, 1))
+
+            # A direct SQLite change emits no in-process scheduler wake.
+            # Let this deadline expire naturally with the same daemon alive:
+            # no manual requeue, no restart and no forced admission.
+            with closing(db_connection(root)) as db, db:
+                deadline = int(time.time() * 1000) + 2_000
+                db.execute("update job_schedule set retry_after=? where job=2", (deadline,))
+
+            def b_deferred_again():
+                rows, admissions = state()
+                return len(admissions) >= 4 and rows[1][3] > rows[1][5] > after[1][5]
+
+            wait_for(root, process, b_deferred_again, "B natural retry deadline without explicit wake")
+            final, final_admissions = state()
+            assert [row[0] for row in final_admissions] == [1, 2, 1, 2], final_admissions
+            assert final_admissions[-1][1] >= deadline, final_admissions
+            assert final[0] == after[0], "A must not be replayed before its deadline"
+            check_waiting(final, (2, 2))
+        print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; natural B deadline without explicit wake; trees preserved", flush=True)
 
 
 def publication_recovery_scenario(source_binary, unknown_number=False):

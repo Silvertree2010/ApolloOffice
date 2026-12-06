@@ -6250,6 +6250,34 @@ fn observe_worker_retry(a: &Ax, j: &Job) -> rusqlite::Result<crate::db::RetryObs
     Ok(observed)
 }
 
+// A worker can lose its response after the durable intent was recorded by
+// a cloned stage job. Reobserve that exact job before treating any error as
+// terminal; a cancellation or revoked policy must not erase the reservation.
+fn preserve_publication_failure(a: &Ax, j: &Job, error: X) -> X {
+    if matches!(&error, X::Defer(_) | X::Back(_)) {
+        return error;
+    }
+    let observed = match observe_worker_retry(a, j) {
+        Ok(observed) => observed,
+        Err(error) => return X::Defer(format!("Worker outcome unavailable: {error}")),
+    };
+    let current = &observed.job;
+    if current.st != "submit" {
+        return error;
+    }
+    let receipt = a.db.try_n("select count(*) from kv where k=?", pa![submit_publication_key(current)]);
+    if current.d.get("fork_intent").is_some()
+        || current.d.get("fix_push_intent").is_some()
+        || !matches!(receipt, Ok(0))
+    {
+        if let X::Host(host, _) = &error {
+            crate::net::down(a, host);
+        }
+        return X::Defer(format!("Publication outcome requires reconciliation; no replay: {error}"));
+    }
+    error
+}
+
 // Only defer transient submission errors at a boundary the scheduler can
 // actually resume. A gate that changed its candidate must not reuse stale proof.
 fn submission_stage_can_defer(a: &Ax, j: &Job) -> R<bool> {
@@ -7240,7 +7268,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
         Ok(())
     }
     .await;
-    match r {
+    match r.map_err(|error| preserve_publication_failure(a, &j, error)) {
         Ok(()) => {}
         Err(X::Defer(reason)) => {
             let observed = match observe_worker_retry(a, &j) {
@@ -7850,9 +7878,28 @@ where
 /// Safe wait boundaries retain the approved submission or verified commit;
 /// a fresh prep/mergecheck can restart without treating unverified work as proof.
 fn deferred_delay(j:&mut Job,initial_submit:bool,was_resume:bool,was_prep:bool)->i64 {
-    let n=j.d["deferred_count"].as_i64().unwrap_or(0).saturating_add(1).clamp(1,6);
-    j.d["deferred_count"]=json!(n);
     mark_deferred_checkpoint(j, initial_submit, was_resume, was_prep);
+    // Backoff belongs to a waiting boundary. A completed earlier phase
+    // must not inflate the first retry at a later durable publication step.
+    // Only monotonic checkpoint progress resets the counter; changing error
+    // text, flapping connectivity or returning to an earlier phase does not.
+    let progress = match j.d["deferred_checkpoint"].as_str() {
+        Some("submit") if j.d.get("fix_push_intent").is_some() && j.d["published_sha"].is_string() => 6,
+        Some("submit") if j.d.get("fix_push_intent").is_some() => 5,
+        Some("submit") if j.d.get("fork_intent").is_some() => 4,
+        Some("submit") => 3,
+        Some("verified" | "candidate") => 2,
+        Some("prep" | "legacy_ci") => 1,
+        _ => 0,
+    };
+    let previous = j.d["deferred_progress"].as_i64().filter(|n| (0..=6).contains(n));
+    let n = if previous.is_some_and(|n| progress > n) {
+        1
+    } else {
+        j.d["deferred_count"].as_i64().unwrap_or(0).saturating_add(1).clamp(1,6)
+    };
+    j.d["deferred_count"] = json!(n);
+    j.d["deferred_progress"] = json!(previous.unwrap_or(progress).max(progress));
     (30_000 * (1_i64 << (n-1))).min(300_000)
 }
 
@@ -8970,8 +9017,13 @@ async fn lane(a: Ax, h: String, k: i64) {
         for w in ["repro", "fixer", "submit"] {
             a.held(w).await;
         }
+        // Register before the network/capacity checks as well as pick, so
+        // recovery or a released slot cannot be lost before the idle wait.
+        let wake = crate::app::SCHEDULE_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         if !a.net(&h) {
-            sl(60_000).await;
+            wait_for_lane_event(wake, 60_000).await;
             continue;
         }
         // Capacity reservation: when a host has two or more lanes, the top lane
@@ -8979,7 +9031,7 @@ async fn lane(a: Ax, h: String, k: i64) {
         // never starved by continuous hunting.
         let effective = crate::resources::host_capacity(&a,&h,x.ln).0;
         if effective == 0 || k > effective {
-            sl(20_000).await;
+            wait_for_lane_event(wake, 20_000).await;
             continue;
         }
         let reserve_for_fixes = effective >= 2 && k == effective;
@@ -8988,11 +9040,6 @@ async fn lane(a: Ax, h: String, k: i64) {
             && !a.drain.load(std::sync::atomic::Ordering::Relaxed)
             && mk_hunt(&a)
         {}
-        // Register before pick so a queue change during remote I/O is not
-        // lost between the failed admission and the idle wait.
-        let wake = crate::app::SCHEDULE_WAKE.notified();
-        tokio::pin!(wake);
-        wake.as_mut().enable();
         let scan_started = now();
         let Some(id) = pick(&a, &h, !reserve_for_fixes).await else {
             // A retry can become due during pick's remote reads. Keep that
@@ -9110,6 +9157,16 @@ fn settle_queued_cancellations(a: &Ax) -> rusqlite::Result<usize> {
         if assigned.contains(&id) {
             continue;
         }
+        // The fork and push checkpoints live in job metadata, unlike the
+        // later PR checkpoint. Even a malformed intent requires manual
+        // reconciliation rather than terminal cancellation.
+        let metadata = crate::codex_usage::unique_json(&data).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if !metadata.is_object() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if metadata.get("fork_intent").is_some() || metadata.get("fix_push_intent").is_some() {
+            continue;
+        }
         if tx.execute(
             "update jobs set st='drop',why='dropped by the owner',t1=?1
              where id=?2 and st=?3 and d=?4
@@ -9190,6 +9247,9 @@ fn settle_hunter_results(a: &Ax) -> rusqlite::Result<usize> {
 
 pub async fn lanes(a: Ax) {
     loop {
+        let wake = crate::app::SCHEDULE_WAKE.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         if let Err(error) = settle_queued_cancellations(&a) {
             eprintln!("queued cancellation settlement unavailable: {error}");
         }
@@ -9251,7 +9311,9 @@ pub async fn lanes(a: Ax) {
                 }
             }
         }
-        sl(30_000).await;
+        // Cancellation/host/queue changes can request an earlier pass; the
+        // periodic fallback still settles jobs when notifications are lost.
+        wait_for_lane_event(wake, 30_000).await;
     }
 }
 

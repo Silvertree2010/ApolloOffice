@@ -26,7 +26,12 @@ fn category(reason: &str) -> &'static str {
 }
 
 fn published_or_approved(j: &Job) -> bool {
-    j.pr.is_some() || j.d["published_sha"].is_string() || j.d["ap"] == true || j.d["sq"] == true
+    j.pr.is_some()
+        || j.d["published_sha"].is_string()
+        || j.d["ap"] == true
+        || j.d["sq"] == true
+        || j.d.get("fork_intent").is_some()
+        || j.d.get("fix_push_intent").is_some()
 }
 
 fn attempts(j: &Job) -> Option<u64> {
@@ -694,6 +699,9 @@ mod tests {
             json!({"ap":true}),
             json!({"published_sha":"abcdef"}),
             json!({"sq":true}),
+            json!({"fork_intent":{}}),
+            json!({"fix_push_intent":{}}),
+            json!({"fix_push_intent":null}),
         ] {
             let id = dropped(&a, "error: failed", data);
             assert_eq!(
