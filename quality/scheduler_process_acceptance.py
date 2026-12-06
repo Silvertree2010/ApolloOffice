@@ -31,7 +31,7 @@ def snapshot(root):
     return jobs, schedule, intents, audit
 
 
-def wait_for(root, process, predicate, label):
+def wait_for(root, process, predicate, label, observe=None):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -40,7 +40,11 @@ def wait_for(root, process, predicate, label):
             return
         time.sleep(0.1)
     log = (root / "process.log").read_text(errors="replace")
-    raise AssertionError(f"{label}: {snapshot(root)}; log tail: {log[-4000:]}")
+    try:
+        observed = snapshot(root) if observe is None else observe()
+    except Exception as error:
+        observed = f"diagnostic snapshot unavailable: {error!r}"
+    raise AssertionError(f"{label}: {observed}; log tail: {log[-4000:]}")
 
 
 def scenario(source_binary):
@@ -323,8 +327,8 @@ def publication_recovery_scenario(source_binary):
                        "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
             db.execute("insert into rp(full,on_,ci,hunt,maxo,maxd,bud,merge) values(?,1,'true',0,0,0,0,0)",
                        (repo,))
-            db.execute("insert into jobs(id,repo,num,kind,st,d,t0,t1) "
-                       "values(1,?,1,'fix','submit',?,?,?)",
+            db.execute("insert into jobs(id,repo,num,kind,title,url,st,d,t0,t1) "
+                       "values(1,?,1,'fix','Fixture','','submit',?,?,?)",
                        (repo, json.dumps(data), at, at))
             db.execute("insert into kv(k,v) values('submit_publication:1',?)", (receipt,))
             db.execute("insert into job_schedule(job,retry_after) values(1,0)")
@@ -347,7 +351,7 @@ def publication_recovery_scenario(source_binary):
             return row[4] > row[6] > 0 and "published PR verification unavailable" in row[5]
 
         with running(binary, root, env) as process:
-            wait_for(root, process, deferred, "offline publication reconciliation")
+            wait_for(root, process, deferred, "offline publication reconciliation", observe=state)
         waiting = state()
         assert waiting[0][0] == "submit" and waiting[0][2] is None
         assert waiting[1:] == ((receipt,), [], [], [])
@@ -362,7 +366,8 @@ def publication_recovery_scenario(source_binary):
             db.execute("update job_schedule set retry_after=0 where job=1")
 
         with running(binary, root, env) as process:
-            wait_for(root, process, lambda: state()[0][0] == "done", "healthy publication reconciliation")
+            wait_for(root, process, lambda: state()[0][0] == "done",
+                     "healthy publication reconciliation", observe=state)
         done = state()
         assert done[0][2:5] == (12, remote["html_url"], 0), done
         assert done[0][5] == "" and done[0][6] > waiting[0][6]
