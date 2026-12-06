@@ -6561,6 +6561,109 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rebase_intent_reconciles_real_git_finish_without_replaying() {
+        let (a, _, dd, repo) = staged_fixture();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let original = head_sha(&repo);
+        std::fs::write(repo.join("work.txt"), "work").unwrap();
+        git(&["add", "work.txt"]);
+        git(&["commit", "-qm", "work"]);
+        let source = head_sha(&repo);
+        git(&["checkout", "-qb", "main", &original]);
+        std::fs::write(repo.join("main.txt"), "main").unwrap();
+        git(&["add", "main.txt"]);
+        git(&["commit", "-qm", "main"]);
+        let target = head_sha(&repo);
+        git(&["update-ref", "refs/remotes/origin/main", &target]);
+        git(&["checkout", "-q", "work"]);
+        let id = a.db.jnew("o/r", 12, "rebase", "fixture", "", "ready", "", json!({
+            "h":"local","br":"work","base":source,"old":source,"head":"o/r","mn":"main","ap":true
+        }), Some(12), 0.0);
+        let mut job = a.db.jg(id).unwrap();
+        start_rebase_intent(&a,&mut job,&target).await.unwrap();
+        assert_eq!(observe_local_rebase(&a,&job,&target).await.unwrap(),RebaseLocalState::NotStarted);
+        // Model the process dying after Git committed but before the daemon
+        // persisted the candidate. The existing intent is the only receipt.
+        git(&["rebase", "-q", &target]);
+        let candidate = head_sha(&repo);
+        let reflog = git(&["reflog", "show", "refs/heads/work"]);
+        recover(&a).unwrap();
+        let mut job = a.db.jg(id).unwrap();
+        assert_eq!(job.d["rp"],true);
+        assert!(job.d["pr_ci_checkpoint"].is_null());
+        assert_eq!(observe_local_rebase(&a,&job,&target).await.unwrap(),RebaseLocalState::Complete);
+        assert!(try_slot(&a,"local",true));
+        let result = reb(&a,&mut job).await;
+        assert!(matches!(result,Err(X::Defer(reason)) if reason.contains("CI capacity")));
+        unslot(&a,"local");
+        assert_eq!(head_sha(&repo),candidate);
+        assert_eq!(git(&["reflog", "show", "refs/heads/work"]),reflog);
+        assert_eq!(job.d["rebase_recovered_review"],true);
+        assert_eq!(job.d["ap"],true);
+        assert_eq!(pr_ci_checkpoint(&job).unwrap().0,candidate);
+        // A later unrelated commit cannot be adopted using the old intent.
+        std::fs::write(repo.join("extra.txt"), "unrelated").unwrap();
+        git(&["add", "extra.txt"]);
+        git(&["commit", "-qm", "unrelated"]);
+        let unrelated = head_sha(&repo);
+        assert!(matches!(observe_local_rebase(&a,&job,&target).await,Err(X::Defer(_))));
+        assert_eq!(head_sha(&repo),unrelated);
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebase_conflict_intent_preserves_uncertain_resolution_without_redispatch() {
+        let (a, _, dd, repo) = staged_fixture();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let original = head_sha(&repo);
+        std::fs::write(repo.join("add.sh"), "source change\n").unwrap();
+        git(&["add", "add.sh"]);
+        git(&["commit", "-qm", "source"]);
+        let source = head_sha(&repo);
+        git(&["checkout", "-qb", "main", &original]);
+        std::fs::write(repo.join("add.sh"), "target change\n").unwrap();
+        git(&["add", "add.sh"]);
+        git(&["commit", "-qm", "target"]);
+        let target = head_sha(&repo);
+        git(&["update-ref", "refs/remotes/origin/main", &target]);
+        git(&["checkout", "-q", "work"]);
+        let id = a.db.jnew("o/r", 12, "rebase", "fixture", "", "ready", "", json!({
+            "h":"local","br":"work","base":source,"old":source,"head":"o/r","mn":"main","ap":true
+        }), Some(12), 0.0);
+        let mut job = a.db.jg(id).unwrap();
+        start_rebase_intent(&a,&mut job,&target).await.unwrap();
+        let result = std::process::Command::new("git").args(["rebase","-q",&target]).current_dir(&repo).output().unwrap();
+        assert!(!result.status.success());
+        assert_eq!(observe_local_rebase(&a,&job,&target).await.unwrap(),RebaseLocalState::Conflicted);
+        let mut next = job.d.clone();
+        next["rebase_intent"]["resolution_started"] = json!(true);
+        persist_recovery_metadata(&a,&mut job,next,None).unwrap();
+        let before = std::fs::read(repo.join("add.sh")).unwrap();
+        let head = head_sha(&repo);
+        let ledger = a.db.try_all("select * from cost",pa![]).unwrap();
+        recover(&a).unwrap();
+        let mut recovered = a.db.jg(id).unwrap();
+        let result = reb(&a,&mut recovered).await;
+        assert!(matches!(result,Err(X::Defer(reason)) if reason.contains("without redispatch")));
+        assert_eq!(std::fs::read(repo.join("add.sh")).unwrap(),before);
+        assert_eq!(head_sha(&repo),head);
+        assert_eq!(git(&["rev-parse","refs/heads/work"]),source);
+        assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
+        assert_eq!(observe_local_rebase(&a,&recovered,&target).await.unwrap(),RebaseLocalState::Conflicted);
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn pr_candidate_ci_slot_defers_and_recovers_exact_checkout() {
         for kind in ["review","rebase"] {
             let (a,_,dd,repo) = staged_fixture();
