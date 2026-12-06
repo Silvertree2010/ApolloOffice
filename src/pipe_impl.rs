@@ -5728,16 +5728,28 @@ async fn job_need(a: &Ax, j: &Job, w: &str, keys: &[&str]) -> R<()> {
     crate::net::need_checked(a, w, keys, || kill(a, j), |ms| job_wait(a, j, ms)).await
 }
 
+// Observe the worker's own job, not a replacement row with the same ID.
+fn observe_worker_retry(a: &Ax, j: &Job) -> rusqlite::Result<crate::db::RetryObservation> {
+    let observed = a.db.observe_retry(j.id)?;
+    let current = &observed.job;
+    if current.id != j.id
+        || current.repo != j.repo
+        || current.kind != j.kind
+        || current.num != j.num
+        || current.pr != j.pr
+        || current.t0 != j.t0
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(observed)
+}
+
 // Only defer transient submission errors at a boundary the scheduler can
 // actually resume. A gate that changed its candidate must not reuse stale proof.
 fn submission_stage_can_defer(a: &Ax, j: &Job) -> R<bool> {
-    let current = a.db.observe_retry(j.id)
+    let current = observe_worker_retry(a, j)
         .map_err(|error| X::Defer(format!("Submission retry checkpoint unavailable: {error}")))?
         .job;
-    if current.repo != j.repo || current.kind != j.kind || current.num != j.num
-        || current.pr != j.pr || current.t0 != j.t0 {
-        return Err(X::Defer("Submission retry identity changed".into()));
-    }
     kill(a, &current)?;
     if current.h().is_empty() || current.s("br").is_empty() {
         return Ok(false);
@@ -6609,7 +6621,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
     match r {
         Ok(()) => {}
         Err(X::Defer(reason)) => {
-            let observed = match a.db.observe_retry(id) {
+            let observed = match observe_worker_retry(a, &j) {
                 Ok(observed) => observed,
                 Err(error) => {
                     idle_all(a,id);
@@ -6639,7 +6651,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
         }
         Err(X::Host(hh, m)) => {
             crate::net::down(a, &hh);
-            let observed = match a.db.observe_retry(id) {
+            let observed = match observe_worker_retry(a, &j) {
                 Ok(observed) => observed,
                 Err(error) => {
                     idle_all(a,id);
@@ -6678,13 +6690,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
                     Some(id),
                 );
             } else {
-                jj.d["ir"] = json!(n);
-                let pin = jj.st == "submit"
-                    || jj.d["rs"].as_bool().unwrap_or(false)
-                    || jj.d["rp"].as_bool().unwrap_or(false);
-                if !pin {
-                    jj.d.as_object_mut().map(|o| o.remove("h"));
-                }
+                prepare_host_retry(&mut jj, n, initial_submit, rs, rpp);
                 let delay = host_retry_delay(n);
                 let reason = crate::hunt_health::safe_tail(&m);
                 if let Err(error) = a.db.defer_host_retry(&observed, &jj, now().saturating_add(delay), &reason) {
@@ -7214,6 +7220,11 @@ where
 fn deferred_delay(j:&mut Job,initial_submit:bool,was_resume:bool,was_prep:bool)->i64 {
     let n=j.d["deferred_count"].as_i64().unwrap_or(0).saturating_add(1).clamp(1,6);
     j.d["deferred_count"]=json!(n);
+    mark_deferred_checkpoint(j, initial_submit, was_resume, was_prep);
+    (30_000 * (1_i64 << (n-1))).min(300_000)
+}
+
+fn mark_deferred_checkpoint(j: &mut Job, initial_submit: bool, was_resume: bool, was_prep: bool) {
     if initial_submit || j.st=="submit" {
         j.st="submit".into();
         j.d["deferred_checkpoint"]=json!("submit");
@@ -7226,7 +7237,23 @@ fn deferred_delay(j:&mut Job,initial_submit:bool,was_resume:bool,was_prep:bool)-
     } else {
         j.d["deferred_checkpoint"]=json!("restart");
     }
-    (30_000 * (1_i64 << (n-1))).min(300_000)
+}
+
+fn prepare_host_retry(
+    j: &mut Job,
+    attempt: i64,
+    initial_submit: bool,
+    was_resume: bool,
+    was_prep: bool,
+) {
+    j.d["ir"] = json!(attempt);
+    mark_deferred_checkpoint(j, initial_submit, was_resume, was_prep);
+    let pin = j.st == "submit"
+        || j.d["rs"].as_bool().unwrap_or(false)
+        || j.d["rp"].as_bool().unwrap_or(false);
+    if !pin {
+        j.d.as_object_mut().map(|o| o.remove("h"));
+    }
 }
 
 fn checkout_target_for(configured: &crate::sh::Ho) -> String {

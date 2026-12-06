@@ -2429,6 +2429,59 @@ mod t {
     }
 
     #[test]
+    fn host_failure_preserves_restartable_checkpoint_and_retry_identity() {
+        for (state, initial_submit, was_prep, verified, checkpoint) in [
+            ("gate", true, false, false, "submit"),
+            ("gate", false, false, true, "verified"),
+            ("repro", false, true, false, "prep"),
+            ("fix", false, false, false, "restart"),
+        ] {
+            let db = crate::db::Db::mem();
+            let mut data = json!({
+                "h":"local","br":"candidate","ap":true,"deferred_count":3
+            });
+            if verified {
+                data["f0"] = json!({});
+                data["proof"] = json!({"b_exit":0,"fix_commit":"a".repeat(40)});
+            }
+            let id = db.jnew(
+                "o/r", 1, "fix", "fixture", "", "ready", "", data.clone(), None, 0.0,
+            );
+            let a = std::sync::Arc::new(crate::app::App::new(
+                db, std::env::temp_dir(), 1, "x".into(),
+            ));
+            let worker = a.db.jg(id).unwrap();
+            a.db.jset(id, &[("st", json!(state))]);
+            let observed = observe_worker_retry(&a, &worker).unwrap();
+            let mut retry = observed.job.clone();
+            prepare_host_retry(&mut retry, 2, initial_submit, false, was_prep);
+            let deadline = now() + host_retry_delay(2);
+            a.db.defer_host_retry(&observed, &retry, deadline, "fixture host failure")
+                .unwrap();
+            let waiting = a.db.jg(id).unwrap();
+            assert_eq!(waiting.st, if initial_submit { "submit" } else { "ready" });
+            assert_eq!(waiting.d["deferred_checkpoint"], checkpoint);
+            assert_eq!(waiting.d["ap"], true);
+            assert_eq!(waiting.d["proof"], data["proof"]);
+            assert_eq!(waiting.d["ir"], 2);
+            assert_eq!(waiting.d["deferred_count"], 3);
+            assert_eq!(waiting.d["rs"] == true, verified);
+            assert_eq!(waiting.d["rp"] == true, was_prep);
+            assert_eq!(waiting.h(), if checkpoint == "restart" { "" } else { "local" });
+            assert_eq!(
+                a.db.try_n("select retry_after from job_schedule where job=?", pa![id]).unwrap(),
+                deadline
+            );
+            // An ID alone is insufficient to identify the original worker's job.
+            a.db.run("update jobs set t0=t0+1 where id=?", pa![id]);
+            assert!(observe_worker_retry(&a, &worker).is_err());
+            let replacement = a.db.jg(id).unwrap();
+            assert!(observe_worker_retry(&a, &replacement).is_ok());
+            assert_eq!(replacement.d, waiting.d);
+        }
+    }
+
+    #[test]
     fn safe_defer_preserves_verified_checkpoint_and_approval() {
         let mut job=Job::of(json!({"id":1,"repo":"o/r","kind":"fix","st":"ci","d":{"h":"local","br":"fix","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}}}));
         assert!(verified_checkpoint(&job));
