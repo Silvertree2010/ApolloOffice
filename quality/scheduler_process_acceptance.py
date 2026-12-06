@@ -150,6 +150,127 @@ def scenario(source_binary):
         assert replay[3] == [(1,), (2,), (9,), (10,), (6,)]
         print("F05 scheduler daemon: rollback, cross-row readback, SIGKILL restart, preserved review/rebase intents and deadlines, no replay", flush=True)
 
+def lane_deferral_scenario(source_binary):
+    """Run two real jobs through a single lane with a failing GitHub probe."""
+    with acceptance_directory(prefix="apollo-lane-deferral-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        shutil.copy2(source_binary, binary)
+        home = root / "home"
+        home.mkdir()
+        gh = root / "gh"
+        gh.write_text("#!/bin/sh\ncase \"$1 $2\" in\n"
+                      " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
+                      " *) exit 99;;\nesac\n")
+        gh.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "APOLLO_OFFICE_FAST": "1",
+               "APOLLO_OFFICE_GH": str(gh), "APOLLO_OFFICE_CLAUDE": "/bin/false",
+               "APOLLO_OFFICE_CODEX": "/bin/false", "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        at = int(time.time() * 1000)
+        candidates = {}
+        for job, name in ((1, "a"), (2, "b")):
+            checkout = root / "data" / "work" / f"fixture__{name}"
+            checkout.mkdir(parents=True, exist_ok=True)
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(checkout), *args], env=env,
+                                      check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+
+            git("init", "-q", "-b", "candidate")
+            (checkout / "candidate.txt").write_text(f"candidate {name}")
+            git("add", "candidate.txt")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "candidate")
+            candidates[job] = (checkout, git("rev-parse", "HEAD"))
+        with closing(db_connection(root)) as db, db:
+            roles = ("scout", "guard", "vet", "watcher", "hunter", "ci", "reviewer")
+            db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps({"resource_profile": "manual", "hunters": 0}),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into hs(id,ssh,ln,ci,dk,on_) values('local','',1,1,0,1) "
+                       "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
+            db.executemany("insert into rp(full,on_,ci,hunt,maxo,maxd,bud) values(?,1,'true',0,0,0,0)",
+                           [("fixture/a",), ("fixture/b",)])
+            for job, name in ((1, "a"), (2, "b")):
+                data = {"h": "local", "br": "candidate", "rp": True,
+                        "ap": True, "base": candidates[job][1]}
+                db.execute("insert into jobs(id,repo,num,kind,st,d,t0,t1) "
+                           "values(?,?,?,'fix','ready',?,?,?)",
+                           (job, f"fixture/{name}", job, json.dumps(data), at + job, at + job))
+                db.execute("insert into job_schedule(job,retry_after) values(?,0)", (job,))
+            # This audit is committed with the real admission receipt. It
+            # distinguishes a lane actually running from a queued state alone.
+            db.execute("create table lane_admission_audit(job integer, admitted integer)")
+            db.execute("create table cancellation_audit(job integer not null)")
+            db.execute("create trigger audit_lane after update on job_schedule "
+                       "when new.retry_after=0 and new.admitted_at>0 "
+                       "and (old.admitted_at<>new.admitted_at or old.retry_after<>0) "
+                       "begin insert into lane_admission_audit values(new.job,new.admitted_at); end")
+
+        def state():
+            with closing(db_connection(root)) as db:
+                rows = db.execute("select j.id,j.st,j.d,s.retry_after,s.retry_reason,s.admitted_at "
+                                  "from jobs j join job_schedule s on s.job=j.id order by j.id").fetchall()
+                admissions = db.execute("select job,admitted from lane_admission_audit order by rowid").fetchall()
+                return rows, admissions
+
+        def check_waiting(rows, expected_counts):
+            assert len(rows) == 2, rows
+            for row, count in zip(rows, expected_counts):
+                job, status, raw, deadline, reason, admitted = row
+                data = json.loads(raw)
+                assert status == "ready" and deadline > admitted > 0, row
+                assert reason.startswith("network unavailable:") and "gh" in reason, row
+                assert data["deferred_count"] == count, data
+                assert data["deferred_checkpoint"] == "prep", data
+                assert data["h"] == "local" and data["br"] == "candidate", data
+                assert data["ap"] is True and data["rp"] is True, data
+                checkout, head = candidates[job]
+                actual = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                        env=env, check=True, capture_output=True, text=True,
+                                        timeout=10).stdout.strip()
+                assert actual == head == data["base"], (job, actual, data)
+                assert (checkout / "candidate.txt").read_text() == f"candidate {'a' if job == 1 else 'b'}"
+            with closing(db_connection(root)) as db:
+                assert db.execute("select count(*) from cost").fetchone() == (0,)
+                assert db.execute("select count(*) from kv where k like 'submit_publication:%'").fetchone() == (0,)
+
+        def both_deferred():
+            rows, admissions = state()
+            return len(admissions) >= 2 and all(row[3] > row[5] > 0 for row in rows)
+
+        with running(binary, root, env) as process:
+            wait_for(root, process, both_deferred, "both jobs deferred through single lane")
+        first, admissions = state()
+        assert [row[0] for row in admissions] == [1, 2], admissions
+        check_waiting(first, (1, 1))
+        assert admissions[1][1] < first[0][3], "B must use the lane before A's retry deadline"
+
+        # Explicit fixture clock/deadline control, not a production backoff
+        # change: A is due and B remains ineligible throughout restart.
+        with closing(db_connection(root)) as db, db:
+            restart_at = int(time.time() * 1000)
+            db.execute("update job_schedule set retry_after=? where job=1", (restart_at - 1,))
+            db.execute("update job_schedule set retry_after=? where job=2", (restart_at + 120_000,))
+        before_restart, _ = state()
+
+        def a_deferred_again():
+            rows, admissions = state()
+            return len(admissions) >= 3 and rows[0][3] > rows[0][5] > first[0][5]
+
+        with running(binary, root, env) as process:
+            wait_for(root, process, a_deferred_again, "A readmitted after SIGKILL and due deadline")
+        after, replay = state()
+        assert [row[0] for row in replay] == [1, 2, 1], replay
+        assert after[1] == before_restart[1], "B must not be replayed before its deadline"
+        check_waiting(after, (2, 1))
+        print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; trees preserved", flush=True)
+
+
 def startup_recovery_scenario(source_binary):
     """Test the startup transaction before the daemon can dispatch any work."""
     with acceptance_directory(prefix="apollo-startup-recovery-") as directory:
@@ -571,6 +692,7 @@ if __name__ == "__main__":
         raise SystemExit("usage: scheduler_process_acceptance.py /path/to/apollo-office")
     binary = Path(sys.argv[1]).resolve(strict=True)
     scenario(binary)
+    lane_deferral_scenario(binary)
     startup_recovery_scenario(binary)
     profile_scenario(binary)
     quota_policy_scenario(binary)

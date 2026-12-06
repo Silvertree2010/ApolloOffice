@@ -826,8 +826,7 @@ async fn check_human_review_remote(j: &Job) -> R<()> {
 }
 
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
-    kill(a, j)?;
-    crate::net::need_once(a, &[&j.h(), "gh"]).await?;
+    crate::net::need_once_checked(a, &[&j.h(), "gh"], || kill(a, j)).await?;
     if j.d["rp"].as_bool().unwrap_or(false) {
         j.d.as_object_mut().unwrap().remove("rp");
         a.db.jd(j);
@@ -4593,7 +4592,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         Some(j.id),
     );
     if verified_checkpoint(j) || restartable_submit {
-        crate::net::need_once(a,&["gh",&j.h()]).await?;
+        crate::net::need_once_checked(a, &["gh", &j.h()], || kill(a, j)).await?;
     } else {
         job_need(a,j,"submit",&["gh",&j.h()]).await?;
     }
@@ -5388,7 +5387,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     if let Some(checkpoint) = load_submit_publication(&a.db,j).map_err(|e| X::Defer(format!("publication checkpoint unavailable: {e}")))? {
         return recover_submit_publication(a,j,&checkpoint).await;
     }
-    crate::net::need_once(a,&["gh",&j.h()]).await?;
+    crate::net::need_once_checked(a, &["gh", &j.h()], || kill(a, j)).await?;
     // The original bound SHA must also survive checkpoint/recovery paths.
     check_review_checkout(j,&j.s("old"))?;
     let f = j.d["f"].clone();

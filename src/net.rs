@@ -351,6 +351,36 @@ pub async fn need_once(a: &Ax, ks: &[&str]) -> R<()> {
     need_once_with(a, ks, |keys| async move { probe(a, &keys).await }).await
 }
 
+// A restartable job still needs authorization after an in-flight probe.
+// Cancellation or revocation takes precedence over its availability result.
+pub async fn need_once_checked<C>(a: &Ax, ks: &[&str], check: C) -> R<()>
+where
+    C: Fn() -> R<()>,
+{
+    checked_probe(check, need_once(a, ks)).await
+}
+
+async fn checked_probe<C, Fut>(check: C, probe: Fut) -> R<()>
+where
+    C: Fn() -> R<()>,
+    Fut: std::future::Future<Output = R<()>>,
+{
+    check()?;
+    let result = probe.await;
+    check()?;
+    result
+}
+
+#[cfg(test)]
+async fn need_once_checked_with<F, Fut, C>(a: &Ax, ks: &[&str], probe_keys: F, check: C) -> R<()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    C: Fn() -> R<()>,
+{
+    checked_probe(check, need_once_with(a, ks, probe_keys)).await
+}
+
 async fn need_once_with<F, Fut>(a: &Ax, ks: &[&str], probe_keys: F) -> R<()>
 where
     F: Fn(Vec<String>) -> Fut,
@@ -910,6 +940,78 @@ mod gpu_telemetry_tests {
         .await;
         assert!(result.is_ok());
         assert!(fresh(host));
+        PROBES.lock().unwrap().invalidate(host);
+        FAIL.lock().unwrap().remove(host);
+    }
+
+    #[tokio::test]
+    async fn restartable_probe_rechecks_authorization_before_and_after_io() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
+        let host = "fixture-restartable-authorization";
+        a.db.run(
+            "insert into hs(id,on_) values(?,1)",
+            crate::pa![host.to_string()],
+        );
+        let cancelled = std::cell::Cell::new(true);
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            if cancelled.get() {
+                Err(X::Drop("cancelled".into()))
+            } else {
+                Ok(())
+            }
+        };
+        let result = need_once_checked_with(
+            &a,
+            &[host],
+            |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(())
+            },
+            check,
+        )
+        .await;
+        assert!(matches!(result, Err(X::Drop(_))));
+        assert_eq!(calls.get(), 0);
+
+        for available in [true, false] {
+            cancelled.set(false);
+            PROBES.lock().unwrap().invalidate(host);
+            let result = need_once_checked_with(
+                &a,
+                &[host],
+                |keys| {
+                    let ticket = begin_probe(host);
+                    publish_probe_results(&a, &keys, vec![ticket], vec![(available, None)]);
+                    cancelled.set(true);
+                    calls.set(calls.get() + 1);
+                    std::future::ready(())
+                },
+                check,
+            )
+            .await;
+            assert!(matches!(result, Err(X::Drop(_))));
+        }
+        assert_eq!(calls.get(), 2);
+
+        cancelled.set(false);
+        let result = need_once_checked_with(
+            &a,
+            &[host],
+            |keys| {
+                let ticket = begin_probe(host);
+                publish_probe_results(&a, &keys, vec![ticket], vec![(true, None)]);
+                std::future::ready(())
+            },
+            check,
+        )
+        .await;
+        assert!(result.is_ok());
         PROBES.lock().unwrap().invalidate(host);
         FAIL.lock().unwrap().remove(host);
     }
