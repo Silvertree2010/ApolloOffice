@@ -1575,7 +1575,8 @@ mod t {
         ] {
             a.db.ks("set", &settings);
             a.lv.lock().unwrap().o.man = manual;
-            let result = tokio::time::timeout(Duration::from_secs(2), ask(&a, request.clone())).await;
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), ask(&a, request.clone())).await;
             assert!(
                 matches!(&result, Ok(Err(X::Defer(message))) if message.contains(reason)),
                 "{reason}: {result:?}"
