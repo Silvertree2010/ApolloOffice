@@ -154,6 +154,7 @@ async fn full_run(pv: bool) {
     let td = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let gw = wrap(&t, "gh", &td.join("fake-gh.py"));
     let cw = wrap(&t, "claude", &td.join("fake-claude.py"));
+    let gitw = wrap(&t, "git-f05", &td.join("fake-git-f05.py"));
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -168,6 +169,8 @@ async fn full_run(pv: bool) {
         ("APOLLO_OFFICE_FAST", "1".into()),
         ("FAKE_GH_DIR", fk.display().to_string()),
         ("FAKE_GH_PRIVATE", if pv { "1".into() } else { "0".into() }),
+        ("APOLLO_OFFICE_GIT", gitw.display().to_string()),
+        ("FAKE_GH_FORK", if pv { "0".into() } else { "1".into() }),
         (
             "FAKE_GH_FAIL_RECEIPT_ONCE",
             if pv { "1".into() } else { "0".into() },
@@ -446,6 +449,33 @@ async fn full_run(pv: bool) {
             "recovery must verify the original PR again"
         );
     }
+    if !pv {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|args| args.starts_with(&[
+                    "api".into(),
+                    "-X".into(),
+                    "POST".into(),
+                    "repos/o/r/forks".into(),
+                ]))
+                .count(),
+            1,
+            "fork creation must not be replayed"
+        );
+        assert!(fk.join("fork-receipt-fault.json").is_file());
+        assert_eq!(
+            std::fs::read_dir(fk.join("push-dispatches"))
+                .unwrap()
+                .count(),
+            1,
+            "push must not be dispatched twice, even if a retry would be a no-op"
+        );
+        assert!(fk.join("push-receipt-fault").is_file());
+        assert!(fk.join("push-observation-fault").is_file());
+        assert!(fk.join("push-recovery-observed").is_file());
+    }
+    assert_eq!(ps[0]["head_repo"], if pv { "o/r" } else { "tester/r" });
     assert_eq!(ps[0]["base"], "main");
     assert_eq!(ps[0]["title"], "Make add sum its arguments");
     let submitted_body = ps[0]["body"].as_str().unwrap();
@@ -457,10 +487,25 @@ async fn full_run(pv: bool) {
     );
     let br = ps[0]["head"].as_str().unwrap().to_string();
     assert!(br.starts_with("fix/1-"), "{br}");
+    let published = rm.join(if pv { "o/r.git" } else { "tester/r.git" });
+    if !pv {
+        let source_branch = Command::new("git")
+            .args([
+                "--git-dir",
+                &rm.join("o/r.git").display().to_string(),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{br}"),
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(source_branch.code(), Some(1), "source must not be pushed");
+    }
     let o = Command::new("git")
         .args([
             "--git-dir",
-            &rm.join("o/r.git").display().to_string(),
+            &published.display().to_string(),
             "log",
             "-1",
             "--format=%B",
@@ -484,7 +529,7 @@ async fn full_run(pv: bool) {
     let o = Command::new("git")
         .args([
             "--git-dir",
-            &rm.join("o/r.git").display().to_string(),
+            &published.display().to_string(),
             "show",
             &format!("{br}:add.sh"),
         ])
