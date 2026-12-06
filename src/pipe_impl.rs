@@ -917,8 +917,34 @@ fn persist_recovery_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&st
     Ok(())
 }
 
+// A disabled host must not turn a reserved checkout into fresh work.
+// Fresh preparation may use another host; a pinned candidate must wait.
+fn protect_job_probe_result(j: &Job, result: R<()>) -> R<()> {
+    match result {
+        Err(X::Back(reason)) if j.st == "submit" || j.d["rs"] == true
+            || j.d["rp"] == true || prepared_checkpoint(j)
+            || has_staged_checkpoint(j) || j.d["pr_ci_checkpoint"].is_object() =>
+        {
+            Err(X::Defer(format!("{reason}; reserved checkout preserved")))
+        }
+        other => other,
+    }
+}
+
+async fn job_network_probe(a: &Ax, j: &Job) -> R<()> {
+    kill(a, j)?;
+    let host = j.h();
+    let configured = crate::sh::try_ho(a, &host)
+        .map_err(|error| X::Defer(format!("Worker configuration unavailable: {error}")))?;
+    if !configured.is_some_and(|worker| worker.on) {
+        return protect_job_probe_result(j, Err(X::Back(format!("{host} left the office"))));
+    }
+    let result = crate::net::need_once_checked(a, &["gh", &host], || kill(a, j)).await;
+    protect_job_probe_result(j, result)
+}
+
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
-    crate::net::need_once_checked(a, &[&j.h(), "gh"], || kill(a, j)).await?;
+    job_network_probe(a, j).await?;
     if j.d["rp"] == true {
         if restore_prepared_checkout(a, j).await? {
             a.say(
@@ -4781,7 +4807,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         &format!("pre-push gate for {}", j.tag()),
         Some(j.id),
     );
-    crate::net::need_once_checked(a, &["gh", &j.h()], || kill(a, j)).await?;
+    job_network_probe(a, j).await?;
     if j.kind != "fix" {
         let p = ghj(
             &[
@@ -5575,7 +5601,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     if let Some(checkpoint) = load_submit_publication(&a.db,j).map_err(|e| X::Defer(format!("publication checkpoint unavailable: {e}")))? {
         return recover_submit_publication(a,j,&checkpoint).await;
     }
-    crate::net::need_once_checked(a, &["gh", &j.h()], || kill(a, j)).await?;
+    job_network_probe(a, j).await?;
     // The original bound SHA must also survive checkpoint/recovery paths.
     check_review_checkout(j,&j.s("old"))?;
     let f = j.d["f"].clone();
@@ -5947,9 +5973,9 @@ fn stage_can_defer(a: &Ax, j: &Job, w: &str) -> R<bool> {
         || pr_ci_checkpoint(&current).is_some())
 }
 
-async fn stage<T, F, Fu>(a: &Ax, j: &Job, w: &str, mut f: F) -> R<T>
+async fn stage<T, F, Fu>(a: &Ax, j: &Job, w: &str, f: F) -> R<T>
 where
-    F: FnMut() -> Fu,
+    F: FnOnce() -> Fu,
     Fu: std::future::Future<Output = R<T>>,
 {
     kill(a, j)?;
