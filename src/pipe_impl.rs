@@ -5484,6 +5484,7 @@ async fn stable_publication_number(repo: &str, publication: &Value) -> R<Option<
 }
 
 async fn recover_submit_publication(a: &Ax, j: &mut Job, original: &Value) -> R<(String,i64)> {
+    submission_intent_current(a,j)?;
     let mut resolved = original.clone();
     if original.get("identity").is_some() && original["identity"] != publication_job_identity(j) {
         return Err(X::Defer("Publication job identity changed; no resend".into()));
@@ -5972,6 +5973,13 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     // Every path, including recovery/resume, must pass this boundary before any
     // squash, push or GitHub request. A resumed job is not an approval grant.
     if needs_owner_approval(a,j) {
+        if j.d.get("fix_push_intent").is_some()
+            || load_submit_publication(&a.db,j)
+                .map_err(|error| X::Defer(format!("Publication checkpoint unavailable: {error}")))?
+                .is_some()
+        {
+            return Err(X::Defer("Publication reconciliation authorization changed; retain existing intent".into()));
+        }
         // Do not expose approval until the preview is complete.
         let f = j.d["f"].clone();
         let ci = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
