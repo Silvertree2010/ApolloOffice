@@ -93,7 +93,18 @@ if a[0] == "api":
               "user": pr.get("user", {"login": "tester"})}
              for pr in ld("prs.json", [])])
     if p.startswith(f"repos/{R}/pulls?state=open&"):
-        out([rest_pr(pr) for pr in ld("prs.json", []) if pr.get("state", "open") == "open"])
+        rows = [rest_pr(pr) for pr in ld("prs.json", []) if pr.get("state", "open") == "open"]
+        # Count only completed observations of the publication inventory after
+        # the simulated successful creation lost its response.
+        if (p == f"repos/{R}/pulls?state=open&sort=created&direction=asc&per_page=100"
+                and "--paginate" in a
+                and os.path.exists(os.path.join(D, "creation-receipt-fault.json"))
+                and any(pr["number"] == 100 for pr in rows)):
+            observations = os.path.join(D, "creation-recovery-inventories")
+            os.makedirs(observations, exist_ok=True)
+            with open(os.path.join(observations, call_id), "x"):
+                pass
+        out(rows)
     if p.startswith(f"repos/{R}/pulls/"):
         # Exercise a transient verification failure after successful creation.
         # Only the private fixture opts in; record the fault before returning.
@@ -148,6 +159,13 @@ if a[:2] == ["pr", "create"]:
     n = 100 + len(ps)
     ps.append({"number": n, "url": f"https://github.com/{R}/pull/{n}", "head": opt("--head"), "base": opt("--base"), "title": opt("--title"), "body": body, "headRepositoryOwner": {"login": "tester"}})
     sv("prs.json", ps)
+    marker = os.path.join(D, "creation-receipt-fault.json")
+    if os.environ.get("FAKE_GH_FAIL_CREATION_RECEIPT") == "1" and not os.path.exists(marker):
+        # The remote mutation already happened: withhold the PR number and
+        # URL, then fail as an interrupted transport would.
+        sv("creation-receipt-fault.json", {"number": n})
+        sys.stderr.write("injected connection loss after PR creation")
+        sys.exit(1)
     print(f"https://github.com/{R}/pull/{n}")
     sys.exit(0)
 if a[:2] == ["pr", "view"]:

@@ -172,6 +172,10 @@ async fn full_run(pv: bool) {
             "FAKE_GH_FAIL_RECEIPT_ONCE",
             if pv { "1".into() } else { "0".into() },
         ),
+        (
+            "FAKE_GH_FAIL_CREATION_RECEIPT",
+            if pv { "1".into() } else { "0".into() },
+        ),
     ];
     let mut server = K(Command::new(exe)
         .args([
@@ -417,6 +421,18 @@ async fn full_run(pv: bool) {
         "retry must not create another PR"
     );
     if pv {
+        let creation_fault: Value = serde_json::from_str(
+            &std::fs::read_to_string(fk.join("creation-receipt-fault.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(creation_fault["number"], 100);
+        assert!(
+            std::fs::read_dir(fk.join("creation-recovery-inventories"))
+                .unwrap()
+                .count()
+                >= 2,
+            "lost creation response must be reconciled by two subsequent inventories"
+        );
         let fault: Value =
             serde_json::from_str(&std::fs::read_to_string(fk.join("receipt-fault.json")).unwrap())
                 .unwrap();
