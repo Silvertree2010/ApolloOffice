@@ -4552,6 +4552,120 @@ mod t {
         assert_eq!(db.n("select count(*) from prs",pa![]),0);
     }
 
+    #[tokio::test]
+    async fn fix_push_intent_preserves_exact_candidate_and_rejects_replacement() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)",pa![]);
+        let sha = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let base = "c".repeat(40);
+        let id = db.jnew("o/r",1,"fix","fixture","","submit","",json!({
+            "h":"local","br":"fix/1","mn":"main","base":base,"ap":true,
+            "ci_tree":tree,"ci_verified_at":1,"publish_tree":tree,"ci_infra_attempts":2
+        }),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let mut job = a.db.jg(id).unwrap();
+        let mut data = job.d.clone();
+        data["publication_actor"] = json!({"identity":publication_job_identity(&job),"account_id":9,"source_id":12});
+        persist_recovery_metadata(&a,&mut job,data,None).unwrap();
+        let publication = json!({"job":id,"head":"o/r","branch":"fix/1","base_branch":"main",
+                                 "head_sha":sha,"test_cmd":"true","tests":["regression"]});
+        persist_fix_push_intent(&a,&mut job,"Title","Body",&publication).unwrap();
+        let intent = job.d["fix_push_intent"].clone();
+        assert_eq!(fix_push_publication(&job,&intent).unwrap(),publication);
+        assert!(persist_fix_push_intent(&a,&mut job,"Title","Body",&publication).is_err());
+        let observed = a.db.observe_retry(id).unwrap();
+        let mut retry = observed.job.clone();
+        let delay = deferred_delay(&mut retry,true,false,false);
+        a.db.defer_host_retry(&observed,&retry,now()+delay,"push unconfirmed").unwrap();
+        recover(&a).unwrap();
+        let waiting = a.db.jg(id).unwrap();
+        assert_eq!(waiting.st,"submit");
+        assert_eq!(waiting.d["fix_push_intent"],intent);
+        assert_eq!(waiting.d["ap"],true);
+        assert_eq!(waiting.d["ci_infra_attempts"],2);
+        let mut replacement = waiting.clone();
+        replacement.t0 += 1;
+        assert!(fix_push_publication(&replacement,&intent).is_err());
+        let mut changed = waiting.clone();
+        changed.d["publish_tree"] = json!("d".repeat(40));
+        assert!(fix_push_publication(&changed,&intent).is_err());
+        let mut other = intent.clone();
+        other["publication"]["head"] = json!("other/r");
+        assert!(fix_push_publication(&waiting,&other).is_err());
+        // A policy change during resume must not turn a recorded push into
+        // a fresh approval preview or clean its reserved checkout.
+        a.db.run("update rp set mode='ask' where full='o/r'",pa![]);
+        let mut revoked = waiting.d.clone();
+        revoked["ap"] = json!(false);
+        a.db.jset(id,&[("d",revoked)]);
+        let mut job = a.db.jg(id).unwrap();
+        assert!(matches!(submit(&a,&mut job).await,Err(X::Defer(reason)) if reason.contains("authorization changed")));
+        assert_eq!(a.db.jg(id).unwrap().st,"submit");
+        assert_eq!(a.db.jg(id).unwrap().d["fix_push_intent"],intent);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fork_dispatch_is_once_and_reconciles_exact_parent_and_account() {
+        let _lock = lock_provider_command_env().await;
+        let directory = std::env::temp_dir().join(format!("apollo-fork-{}",hex::encode(rand::random::<[u8;8]>())));
+        std::fs::create_dir_all(&directory).unwrap();
+        let github = directory.join("gh");
+        let marker = directory.join("calls");
+        let stage_file = directory.join("stage");
+        std::fs::write(&stage_file,"absent").unwrap();
+        std::fs::write(&github,r##"#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["APOLLO_FORK_CALLS"],"a") as f:
+    f.write(" ".join(args)+"\n")
+stage = Path(os.environ["APOLLO_FORK_STAGE"]).read_text()
+if args == ["api","user"]:
+    print(json.dumps({"login":"worker","id":9}))
+elif args == ["api","repos/o/r"]:
+    print(json.dumps({"full_name":"o/r","id":12,"permissions":{"push":False}}))
+elif args == ["api","repos/worker/r"]:
+    if stage == "absent":
+        print("gh: Not Found (HTTP 404)",file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"full_name":"worker/r","fork":True,"owner":{"id":9},
+          "parent":{"id":12 if stage=="healthy" else 99,"full_name":"o/r"},
+          "permissions":{"push":True},"archived":False,"disabled":False}))
+elif args[:4] == ["api","-X","POST","repos/o/r/forks"]:
+    print("connection lost",file=sys.stderr)
+    sys.exit(1)
+else:
+    sys.exit(99)
+"##).unwrap();
+        std::fs::set_permissions(&github,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _gh = EnvVarGuard::set("APOLLO_OFFICE_GH",github.as_os_str());
+        let _calls = EnvVarGuard::set("APOLLO_FORK_CALLS",marker.as_os_str());
+        let _stage = EnvVarGuard::set("APOLLO_FORK_STAGE",stage_file.as_os_str());
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)",pa![]);
+        let id = db.jnew("o/r",1,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,directory.clone(),1,"x".into()));
+        let mut job = a.db.jg(id).unwrap();
+        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
+        assert_eq!(job.d["fork_intent"]["target"],"worker/r");
+        recover(&a).unwrap();
+        let mut job = a.db.jg(id).unwrap();
+        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
+        std::fs::write(&stage_file,"wrong").unwrap();
+        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
+        std::fs::write(&stage_file,"healthy").unwrap();
+        assert_eq!(fix_publication_destination(&a,&mut job,true).await.unwrap(),"worker/r");
+        assert_eq!(fix_publication_destination(&a,&mut job,false).await.unwrap(),"worker/r");
+        std::fs::write(&stage_file,"absent").unwrap();
+        assert!(matches!(fix_publication_destination(&a,&mut job,false).await,Err(X::Defer(_))));
+        let calls = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
+        assert_eq!(job.d["ap"],true);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn submitted_pr_inventory_rejects_ambiguous_and_incomplete_targets() {
         let (_,_,publication,remote) = submission_fixture();
