@@ -5728,6 +5728,25 @@ async fn job_need(a: &Ax, j: &Job, w: &str, keys: &[&str]) -> R<()> {
     crate::net::need_checked(a, w, keys, || kill(a, j), |ms| job_wait(a, j, ms)).await
 }
 
+// Only defer transient submission errors at a boundary the scheduler can
+// actually resume. A gate that changed its candidate must not reuse stale proof.
+fn submission_stage_can_defer(a: &Ax, j: &Job) -> R<bool> {
+    let current = a.db.observe_retry(j.id)
+        .map_err(|error| X::Defer(format!("Submission retry checkpoint unavailable: {error}")))?
+        .job;
+    if current.repo != j.repo || current.kind != j.kind || current.num != j.num
+        || current.pr != j.pr || current.t0 != j.t0 {
+        return Err(X::Defer("Submission retry identity changed".into()));
+    }
+    kill(a, &current)?;
+    if current.h().is_empty() || current.s("br").is_empty() {
+        return Ok(false);
+    }
+    Ok(current.st == "submit"
+        || (current.st == "gate" && current.d == j.d
+            && (j.st == "submit" || verified_checkpoint(&current))))
+}
+
 async fn stage<T, F, Fu>(a: &Ax, j: &Job, w: &str, mut f: F) -> R<T>
 where
     F: FnMut() -> Fu,
@@ -5737,6 +5756,11 @@ where
     loop {
         match f().await {
             Ok(v) => return Ok(v),
+            Err(X::Lim(m)) | Err(X::Net(m))
+                if w == "submit" && submission_stage_can_defer(a, j)? =>
+            {
+                return Err(X::Defer(m));
+            }
             Err(X::Lim(m)) | Err(X::Net(m)) if k < 8 && !crate::routing::enabled(a) => {
                 k += 1;
                 a.say(w, &format!("waiting: {}", crate::sh::head(&m, 120)), None);
