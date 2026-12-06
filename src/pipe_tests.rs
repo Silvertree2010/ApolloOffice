@@ -4565,6 +4565,9 @@ mod t {
         }),None,0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
         let mut job = a.db.jg(id).unwrap();
+        let mut data = job.d.clone();
+        data["publication_actor"] = json!({"identity":publication_job_identity(&job),"account_id":9,"source_id":12});
+        persist_recovery_metadata(&a,&mut job,data,None).unwrap();
         let publication = json!({"job":id,"head":"o/r","branch":"fix/1","base_branch":"main",
                                  "head_sha":sha,"test_cmd":"true","tests":["regression"]});
         persist_fix_push_intent(&a,&mut job,"Title","Body",&publication).unwrap();
@@ -4635,15 +4638,18 @@ else:
         let id = db.jnew("o/r",1,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db,directory.clone(),1,"x".into()));
         let mut job = a.db.jg(id).unwrap();
-        assert!(matches!(fix_publication_destination(&a,&mut job).await,Err(X::Defer(_))));
+        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
         assert_eq!(job.d["fork_intent"]["target"],"worker/r");
         recover(&a).unwrap();
         let mut job = a.db.jg(id).unwrap();
-        assert!(matches!(fix_publication_destination(&a,&mut job).await,Err(X::Defer(_))));
+        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
         std::fs::write(&stage_file,"wrong").unwrap();
-        assert!(matches!(fix_publication_destination(&a,&mut job).await,Err(X::Defer(_))));
+        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
         std::fs::write(&stage_file,"healthy").unwrap();
-        assert_eq!(fix_publication_destination(&a,&mut job).await.unwrap(),"worker/r");
+        assert_eq!(fix_publication_destination(&a,&mut job,true).await.unwrap(),"worker/r");
+        assert_eq!(fix_publication_destination(&a,&mut job,false).await.unwrap(),"worker/r");
+        std::fs::write(&stage_file,"absent").unwrap();
+        assert!(matches!(fix_publication_destination(&a,&mut job,false).await,Err(X::Defer(_))));
         let calls = std::fs::read_to_string(&marker).unwrap();
         assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
         assert_eq!(job.d["ap"],true);
