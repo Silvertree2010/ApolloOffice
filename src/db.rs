@@ -35,6 +35,13 @@ pub struct RetryObservation {
     updated_at: i64,
 }
 
+impl RetryObservation {
+    // Read-only compare-and-swap token for guarded recovery transitions.
+    pub(crate) fn version(&self) -> (&str, i64) {
+        (&self.raw_data, self.updated_at)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HunterFinding {
     Queued,
