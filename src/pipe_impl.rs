@@ -5497,7 +5497,8 @@ async fn recover_submit_publication(a: &Ax, j: &mut Job, original: &Value) -> R<
         {
             return Err(X::Defer("PR creation intent identity unavailable; no resend".into()));
         }
-        let number = stable_publication_number(&j.repo,publication).await?
+        let number = stable_publication_number(&j.repo,publication).await
+            .map_err(|error| X::Defer(format!("PR creation inventory unavailable; no resend: {error}")))?
             .ok_or_else(|| X::Defer("PR creation not yet confirmed; read-only reconciliation; no resend".into()))?;
         kill(a,j)?;
         save_submit_number(&a.db,j,&mut resolved,number)
@@ -5770,7 +5771,7 @@ fn submission_intent_current(a: &Ax, j: &Job) -> R<()> {
     Ok(())
 }
 
-async fn fix_publication_destination(a: &Ax, j: &mut Job) -> R<String> {
+async fn fix_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) -> R<String> {
     submission_intent_current(a,j)?;
     let actor = ghj(&["api","user"],60).await.map_err(X::Defer)?;
     let login = actor["login"].as_str().unwrap_or("");
@@ -5789,9 +5790,24 @@ async fn fix_publication_destination(a: &Ax, j: &mut Job) -> R<String> {
     }
     let direct = source["permissions"]["push"].as_bool()
         .ok_or_else(|| X::Defer("Source repository permission unavailable".into()))?;
+    let identity = json!({"identity":publication_job_identity(j),"account_id":actor_id,"source_id":source_id});
+    if let Some(recorded) = j.d.get("publication_actor") {
+        if recorded != &identity {
+            return Err(X::Defer("Publication account or source identity changed; no resend".into()));
+        }
+    } else if allow_create {
+        let mut next = j.d.clone();
+        next["publication_actor"] = identity;
+        persist_recovery_metadata(a,j,next,None)?;
+    } else {
+        return Err(X::Defer("Publication account identity missing; no resend".into()));
+    }
     let prior = j.d.get("fork_intent").cloned();
     if direct && prior.is_none() {
         return Ok(j.repo.clone());
+    }
+    if !allow_create && prior.is_none() {
+        return Err(X::Defer("Publication destination permission changed; no new fork during reconciliation".into()));
     }
     if target.eq_ignore_ascii_case(&j.repo) {
         return Err(X::Defer("Cannot establish a separate authorized fork".into()));
@@ -5848,7 +5864,11 @@ fn fix_push_publication(j: &Job, intent: &Value) -> R<Value> {
     let sha = publication["head_sha"].as_str().unwrap_or("");
     let tree = intent["tree"].as_str().unwrap_or("");
     let expected_head = j.d["fork_intent"]["target"].as_str().unwrap_or(&j.repo);
+    let actor = &j.d["publication_actor"];
     if j.kind != "fix" || intent["identity"] != publication_job_identity(j)
+        || intent["actor"] != *actor || actor["identity"] != publication_job_identity(j)
+        || !actor["account_id"].as_i64().is_some_and(|id| id > 0)
+        || !actor["source_id"].as_i64().is_some_and(|id| id > 0)
         || publication["job"] != j.id || publication["branch"] != j.s("br")
         || publication["base_branch"] != j.s("mn") || intent["base"] != j.s("base")
         || !crate::db::valid_git_sha(&j.s("base"))
@@ -5866,7 +5886,7 @@ fn persist_fix_push_intent(a: &Ax, j: &mut Job, title: &str, body: &str, publica
     if j.d.get("fix_push_intent").is_some() {
         return Err(X::Defer("Existing push intent must be reconciled; no resend".into()));
     }
-    let intent = json!({"identity":publication_job_identity(j),"publication":publication,
+    let intent = json!({"identity":publication_job_identity(j),"actor":j.d["publication_actor"],"publication":publication,
                        "tree":j.s("publish_tree"),"base":j.s("base"),"title":title,"body":body});
     fix_push_publication(j,&intent)?;
     let mut next = j.d.clone();
@@ -5879,6 +5899,9 @@ async fn recover_fix_push(a: &Ax, j: &mut Job) -> R<(String,i64)> {
     let intent = j.d["fix_push_intent"].clone();
     let publication = fix_push_publication(j,&intent)?;
     let head = publication["head"].as_str().unwrap_or("");
+    if fix_publication_destination(a,j,false).await? != head {
+        return Err(X::Defer("Publication destination changed during reconciliation; no resend".into()));
+    }
     let branch = j.s("br");
     let sha = publication["head_sha"].as_str().unwrap_or("");
     let url = format!("{}{}.git",gitb(),head);
@@ -6065,7 +6088,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         return Ok((String::new(), 0));
     }
     let hr = if j.kind == "fix" {
-        fix_publication_destination(a,j).await?
+        fix_publication_destination(a,j,true).await?
     } else {
         j.s("head")
     };
