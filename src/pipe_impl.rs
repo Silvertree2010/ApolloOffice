@@ -934,12 +934,22 @@ fn protect_job_probe_result(j: &Job, result: R<()>) -> R<()> {
 async fn job_network_probe(a: &Ax, j: &Job) -> R<()> {
     kill(a, j)?;
     let host = j.h();
-    let configured = crate::sh::try_ho(a, &host)
-        .map_err(|error| X::Defer(format!("Worker configuration unavailable: {error}")))?;
-    if !configured.is_some_and(|worker| worker.on) {
+    if host.trim().is_empty() {
+        return Err(X::Defer("Worker identity missing; reconciliation required".into()));
+    }
+    let enabled = || -> R<bool> {
+        crate::sh::try_ho(a, &host)
+            .map(|configured| configured.is_some_and(|worker| worker.on))
+            .map_err(|error| X::Defer(format!("Worker configuration unavailable: {error}")))
+    };
+    if !enabled()? {
         return protect_job_probe_result(j, Err(X::Back(format!("{host} left the office"))));
     }
     let result = crate::net::need_once_checked(a, &["gh", &host], || kill(a, j)).await;
+    kill(a, j)?;
+    if !enabled()? {
+        return protect_job_probe_result(j, Err(X::Back(format!("{host} left the office"))));
+    }
     protect_job_probe_result(j, result)
 }
 
