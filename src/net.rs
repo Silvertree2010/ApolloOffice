@@ -357,19 +357,28 @@ pub async fn need_once_checked<C>(a: &Ax, ks: &[&str], check: C) -> R<()>
 where
     C: Fn() -> R<()>,
 {
-    need_once_checked_with(a, ks, |keys| async move { probe(a, &keys).await }, check).await
+    checked_probe(check, need_once(a, ks)).await
 }
 
+async fn checked_probe<C, Fut>(check: C, probe: Fut) -> R<()>
+where
+    C: Fn() -> R<()>,
+    Fut: std::future::Future<Output = R<()>>,
+{
+    check()?;
+    let result = probe.await;
+    check()?;
+    result
+}
+
+#[cfg(test)]
 async fn need_once_checked_with<F, Fut, C>(a: &Ax, ks: &[&str], probe_keys: F, check: C) -> R<()>
 where
     F: Fn(Vec<String>) -> Fut,
     Fut: std::future::Future<Output = ()>,
     C: Fn() -> R<()>,
 {
-    check()?;
-    let result = need_once_with(a, ks, probe_keys).await;
-    check()?;
-    result
+    checked_probe(check, need_once_with(a, ks, probe_keys)).await
 }
 
 async fn need_once_with<F, Fut>(a: &Ax, ks: &[&str], probe_keys: F) -> R<()>
