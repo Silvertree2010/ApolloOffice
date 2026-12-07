@@ -1921,7 +1921,8 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         } else {
             let reason = "a PR não é uma branch própria do repositório ou faltam permissões";
             // A diagnostic must not erase a durable, possibly in-flight attempt.
-            a.db.ks(
+            crate::steward::record_diagnostic(
+                a,
                 &format!("steward:update_blocked:{repo}#{number}"),
                 &json!({
                     "status":"blocked",
@@ -2215,7 +2216,8 @@ pub async fn run(
         Ok(true) => return, // Re-read the base on the next scan.
         Ok(false) => {}
         Err(error) => {
-            a.db.ks(
+            crate::steward::record_diagnostic(
+                a,
                 &format!("steward:merge_error:{repo}"),
                 &json!({"phase":"merge_reconciliation","at":crate::db::now(),"reason":crate::sh::head(&error, 500)}),
             );
@@ -2229,7 +2231,8 @@ pub async fn run(
         // Observing a previous branch update does not authorize a new effect.
         if let Some(number) = pr["number"].as_i64().filter(|n| *n > 0) {
             if let Err(error) = reconcile_branch_update(a, repo, number).await {
-                a.db.ks(
+                crate::steward::record_diagnostic(
+                    a,
                     &format!("steward:merge_error:{repo}"),
                     &json!({"pr":number,"phase":"reconciliation","at":crate::db::now(),"reason":crate::sh::head(&error, 500)}),
                 );
@@ -2257,7 +2260,8 @@ pub async fn run(
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
-                a.db.ks(
+                crate::steward::record_diagnostic(
+                    a,
                     &format!("steward:merge_error:{repo}"),
                     &json!({"pr":pr["number"],"phase":"merge","at":crate::db::now(),"reason":crate::sh::head(&error, 500)}),
                 );

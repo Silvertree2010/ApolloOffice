@@ -2183,9 +2183,55 @@ pub async fn run(a: Ax) {
     }
 }
 
+/// Persists a Steward diagnostic. The decision it explains has already
+/// failed closed; a failed write must still leave a visible trace.
+pub(crate) fn record_diagnostic(a: &Ax, key: &str, value: &Value) -> bool {
+    match a.db.try_ks(key, value) {
+        Ok(()) => true,
+        Err(error) => {
+            let message = format!("Steward diagnostic {key} not persisted: {error}");
+            eprintln!("{message}");
+            a.say("watcher", &message, None);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steward_diagnostic_write_failure_is_reported_not_swallowed() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let key = "steward:merge_error:o/r";
+        assert!(record_diagnostic(&a, key, &json!({"phase":"merge"})));
+        assert_eq!(a.db.try_kg(key).unwrap().unwrap()["phase"], "merge");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table kv rename to unavailable_kv")
+            .unwrap();
+        assert!(!record_diagnostic(
+            &a,
+            key,
+            &json!({"phase":"reconciliation"})
+        ));
+        assert!(a.lv.lock().unwrap().w["watcher"]
+            .say
+            .contains("not persisted"));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_kv rename to kv")
+            .unwrap();
+        assert_eq!(a.db.try_kg(key).unwrap().unwrap()["phase"], "merge");
+    }
 
     #[test]
     fn comment_authority_preserves_association_and_exact_review_permission() {

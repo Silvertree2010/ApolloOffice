@@ -546,3 +546,5 @@ A libertação da lane deve ser independente de SQLite e usar a identidade imut�
 
 
 **Lição F04.1 — leitura estreita para verificações de identidade:** substituir `jg()` por um leitor estrito que decodifica todo o payload muda o diagnóstico de caminhos que só precisam de uma coluna (um `d` malformado passava a parecer falha de leitura do job e ocultava o diagnóstico de classificação). Para verificar identidade/repositório, ler só as colunas necessárias com `Result<Option<_>>`; reservar o leitor integral estrito para quem consome o payload.
+
+**Lição F04.1 — diagnóstico de uma recusa também é operação crítica:** falhar fechado sem persistir a causa deixa o operador sem saber porque nada avança. Escritas de diagnóstico usam `try_ks` com fallback visível (stderr + atividade), sem converter a falha de escrita numa nova decisão.

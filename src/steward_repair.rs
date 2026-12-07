@@ -455,7 +455,8 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value]) {
             Ok(true) => break,
             Ok(false) => {}
             Err(error) => {
-                a.db.ks(
+                crate::steward::record_diagnostic(
+                    a,
                     &format!("steward:repair_error:{repo}"),
                     &json!({"at":now(),"pr":pr["number"],"error":crate::sh::head(&error,500)}),
                 );
