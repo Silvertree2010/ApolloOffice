@@ -494,14 +494,24 @@ pub fn lesson(a: &Ax, job: i64, reviewer: &str, finding: &Value, evidence: &str,
     }
     use sha2::{Digest, Sha256};
     let diff_sha = hex::encode(Sha256::digest(diff.as_bytes()));
-    let source = a.db.jg(job);
+    // A missing job still stages an unattributed lesson; a failed read must
+    // not be recorded as if the job had no repository or proof.
+    let source = match a.db.try_jg(job) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("supervised lesson for job {job} skipped: job read failed: {error}");
+            return;
+        }
+    };
     let record = json!({"status":"pending_review","objective_verified":false,"job":job,
         "repo":source.as_ref().map(|j|j.repo.as_str()),
         "source_sha":source.as_ref().and_then(|j|j.d["proof"]["fix_commit"].as_str()),
         "reviewer":reviewer,"finding":finding,"evidence":crate::sh::head(evidence,6000),"diff_sha256":diff_sha,
         "t":crate::db::now(),"origin":"apollo_subscription_review","promotion":"manual_review_required"});
     let id = hex::encode(Sha256::digest(record.to_string().as_bytes()));
-    a.db.ks(&format!("lesson:{job}:{id}"), &record);
+    if let Err(error) = a.db.try_ks(&format!("lesson:{job}:{id}"), &record) {
+        eprintln!("supervised lesson for job {job} not persisted: {error}");
+    }
 }
 
 fn valid_hash(value: &Value, length: usize) -> bool {
@@ -956,6 +966,50 @@ mod tests {
         review_lesson(&a, &key, "approve", "owner rule", 7).unwrap();
         assert_eq!(a.db.kg(&key)["status"], "approved");
         assert_eq!(a.db.kg(&key)["owner_rule"], "owner rule");
+    }
+
+    #[test]
+    fn lesson_is_not_staged_unattributed_when_job_read_fails() {
+        let a = app();
+        let id = a.db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "review",
+            "",
+            json!({"proof":{"fix_commit":"abc"}}),
+            None,
+            0.0,
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        lesson(&a, id, "codex:", &json!({"ok":false}), "exit 1", "diff");
+        let staged = |a: &Ax| {
+            a.db.try_n(
+                "select count(*) from kv where k like 'lesson:%'",
+                crate::pa![],
+            )
+            .unwrap()
+        };
+        assert_eq!(staged(&a), 0, "unreadable job must not stage repo:null");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_jobs rename to jobs")
+            .unwrap();
+        lesson(&a, id, "codex:", &json!({"ok":false}), "exit 1", "diff");
+        assert_eq!(staged(&a), 1);
+        let row =
+            a.db.try_all("select v from kv where k like 'lesson:%'", crate::pa![])
+                .unwrap();
+        let v: Value = serde_json::from_str(row[0]["v"].as_str().unwrap()).unwrap();
+        assert_eq!(v["repo"], "o/r");
+        assert_eq!(v["source_sha"], "abc");
     }
 
     #[test]

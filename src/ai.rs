@@ -158,10 +158,34 @@ pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
 }
 
 pub fn rbud(a: &Ax, j: Option<i64>) -> Option<String> {
-    let Some(job) = a.db.jg(j?) else {
-        return Some("provider job context unavailable".into());
-    };
-    repo_budget(a, &job.repo)
+    match job_repo(a, j?) {
+        Ok(repo) => repo_budget(a, &repo),
+        Err(reason) => Some(reason),
+    }
+}
+
+/// Repository of a provider job. A failed read is reported as a database
+/// condition, never as a missing job or a changed repository.
+fn job_repo(a: &Ax, id: i64) -> Result<String, String> {
+    match a.db.try_job_repo(id) {
+        Ok(Some(repo)) => Ok(repo),
+        Ok(None) => Err("provider job context unavailable".into()),
+        Err(error) => Err(format!(
+            "provider job context read failed; waiting for database recovery: {error}"
+        )),
+    }
+}
+
+/// Confirms that the job still belongs to `repo` before provider admission.
+/// A missing or reassigned job is a context change; a failed read is not.
+fn job_repo_matches(a: &Ax, id: i64, repo: &str) -> Result<(), String> {
+    match a.db.try_job_repo(id) {
+        Ok(Some(current)) if current == repo => Ok(()),
+        Ok(_) => Err("provider repository context changed".into()),
+        Err(error) => Err(format!(
+            "provider job context read failed; waiting for database recovery: {error}"
+        )),
+    }
 }
 
 fn repo_budget(a: &Ax, r: &str) -> Option<String> {
@@ -285,17 +309,11 @@ fn reserve_cost_with_class(
 ) -> R<crate::db::ProviderUsageReceipt> {
     let repo = match (&request.repo, request.job) {
         (Some(repo), Some(job)) => {
-            if a.db.jg(job).as_ref().map(|value| value.repo.as_str()) != Some(repo.as_str()) {
-                return Err(X::Defer("provider repository context changed".into()));
-            }
+            job_repo_matches(a, job, repo).map_err(X::Defer)?;
             repo.clone()
         }
         (Some(repo), None) => repo.clone(),
-        (None, Some(job)) => {
-            a.db.jg(job)
-                .map(|value| value.repo)
-                .ok_or_else(|| X::Defer("provider job context unavailable".into()))?
-        }
+        (None, Some(job)) => job_repo(a, job).map_err(X::Defer)?,
         (None, None) => String::new(),
     };
     let subscription = matches!(crate::prov::parse(&request.md).0, "cc" | "codex");
@@ -456,9 +474,7 @@ fn owner_admission(a: &Ax, job: Option<i64>, repo: Option<&str>) -> R<()> {
     }
     if let Some(repo) = repo {
         if let Some(id) = job {
-            if a.db.jg(id).as_ref().map(|j| j.repo.as_str()) != Some(repo) {
-                return Err(X::Defer("provider repository context changed".into()));
-            }
+            job_repo_matches(a, id, repo).map_err(X::Defer)?;
         }
         if let Some(reason) = repo_budget(a, repo) {
             return Err(X::Defer(reason));
@@ -1635,6 +1651,84 @@ mod t {
             Ok(Err(X::Defer(reason))) if reason == "provider job context unavailable"
         ));
         assert_eq!(a.db.kg(key), cooldown);
+    }
+
+    #[test]
+    fn provider_job_context_distinguishes_read_failure_from_absence_or_change() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let id = a.db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        a.db.run(
+            "insert or ignore into rp(full,ci) values('o/r','true')",
+            crate::pa![],
+        );
+        a.db.run("update rp set bud=0 where full='o/r'", crate::pa![]);
+        assert_eq!(a.db.try_jg(id).unwrap().unwrap().repo, "o/r");
+        assert!(a.db.try_jg(id + 1).unwrap().is_none());
+        assert_eq!(a.db.try_job_repo(id).unwrap().as_deref(), Some("o/r"));
+        assert!(a.db.try_job_repo(id + 1).unwrap().is_none());
+        assert!(rbud(&a, Some(id)).is_none());
+        assert!(owner_admission(&a, Some(id), Some("o/r")).is_ok());
+        assert_eq!(
+            rbud(&a, Some(id + 1)).as_deref(),
+            Some("provider job context unavailable")
+        );
+        assert!(matches!(
+            owner_admission(&a, Some(id), Some("other/r")),
+            Err(X::Defer(reason)) if reason == "provider repository context changed"
+        ));
+        assert!(matches!(
+            owner_admission(&a, Some(id + 1), Some("o/r")),
+            Err(X::Defer(reason)) if reason == "provider repository context changed"
+        ));
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        assert!(a.db.try_jg(id).is_err());
+        assert!(a.db.try_job_repo(id).is_err());
+        assert!(rbud(&a, Some(id)).is_some_and(|reason| reason.contains("job context read failed")));
+        for repo in [Some("o/r"), None] {
+            assert!(matches!(
+                owner_admission(&a, Some(id), repo),
+                Err(X::Defer(reason)) if reason.contains("job context read failed")
+            ));
+        }
+        let mut request = Ask::new("fixer", "openai:paid".into(), "fixture".into(), "go".into());
+        request.job = Some(id);
+        assert!(matches!(
+            reserve_cost(&a, &request),
+            Err(X::Defer(reason)) if reason.contains("job context read failed")
+        ));
+        request.repo = Some("o/r".into());
+        assert!(matches!(
+            reserve_cost(&a, &request),
+            Err(X::Defer(reason)) if reason.contains("job context read failed")
+        ));
+        assert_eq!(a.db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_jobs rename to jobs")
+            .unwrap();
+        assert!(owner_admission(&a, Some(id), Some("o/r")).is_ok());
     }
 
     #[test]

@@ -3034,6 +3034,30 @@ impl Db {
         Ok(updated)
     }
 
+    /// Repository of a job without decoding its payload: `Ok(None)` only when
+    /// the job does not exist; a non-text repository is a read failure.
+    pub fn try_job_repo(&self, id: i64) -> rusqlite::Result<Option<String>> {
+        let rows = self.try_all("select repo from jobs where id=?", crate::pa![id])?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => row["repo"]
+                .as_str()
+                .map(|repo| Some(repo.to_string()))
+                .ok_or(rusqlite::Error::InvalidQuery),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    /// Distinguishes a missing job (`Ok(None)`) from an unavailable read.
+    pub fn try_jg(&self, id: i64) -> rusqlite::Result<Option<Job>> {
+        let mut rows = self.try_all("select * from jobs where id=?", crate::pa![id])?;
+        match rows.len() {
+            0 => Ok(None),
+            1 => Ok(rows.pop().map(Job::of)),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+
     pub fn jg(&self, id: i64) -> Option<Job> {
         self.one("select * from jobs where id=?", crate::pa![id])
             .map(Job::of)
