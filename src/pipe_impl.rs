@@ -8742,7 +8742,13 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
         || crate::ai::rbud(a,Some(id)).is_some() {
         return false;
     }
-    let Some(job)=a.db.jg(id) else{return false;};
+    let job = match a.db.observe_retry(id) {
+        Ok(observed) => observed.job,
+        Err(error) => {
+            eprintln!("scheduler job observation unavailable for {id}: {error}");
+            return false;
+        }
+    };
     let is_hunt=job.kind=="hunt";
     // Recheck the same lane holds at final admission, not only before pick.
     if ["repro", "fixer", "submit"].iter().any(|w| a.hold(w))
@@ -8775,8 +8781,11 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     } else {
         0
     };
-    if docker_cache_target_for(&host_config)
-        .is_some_and(|target| a.cache_maintenance.lock().unwrap().contains(&target))
+    let target = checkout_target_for(&host_config);
+    if !a
+        .cache_maintenance
+        .lock()
+        .is_ok_and(|maintenance| !maintenance.contains(&target))
     {
         return false;
     }
@@ -8792,7 +8801,6 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
         return false;
     }
     let claim = format!("{repo} {host}");
-    let target=checkout_target_for(&host_config);
     if active.iter().any(|entry|entry.split_once(' ').is_none_or(|(r,h)|r==repo && !checkout_target(a,h).is_ok_and(|other|other!=target))) || locked.contains(&id) {
         return false;
     }
@@ -8878,7 +8886,7 @@ fn pick_rank(j: &Value, at: i64) -> (i32, i32, i32, f64, i64, i64) {
 }
 
 /// Selects eligible work, reserving the final admission under update_transition.
-async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<i64> {
+async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
     if a.drain.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -8953,7 +8961,7 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<i64> {
             }
         }
         if admit(a, &r, h, id) {
-            return Some(id);
+            return Some((id, r));
         }
         if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
@@ -9243,6 +9251,40 @@ async fn wait_for_lane_event(
     }
 }
 
+struct LaneReservationGuard {
+    a: Ax,
+    id: i64,
+    claim: String,
+}
+
+impl LaneReservationGuard {
+    fn new(a: Ax, id: i64, repo: &str, host: &str, key: &str) -> Self {
+        a.lv.lock().unwrap().ln.insert(id, key.to_string());
+        Self {
+            a,
+            id,
+            claim: format!("{repo} {host}"),
+        }
+    }
+}
+
+impl Drop for LaneReservationGuard {
+    fn drop(&mut self) {
+        // Drop may run while unwinding: a poisoned mutex must not abort.
+        self.a.lv.lock().unwrap_or_else(|e| e.into_inner()).ln.remove(&self.id);
+        self.a.act.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.claim);
+        self.a.lk.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        crate::app::schedule_wake();
+    }
+}
+
+async fn run_lane_job(a: &Ax, id: i64, host: &str, repo: &str, key: &str) {
+    // The guard owns the exact reservation returned by pick(). Cleanup is
+    // independent of SQLite and also runs when the worker observation fails.
+    let _reservation = LaneReservationGuard::new(a.clone(), id, repo, host, key);
+    go(a, id, host).await;
+}
+
 async fn lane(a: Ax, h: String, k: i64) {
     let key = format!("{h}#{k}");
     while let Some(x) = ho(&a, &h) {
@@ -9276,19 +9318,13 @@ async fn lane(a: Ax, h: String, k: i64) {
             && mk_hunt(&a)
         {}
         let scan_started = now();
-        let Some(id) = pick(&a, &h, !reserve_for_fixes).await else {
+        let Some((id, r)) = pick(&a, &h, !reserve_for_fixes).await else {
             // A retry can become due during pick's remote reads. Keep that
             // deadline in the idle calculation instead of sleeping 20s.
             wait_for_lane_event(wake, lane_poll_delay(&a, scan_started, now())).await;
             continue;
         };
-        let r = a.db.jg(id).map(|j| j.repo).unwrap_or_default();
-        a.lv.lock().unwrap().ln.insert(id, key.clone());
-        go(&a, id, &h).await;
-        a.lv.lock().unwrap().ln.remove(&id);
-        a.act.lock().unwrap().remove(&format!("{r} {h}"));
-        a.lk.lock().unwrap().remove(&id);
-        crate::app::schedule_wake();
+        run_lane_job(&a, id, &h, &r, &key).await;
     }
     a.lanes.lock().unwrap().remove(&key);
 }
@@ -9553,40 +9589,197 @@ pub async fn lanes(a: Ax) {
     }
 }
 
-async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
-    let ac: Vec<String> = a
-        .act
+// Shares the maintenance registry with Docker cache/setup and admission.
+// A reservation belongs to a configured checkout target, not a host ID.
+struct DiskCleanupReservation {
+    a: Ax,
+    target: String,
+}
+
+impl Drop for DiskCleanupReservation {
+    fn drop(&mut self) {
+        self.a
+            .cache_maintenance
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.target);
+        crate::app::schedule_wake();
+    }
+}
+
+fn pending_disk_checkouts(
+    a: &Ax,
+    aliases: &HashSet<&str>,
+    known_hosts: &HashSet<&str>,
+) -> rusqlite::Result<Vec<String>> {
+    let rows = a.db.try_all(
+        "select repo, d as raw_data from jobs where st in ('ready','submit','approve') order by id",
+        pa![],
+    )?;
+    let mut protected = Vec::new();
+    for row in rows {
+        let repo = row["repo"]
+            .as_str()
+            .filter(|repo| !repo.is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        // An assignment that cannot be resolved to a current host (malformed
+        // or duplicated data, a non-string value, a removed host) might still
+        // own a checkout on this target. Over-protecting only skips cleanup of
+        // that checkout; aborting would disable the guard for every host.
+        let assigned = row["raw_data"]
+            .as_str()
+            .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
+            .and_then(|data| data.as_object().map(|object| object.get("h").cloned()));
+        let protect = match assigned {
+            Some(None) => false,
+            Some(Some(Value::String(host))) if known_hosts.contains(host.as_str()) => {
+                aliases.contains(host.as_str())
+            }
+            _ => true,
+        };
+        if protect {
+            protected.push(slug(repo));
+        }
+    }
+    Ok(protected)
+}
+
+fn claim_disk_inventory(
+    a: &Ax,
+    expected: &crate::sh::Ho,
+) -> rusqlite::Result<(DiskCleanupReservation, Vec<String>)> {
+    let invalid = || rusqlite::Error::InvalidQuery;
+    // Serialize the fresh inventory and reservation with final admission and
+    // machine configuration. No synchronous mutex is held across an await.
+    let _transition = a.update_transition.lock().map_err(|_| invalid())?;
+    if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(invalid());
+    }
+    let hosts = crate::sh::try_hosts(a)?;
+    if !expected.on || !hosts.iter().any(|host| host == expected) {
+        return Err(invalid());
+    }
+    let target = checkout_target_for(expected);
+    let known_hosts: HashSet<&str> = hosts.iter().map(|host| host.id.as_str()).collect();
+    let aliases: HashSet<&str> = hosts
+        .iter()
+        .filter(|host| checkout_target_for(host) == target)
+        .map(|host| host.id.as_str())
+        .collect();
+    {
+        let setup = a.host_setup.lock().map_err(|_| invalid())?;
+        for alias in &aliases {
+            if setup.contains(*alias)
+                || a.db.try_n(
+                    "select exists(select 1 from kv where k=?)",
+                    pa![format!("host_setup:{alias}")],
+                )? != 0
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    if !a
+        .cache_maintenance
         .lock()
-        .unwrap()
-        .iter()
-        .filter(|k| k.ends_with(&format!(" {}", h.id)))
-        .map(|k| slug(k.split(' ').next().unwrap_or("")))
-        .collect();
-    let pn: Vec<String> =
-        a.db.all(
-            "select repo, d from jobs where st in ('ready','submit','approve')",
-            pa![],
-        )
-        .iter()
-        .filter(|y| y["d"]["h"].as_str() == Some(h.id.as_str()))
-        .map(|y| slug(y["repo"].as_str().unwrap_or("")))
-        .collect();
-    let ex = |l: &[String]| {
-        std::iter::once("-e __none__/".to_string())
-            .chain(l.iter().map(|r| format!("-e {}", q(&format!("{r}/")))))
-            .collect::<Vec<_>>()
-            .join(" ")
+        .map_err(|_| invalid())?
+        .insert(target.clone())
+    {
+        return Err(invalid());
+    }
+    let reservation = DiskCleanupReservation {
+        a: a.clone(),
+        target,
     };
-    let mut ap = ac.clone();
-    ap.extend(pn);
-    let s = format!(
-        "cd \"{b}\" 2>/dev/null || exit 0\nfr() {{ df -Pk . | awk 'NR==2{{print int($4/1048576)}}'; }}\nus() {{ du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}'; }}\ngd() {{ [ \"$(fr)\" -ge 20 ] && [ \"$(us)\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -v -x {e1} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\"; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -v -x {e2} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\"; done\nf=$(fr); if [ \"$f\" -lt 5 ]; then echo \"hard $f\"; fi\necho \"free $(fr) GB, office $(us) GB\"",
+    // Capture active claims first: a finishing job can move to pending
+    // between the two reads, but no new admission can enter this target.
+    let mut protected = Vec::new();
+    {
+        let active = a.act.lock().map_err(|_| invalid())?;
+        for claim in active.iter() {
+            let (repo, host) = claim.split_once(' ').ok_or_else(invalid)?;
+            if repo.is_empty() {
+                return Err(invalid());
+            }
+            // An active claim on an unknown host is protected, not fatal.
+            if aliases.contains(host) || !known_hosts.contains(host) {
+                protected.push(slug(repo));
+            }
+        }
+    }
+    protected.extend(pending_disk_checkouts(a, &aliases, &known_hosts)?);
+    Ok((reservation, protected))
+}
+
+async fn disk_with<F, Fut>(a: &Ax, h: &crate::sh::Ho, execute: F) -> Out
+where
+    F: FnOnce(Ax, String, String, u64) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Out> + Send + 'static,
+{
+    let (reservation, protected) = match claim_disk_inventory(a, h) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            let message = format!("disk guard protected inventory unavailable for {}: {error}", h.id);
+            eprintln!("{message}");
+            return Out {
+                c: -1,
+                o: String::new(),
+                e: message,
+            };
+        }
+    };
+    // Both cleanup passes must exclude the complete inventory. Excluding only
+    // checkout roots in the second pass still lets the first remove their builds.
+    let exclusions = std::iter::once("-e __none__/".to_string())
+        .chain(
+            protected
+                .iter()
+                .map(|repo| format!("-e {}", q(&format!("{repo}/")))),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        "cd \"{b}\" 2>/dev/null || exit 0\nfr() {{ df -Pk . | awk 'NR==2{{print int($4/1048576)}}'; }}\nus() {{ du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}'; }}\ngd() {{ [ \"$(fr)\" -ge 20 ] && [ \"$(us)\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\"; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\"; done\nf=$(fr); if [ \"$f\" -lt 5 ]; then echo \"hard $f\"; fi\necho \"free $(fr) GB, office $(us) GB\"",
         b = hb(a, h),
         gb = h.gb,
-        e1 = ex(&ac),
-        e2 = ex(&ap)
+        exclusions = exclusions,
     );
-    hx(a, &h.id, &s, 1200).await
+    let app = a.clone();
+    let host = h.id.clone();
+    // The executing task owns the reservation. Cancelling its caller must
+    // not unblock admission while the destructive executor is still running.
+    match tokio::spawn(async move {
+        let _reservation = reservation;
+        execute(app, host, script, 1200).await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Out {
+            c: -1,
+            o: String::new(),
+            e: format!("disk guard executor failed: {error}"),
+        },
+    }
+}
+
+/// Read-only probe: no reservation, so admission is not blocked while `du`
+/// walks the office directory on hosts that have enough space.
+fn disk_probe_script(base: &str, gb: impl std::fmt::Display) -> String {
+    format!(
+        "cd \"{base}\" 2>/dev/null || {{ echo ok; exit 0; }}\nfr=$(df -Pk . | awk 'NR==2{{print int($4/1048576)}}')\nus=$(du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}')\nif [ \"$fr\" -ge 20 ] && [ \"$us\" -le {gb} ]; then echo ok; else echo need; fi\necho \"free $fr GB, office $us GB\""
+    )
+}
+
+async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
+    let probe = hx(a, &h.id, &disk_probe_script(&hb(a, h), h.gb), 300).await;
+    if probe.c == 0 && probe.o.lines().next() == Some("ok") {
+        return probe;
+    }
+    disk_with(a, h, |a, id, script, timeout| async move {
+        hx(&a, &id, &script, timeout).await
+    })
+    .await
 }
 
 /// Identifies the Docker daemon used by a configured host. Different host IDs
@@ -9736,6 +9929,9 @@ async fn clean_idle_npm_cache(a: &Ax, host: &crate::sh::Ho) {
 }
 
 pub async fn guard(a: Ax) {
+    // Hosts whose cleanup is currently refused, so the alert fires once per
+    // outage instead of every cycle.
+    let mut blocked: HashSet<String> = HashSet::new();
     loop {
         for h in hosts(&a) {
             if !h.on || !a.net(&h.id) {
@@ -9746,8 +9942,19 @@ pub async fn guard(a: Ax) {
             clean_idle_npm_cache(&a, &h).await;
             let r = disk(&a, &h).await;
             if r.c != 0 {
+                if r.e.contains("disk guard protected inventory unavailable") {
+                    a.say("ci", &format!("[{}] disk guard skipped: {}", h.id, r.e), None);
+                    if blocked.insert(h.id.clone()) {
+                        a.note(
+                            "Disk guard paused",
+                            &format!("{}: cleanup refused, inventory unavailable · {}", h.id, r.e),
+                            4,
+                        );
+                    }
+                }
                 continue;
             }
+            blocked.remove(&h.id);
             let rm: Vec<&str> = r.o.lines().filter_map(|l| l.strip_prefix("rm ")).collect();
             let tl = r.o.trim().lines().last().unwrap_or("").to_string();
             if !rm.is_empty() {

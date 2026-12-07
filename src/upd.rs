@@ -880,17 +880,18 @@ mod t {
             "insert or ignore into rp(full,ci) values('sample/repo','true'),('other/repo','true')",
             crate::pa![],
         );
+        let timestamp = now();
         a.db.run(
-            "insert into jobs(id,repo,kind,st) values(42,'sample/repo','fix','ready')",
-            crate::pa![],
+            "insert into jobs(id,repo,kind,st,t0,t1) values(42,'sample/repo','fix','ready',?,?)",
+            crate::pa![timestamp, timestamp],
         );
         assert!(crate::pipe::admit(&a, "sample/repo", "local", 42));
         assert!(request_drain(&a));
         assert!(!reserve_install(&a, false));
         assert!(a.drain.load(std::sync::atomic::Ordering::SeqCst));
         a.db.run(
-            "insert into jobs(id,repo,kind,st) values(43,'other/repo','fix','ready')",
-            crate::pa![],
+            "insert into jobs(id,repo,kind,st,t0,t1) values(43,'other/repo','fix','ready',?,?)",
+            crate::pa![timestamp, timestamp],
         );
         assert!(!crate::pipe::admit(&a, "other/repo", "local", 43));
         a.act.lock().unwrap().clear();
@@ -918,9 +919,10 @@ mod t {
             "insert or ignore into rp(full,ci) values('sample/repo','true')",
             crate::pa![],
         );
+        let timestamp = now();
         a.db.run(
-            "insert into jobs(id,repo,kind,st) values(42,'sample/repo','fix','ready')",
-            crate::pa![],
+            "insert into jobs(id,repo,kind,st,t0,t1) values(42,'sample/repo','fix','ready',?,?)",
+            crate::pa![timestamp, timestamp],
         );
         assert!(crate::pipe::admit(&a, "sample/repo", "local", 42));
     }

@@ -75,8 +75,17 @@ mod t {
             crate::db::Db::mem(), path.clone(), 1, "x".into(),
         ));
         a.db.run("insert into hs(id,on_) values('local',1)", pa![]);
-        a.db.run("insert into rp(full,ci) values('o/r','true'),('o/other','true')", pa![]);
-        a.db.run("insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready'),(2,'o/other','fix','ready')", pa![]);
+        a.db.run("insert into rp(full,ci) values('o/r','true'),('o/other','true'),('o/legacy','true')", pa![]);
+        let timestamp = crate::db::now();
+        a.db.run(
+            "insert into jobs(id,repo,kind,st,t0,t1) values(1,'o/r','fix','ready',?,?),(2,'o/other','fix','ready',?,?)",
+            pa![timestamp, timestamp, timestamp, timestamp],
+        );
+        // A missing durable update timestamp is invalid, not a legacy success case.
+        a.db.run(
+            "insert into jobs(id,repo,kind,st,t0) values(3,'o/legacy','fix','ready',?)",
+            pa![timestamp],
+        );
         let marker = json!({"sha":"a".repeat(40),"t":1});
         a.db.0.lock().unwrap().execute_batch(
             "create trigger fail_ci_receipt before insert on kv
@@ -86,6 +95,9 @@ mod t {
         assert!(a.db.kg("cired:o/r").is_null());
         assert!(red_with(&a, "o/r", "local", || std::future::ready(Value::Null)).await);
         assert!(!admit(&a, "o/r", "local", 1));
+        assert!(a.db.observe_retry(3).is_err());
+        assert!(!admit(&a, "o/legacy", "local", 3));
+        assert_eq!(a.db.n("select count(*) from job_schedule where job=3", pa![]), 0);
         assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
         assert!(a.lk.lock().unwrap().is_empty());
         assert!(clear_prepared_ci_markers_with(&a, "o/r", "local", &"b".repeat(40), || {
@@ -522,6 +534,451 @@ mod t {
         assert!(admit(&a,"o/r","other",second));
     }
 
+    #[tokio::test]
+    async fn disk_guard_rejects_unavailable_or_ambiguous_inventory_before_execution() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('fixture','',1,0,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let host = crate::sh::try_ho(&a, "fixture").unwrap().unwrap();
+        let ready = a.db.jnew(
+            "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        a.db.jnew(
+            "o/submit", 2, "fix", "fixture", "", "submit", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        a.db.jnew(
+            "o/approve", 3, "fix", "fixture", "", "approve", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Unresolvable assignments protect the checkout instead of disabling
+        // the guard for every host.
+        for raw in [
+            r#"{"h":"fixture","h":"other"}"#,
+            r#"{"h":42}"#,
+            r#"{"h":"unknown-host"}"#,
+            "[]",
+            "{",
+        ] {
+            a.db.run(
+                "update jobs set d=? where id=?",
+                pa![raw.to_string(), ready],
+            );
+            let counter = calls.clone();
+            let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+            let result = disk_with(&a, &host, move |_, _, script, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let protected = script.matches("-e 'o__ready/'").count() == 2;
+                async move {
+                    Out {
+                        c: if protected { 0 } else { 9 },
+                        o: String::new(),
+                        e: String::new(),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(result.c, 0, "ambiguous assignment must be protected in both passes: {raw}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 1);
+            assert!(a.cache_maintenance.lock().unwrap().is_empty());
+        }
+        // An active claim on a removed host is protected, not fatal.
+        a.db.run("update jobs set d=? where id=?", pa![r#"{"h":"fixture"}"#, ready]);
+        a.act.lock().unwrap().insert("o/gone gone-host".to_string());
+        let counter = calls.clone();
+        let result = disk_with(&a, &host, move |_, _, script, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let protected = script.matches("-e 'o__gone/'").count() == 2;
+            async move { Out { c: if protected { 0 } else { 9 }, o: String::new(), e: String::new() } }
+        })
+        .await;
+        assert_eq!(result.c, 0, "claim on unknown host must be protected");
+        a.act.lock().unwrap().clear();
+        // A pending row without a repository cannot name its checkout.
+        a.db.run("update jobs set repo='' where id=?", pa![ready]);
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let counter = calls.clone();
+        let result = disk_with(&a, &host, move |_, _, _, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Out { c: 0, o: String::new(), e: String::new() } }
+        })
+        .await;
+        assert_eq!(result.c, -1);
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+        a.db.run("update jobs set repo='o/ready' where id=?", pa![ready]);
+        let baseline = calls.load(std::sync::atomic::Ordering::SeqCst);
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        let counter = calls.clone();
+        let result = disk_with(&a, &host, move |_, _, _, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                Out {
+                    c: 0,
+                    o: String::new(),
+                    e: String::new(),
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.c, -1, "unavailable SQLite inventory must fail closed");
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            baseline,
+            "SQLite failure must not invoke the worker"
+        );
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_jobs rename to jobs")
+            .unwrap();
+        a.db.run(
+            "update jobs set d=? where id=?",
+            pa![r#"{"h":"fixture"}"#, ready],
+        );
+        let counter = calls.clone();
+        let recovered = disk_with(&a, &host, move |_, _, _, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                Out {
+                    c: 0,
+                    o: String::new(),
+                    e: String::new(),
+                }
+            }
+        })
+        .await;
+        assert_eq!(recovered.c, 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), baseline + 1);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_probe_reports_without_mutating() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-probe-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let _cleanup = TempDirGuard::new(root.clone());
+        std::fs::create_dir_all(root.join("o__r/target")).unwrap();
+        let run = |gb: &str| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(disk_probe_script(root.to_str().unwrap(), gb))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // A negative quota can never be met: cleanup is needed.
+        assert!(run("-1").starts_with("need\n"));
+        assert!(root.join("o__r/target").is_dir(), "probe must not delete");
+        let missing = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(disk_probe_script(root.join("absent").to_str().unwrap(), 10))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(missing.stdout).unwrap(), "ok\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_guard_preserves_protected_checkouts_when_inventory_is_valid() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-disk-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let _cleanup = TempDirGuard::new(root.clone());
+        let app_dir = root.join("app");
+        let work = app_dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('fixture','',1,0,1),('alias','',1,0,1),('other','other-host',1,0,1)",
+            pa![],
+        );
+        db.run("insert into rp(full,ci,on_) values('o/ready','true',1)", pa![]);
+        let ready = db.jnew(
+            "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        db.jnew(
+            "o/submit", 2, "fix", "fixture", "", "submit", "", json!({"h":"alias"}), None, 0.0,
+        );
+        db.jnew(
+            "o/approve", 3, "fix", "fixture", "", "approve", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        db.jnew(
+            "o/other-host", 4, "fix", "fixture", "", "ready", "", json!({"h":"other"}), None, 0.0,
+        );
+        db.jnew(
+            "o/unassigned", 5, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            app_dir,
+            1,
+            "x".into(),
+        ));
+        a.act.lock().unwrap().insert("o/active alias".into());
+        let host = crate::sh::try_ho(&a, "fixture").unwrap().unwrap();
+
+        for repo in [
+            "o__ready",
+            "o__submit",
+            "o__approve",
+            "o__active",
+            "o__other_host",
+            "o__unassigned",
+            "o__unprotected",
+        ] {
+            let target = work.join(repo).join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("keep.txt"), "isolated fixture").unwrap();
+        }
+
+        let result = disk_with(&a, &host, move |app, _, script, _| async move {
+            // Attempt real scheduler admission after the protected inventory
+            // has been captured, before executing the actual cleanup script.
+            assert!(!admit(&app, "o/ready", "fixture", ready));
+            assert!(!app.lk.lock().unwrap().contains(&ready));
+            let shell = format!(
+                "df() {{ printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fixture 100000000 99000000 1000 99% .'; }}\ndu() {{ printf '%s\\n' '100000000 .'; }}\n{script}"
+            );
+            let output = tokio::process::Command::new("bash")
+                .arg("-c")
+                .arg(shell)
+                .output()
+                .await
+                .unwrap();
+            Out {
+                c: output.status.code().unwrap_or(-1),
+                o: String::from_utf8_lossy(&output.stdout).into_owned(),
+                e: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }
+        })
+        .await;
+
+        assert_eq!(result.c, 0, "{}", result.e);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+        for repo in ["o__ready", "o__submit", "o__approve", "o__active"] {
+            assert!(
+                work.join(repo).join("target/keep.txt").is_file(),
+                "protected checkout was modified: {repo}; output: {}",
+                result.o
+            );
+        }
+        assert!(
+            !work.join("o__unprotected").exists(),
+            "positive control was not reclaimed: {}",
+            result.o
+        );
+        assert!(admit(&a, "o/ready", "fixture", ready));
+        assert!(work.join("o__ready/target/keep.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn disk_guard_serializes_target_admission_until_executor_finishes() {
+        for mode in 0..3 {
+            let db = crate::db::Db::mem();
+            db.run(
+                "insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1),('alias','',2,0,1),('other','fixture-other',2,0,1)",
+                pa![],
+            );
+            db.run(
+                "insert into rp(full,ci,on_,maxo,maxd) values('o/first','true',1,0,0),('o/other','true',1,0,0)",
+                pa![],
+            );
+            let first = db.jnew(
+                "o/first", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+            );
+            let other = db.jnew(
+                "o/other", 2, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+            );
+            let a = std::sync::Arc::new(crate::app::App::new(
+                db,
+                std::env::temp_dir(),
+                1,
+                "x".into(),
+            ));
+            let host = crate::sh::try_ho(&a, "local").unwrap().unwrap();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+            let app = a.clone();
+            let expected_code = if mode == 1 { 7 } else { 0 };
+            let caller = tokio::spawn(async move {
+                disk_with(&app, &host, move |_, _, _, _| async move {
+                    started_tx.send(()).unwrap();
+                    finish_rx.await.unwrap();
+                    Out {
+                        c: expected_code,
+                        o: String::new(),
+                        e: String::new(),
+                    }
+                })
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // The real admission boundary must see the shared target lease,
+            // including aliases. The independent physical target can proceed.
+            assert!(!admit(&a, "o/first", "local", first));
+            assert!(!admit(&a, "o/first", "alias", first));
+            assert!(!a.lk.lock().unwrap().contains(&first));
+            assert_eq!(
+                a.db
+                    .try_n("select count(*) from job_schedule where job=?", pa![first])
+                    .unwrap(),
+                0
+            );
+            assert!(admit(&a, "o/other", "other", other));
+            let alias = crate::sh::try_ho(&a, "alias").unwrap().unwrap();
+            let duplicate = disk_with(&a, &alias, |_, _, _, _| async {
+                Out {
+                    c: 0,
+                    o: "unexpected executor invocation".into(),
+                    e: String::new(),
+                }
+            })
+            .await;
+            assert_eq!(duplicate.c, -1);
+            assert!(duplicate.e.contains("disk guard protected inventory unavailable"));
+
+            if mode == 2 {
+                caller.abort();
+                assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
+                // Cancellation of the caller is not completion of the
+                // executor. Keep the claim until the latter actually stops.
+                assert!(!admit(&a, "o/first", "alias", first));
+                finish_tx.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !a.cache_maintenance.lock().unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                finish_tx.send(()).unwrap();
+                assert_eq!(caller.await.unwrap().c, expected_code);
+            }
+            assert!(a.cache_maintenance.lock().unwrap().is_empty());
+            assert!(admit(&a, "o/first", "alias", first));
+            assert!(a.lk.lock().unwrap().contains(&other));
+            assert!(a.act.lock().unwrap().contains("o/other other"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_guard_rejects_stale_configuration_and_failed_coordination() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let stale = crate::sh::try_ho(&a, "local").unwrap().unwrap();
+        a.db.run("update hs set gb=51 where id='local'", pa![]);
+        let result = disk_with(&a, &stale, |_, _, _, _| async {
+            Out {
+                c: 0,
+                o: "unexpected executor invocation".into(),
+                e: String::new(),
+            }
+        })
+        .await;
+        assert_eq!(result.c, -1);
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+        let current = crate::sh::try_ho(&a, "local").unwrap().unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reservation = a.cache_maintenance.lock().unwrap();
+            panic!("fixture coordination failure");
+        }));
+        assert!(poisoned.is_err());
+        let result = disk_with(&a, &current, |_, _, _, _| async {
+            Out {
+                c: 0,
+                o: "unexpected executor invocation".into(),
+                e: String::new(),
+            }
+        })
+        .await;
+        assert_eq!(result.c, -1);
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
+    }
+
+    #[tokio::test]
+    async fn lane_releases_original_reservation_when_sqlite_fails_after_admission() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1),('other','fixture-other',1,0,1)",
+            pa![],
+        );
+        db.run(
+            "insert into rp(full,ci,on_,maxo,maxd) values('o/first','true',1,0,0),('o/other','true',1,0,0)",
+            pa![],
+        );
+        let first = db.jnew(
+            "o/first", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+        );
+        let other = db.jnew(
+            "o/other", 2, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+
+        assert!(admit(&a, "o/first", "local", first));
+        assert!(admit(&a, "o/other", "other", other));
+        assert!(a.lk.lock().unwrap().contains(&first));
+        assert!(a.lk.lock().unwrap().contains(&other));
+        assert!(a.act.lock().unwrap().contains("o/first local"));
+        assert!(a.act.lock().unwrap().contains("o/other other"));
+
+        let _other_lane =
+            LaneReservationGuard::new(a.clone(), other, "o/other", "other", "other#1");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        assert!(a.db.observe_retry(first).is_err());
+
+        run_lane_job(&a, first, "local", "o/first", "local#1").await;
+
+        assert!(!a.lk.lock().unwrap().contains(&first));
+        assert!(!a.act.lock().unwrap().contains("o/first local"));
+        assert!(!a.lv.lock().unwrap().ln.contains_key(&first));
+        assert!(a.lk.lock().unwrap().contains(&other));
+        assert!(a.act.lock().unwrap().contains("o/other other"));
+        assert_eq!(
+            a.lv.lock().unwrap().ln.get(&other).map(String::as_str),
+            Some("other#1"),
+            "releasing one lane must preserve the other lane's reservation"
+        );
+    }
+
     #[test]
     fn scheduler_quota_and_hunter_rank_distinguish_missing_inventory() {
         let db=crate::db::Db::mem();
@@ -579,7 +1036,7 @@ mod t {
 
         // Even a manual P0 candidate on a saturated repo cannot monopolize
         // the picker. The independent repo may use the other lane.
-        assert_eq!(pick(&a,free_host,false).await,Some(healthy));
+        assert_eq!(pick(&a,free_host,false).await.map(|(id, _)| id),Some(healthy));
         assert!(!a.lk.lock().unwrap().contains(&loser));
         let release=|id:i64,repo:&str,host:&str| {
             assert!(a.lk.lock().unwrap().remove(&id));
@@ -600,7 +1057,7 @@ mod t {
         // Owner explicitly removes the daily cap. The previously denied
         // P0 job is still eligible and has never been admitted twice.
         a.db.run("update rp set maxd=0 where full='o/a'",pa![]);
-        assert_eq!(pick(&a,free_host,false).await,Some(loser));
+        assert_eq!(pick(&a,free_host,false).await.map(|(id, _)| id),Some(loser));
         assert_eq!(a.db.n("select count(*) from job_schedule where admitted_at>0",pa![]),3);
         release(loser,"o/a",free_host);
         assert_eq!(pick(&a,free_host,false).await,None);
@@ -2404,7 +2861,7 @@ mod t {
         let deadline = now().saturating_add(3_600_000);
         let observed = a.db.observe_retry(first).unwrap();
         a.db.defer_host_retry(&observed,&observed.job,deadline,"fixture offline").unwrap();
-        assert_eq!(pick(&a,"local",false).await,Some(other));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(other));
         assert!(!a.lk.lock().unwrap().contains(&first));
         assert_eq!(a.db.jg(first).unwrap().d,approved);
         assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![first]).unwrap(),deadline);
@@ -2416,7 +2873,7 @@ mod t {
         // Explicit fixture clock advancement: do not sleep or change the
         // production backoff. The normal admission consumes the due receipt.
         a.db.run("update job_schedule set retry_after=0 where job=?",pa![first]);
-        assert_eq!(pick(&a,"local",false).await,Some(first));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(first));
         assert_eq!(a.db.jg(first).unwrap().d,approved);
         assert_eq!(pick(&a,"local",false).await,None);
         assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and admitted_at>0 and retry_after=0 and retry_reason=''",pa![first]).unwrap(),1);
@@ -2466,7 +2923,7 @@ mod t {
             assert_eq!(waiting.d[key],checkpoint[key],"{key}");
         }
         assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![first]).unwrap(),deadline);
-        assert_eq!(pick(&a,"local",false).await,Some(other));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(other));
         assert!(a.lk.lock().unwrap().remove(&other));
         assert!(a.act.lock().unwrap().remove("o/b local"));
         a.db.jset(other,&[("st",json!("done"))]);
@@ -2474,7 +2931,7 @@ mod t {
         assert_eq!(pick(&a,"local",false).await,None);
         // Advance the persisted retry deadline in the fixture, not wall time.
         a.db.run("update job_schedule set retry_after=0 where job=?",pa![first]);
-        assert_eq!(pick(&a,"local",false).await,Some(first));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(first));
         assert_eq!(a.db.jg(first).unwrap().d,waiting.d);
         assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
         assert_eq!(pick(&a,"local",false).await,None);
@@ -2916,23 +3373,23 @@ mod t {
         // A's other active checkout is on a distinct host: A remains
         // eligible but B should receive the next lane at equal priority.
         a.act.lock().unwrap().insert("o/a other".into());
-        assert_eq!(pick(&a,"local",false).await,Some(b1));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b1));
         release(b1,"o/b");
         a.act.lock().unwrap().remove("o/a other");
-        assert_eq!(pick(&a,"local",false).await,Some(a1));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(a1));
         release(a1,"o/a");
 
         // Supply strictly ordered historical receipts instead of assuming
         // consecutive real admissions have distinct millisecond timestamps.
         a.db.run("update job_schedule set admitted_at=10 where job=?",pa![b1]);
         a.db.run("update job_schedule set admitted_at=20 where job=?",pa![a1]);
-        assert_eq!(pick(&a,"local",false).await,Some(b2));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b2));
         release(b2,"o/b");
 
         // A healthy repository cannot be starved by an ineligible candidate.
         a.db.run("update job_schedule set retry_after=? where job=?",pa![now().saturating_add(3_600_000),a2]);
         a.db.run("update job_schedule set retry_after=? where job=?",pa![now().saturating_add(3_600_000),a3]);
-        assert_eq!(pick(&a,"local",false).await,Some(b3));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b3));
         release(b3,"o/b");
         assert_eq!(pick(&a,"local",false).await,None);
         assert!(a.lk.lock().unwrap().is_empty());
@@ -2943,12 +3400,12 @@ mod t {
         a.db.run("update job_schedule set retry_after=0 where job in (?,?)",pa![a2,a3]);
         a.db.run("update job_schedule set admitted_at=1 where job in (?,?,?)",pa![b1,b2,b3]);
         a.db.set_job_schedule(a3,Some(0),&[]).unwrap();
-        assert_eq!(pick(&a,"local",false).await,Some(a3));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(a3));
         assert!(!a.lk.lock().unwrap().contains(&b4));
         release(a3,"o/a");
-        assert_eq!(pick(&a,"local",false).await,Some(b4));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b4));
         release(b4,"o/b");
-        assert_eq!(pick(&a,"local",false).await,Some(a2));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(a2));
         release(a2,"o/a");
         assert_eq!(pick(&a,"local",false).await,None);
     }
