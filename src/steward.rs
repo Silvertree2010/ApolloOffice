@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // Use the paginated REST inventory as the completeness authority. The CLI
 // batch is only an enrichment optimization, never proof that all PRs were read.
-const DETAIL_FIELDS: &str = "number,title,body,url,isDraft,headRefOid,baseRefName,baseRefOid,createdAt,updatedAt,mergeStateStatus,reviewDecision,statusCheckRollup,files";
+const DETAIL_FIELDS: &str = "number,title,body,url,isDraft,headRefOid,baseRefName,baseRefOid,createdAt,updatedAt,mergeStateStatus,reviewDecision,statusCheckRollup,files,author";
 const DETAIL_BATCH: usize = 1000;
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PrIdentity {
@@ -1791,6 +1791,7 @@ struct ScanPolicy {
     repair_enabled: bool,
     coderabbit_request_enabled: bool,
     coderabbit_repair_enabled: bool,
+    close_enabled: bool,
     local_merge_enabled: bool,
 }
 
@@ -1850,14 +1851,15 @@ fn scan_report_snapshot(
         "local_merge_enabled": policy.local_merge_enabled,
         "repair_enabled": policy.repair_enabled,
         "coderabbit_request_enabled": policy.coderabbit_request_enabled,
-        "coderabbit_repair_enabled": policy.coderabbit_repair_enabled
+        "coderabbit_repair_enabled": policy.coderabbit_repair_enabled,
+        "close_enabled": policy.close_enabled
     })
 }
 
 fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
     let rows = db
         .try_all(
-            "select auto_merge,steward_repair,coderabbit_review,coderabbit_repair,local_merge
+            "select auto_merge,steward_repair,coderabbit_review,coderabbit_repair,local_merge,steward_close
              from rp where full=? and on_=1",
             pa![repo.to_string()],
         )
@@ -1877,6 +1879,7 @@ fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
         repair_enabled: flag("steward_repair")?,
         coderabbit_request_enabled: flag("coderabbit_review")?,
         coderabbit_repair_enabled: flag("coderabbit_repair")?,
+        close_enabled: flag("steward_close")?,
         local_merge_enabled: merge_enabled && local_merge,
     })
 }
@@ -2006,6 +2009,16 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     route_tracked_rebases(a, repo, &actionable_list).await?;
     if policy.repair_enabled {
         crate::steward_repair::run(a, repo, &actionable_list, &actionable_report).await;
+    }
+    // Plan-blocked PRs are excluded; every close is revalidated remotely.
+    if policy.close_enabled {
+        if let Err(error) = crate::steward_close::run(a, repo, &actionable_list).await {
+            record_diagnostic(
+                a,
+                &format!("steward:close_error:{repo}"),
+                &json!({"at":now(),"error":crate::sh::head(&error,500)}),
+            );
+        }
     }
     if policy.coderabbit_request_enabled {
         crate::coderabbit::request_reviews(a, repo, &actionable_list).await;
@@ -2726,9 +2739,10 @@ mod tests {
         assert!(!policy.repair_enabled);
         assert!(!policy.coderabbit_request_enabled);
         assert!(!policy.coderabbit_repair_enabled);
+        assert!(!policy.close_enabled);
         assert!(!policy.local_merge_enabled);
         db.run(
-            "update rp set auto_merge=1,steward_repair=1,coderabbit_review=1,coderabbit_repair=1",
+            "update rp set auto_merge=1,steward_repair=1,coderabbit_review=1,coderabbit_repair=1,steward_close=1",
             pa![],
         );
         let policy = scan_policy(&db, "o/r").unwrap();
@@ -2736,6 +2750,7 @@ mod tests {
         assert!(policy.repair_enabled);
         assert!(policy.coderabbit_request_enabled);
         assert!(policy.coderabbit_repair_enabled);
+        assert!(policy.close_enabled);
         assert!(policy.local_merge_enabled);
         for flag in [
             "auto_merge",
@@ -2743,6 +2758,7 @@ mod tests {
             "coderabbit_review",
             "coderabbit_repair",
             "local_merge",
+            "steward_close",
         ] {
             db.run(&format!("update rp set {flag}=2"), pa![]);
             assert!(scan_policy(&db, "o/r").is_err(), "{flag}");
