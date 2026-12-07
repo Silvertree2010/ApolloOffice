@@ -550,3 +550,5 @@ A libertação da lane deve ser independente de SQLite e usar a identidade imut�
 **Lição F04.1 — diagnóstico de uma recusa também é operação crítica:** falhar fechado sem persistir a causa deixa o operador sem saber porque nada avança. Escritas de diagnóstico usam `try_ks` com fallback visível (stderr + atividade), sem converter a falha de escrita numa nova decisão.
 
 **Lição F03 — funcionalidade com definição mas sem chamador:** uma opção persistida e exposta na UI pode deixar de ter efeito num commit grande sem que nenhum teste falhe. Ao religar, testar a leitura da política no próprio scan e confirmar que os campos de que a ação depende (aqui `author`) existem na listagem que lhe é passada.
+
+**Lição F04.1 — pré-verificação de recibo antes de custo:** mesmo com a transação final a impedir duplicação, uma pré-verificação de recibo que confunde falha com ausência gasta chamadas pagas (Guard) e GitHub. Ler recibos de deduplicação com `try_kg` e parar em erro antes de qualquer efeito com custo.

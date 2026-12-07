@@ -308,10 +308,13 @@ async fn enqueue(
     let Some(number) = pr["number"].as_i64().filter(|n| *n > 0) else {
         return Ok(false);
     };
-    let Some(tracked) = a.db.one(
-        "select st,d from prs where repo=? and num=?",
-        pa![repo.to_string(), number],
-    ) else {
+    let tracked =
+        a.db.try_all(
+            "select st,d from prs where repo=? and num=?",
+            pa![repo.to_string(), number],
+        )
+        .map_err(|error| format!("tracked PR unavailable for {repo}#{number}: {error}"))?;
+    let Some(tracked) = tracked.into_iter().next() else {
         return Ok(false); // Não alterar PRs que o ApolloOffice não criou/acompanha.
     };
     if tracked["st"] != "open" {
@@ -363,8 +366,15 @@ async fn enqueue(
         return Ok(false);
     }
     let key = format!("steward:repair:{repo}#{number}:{head}:{rid}");
-    if !a.db.kg(&key).is_null() {
-        return Ok(false);
+    // A failed read is not "not yet repaired": stop before the paid Guard.
+    match a.db.try_kg(&key) {
+        Ok(None) | Ok(Some(Value::Null)) => {}
+        Ok(Some(_)) => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "repair receipt unavailable for {repo}#{number}: {error}"
+            ))
+        }
     }
     let id = format!("review:{repo}#{number}:{rid}");
     let verdict = crate::wk::guard_repo(a, vec![(id.clone(), request.clone())], "watcher", repo)
@@ -435,13 +445,23 @@ async fn enqueue(
 
 /// Encaminha no máximo uma revisão por repositório e sincronização.
 pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value]) {
-    if a.hold("watcher")
-        || a.db.n(
-            "select steward_repair from rp where full=? and on_=1",
-            pa![repo.to_string()],
-        ) != 1
-    {
+    if a.hold("watcher") {
         return;
+    }
+    match a.db.try_n(
+        "select coalesce((select steward_repair from rp where full=? and on_=1),0)",
+        pa![repo.to_string()],
+    ) {
+        Ok(1) => {}
+        Ok(_) => return,
+        Err(error) => {
+            crate::steward::record_diagnostic(
+                a,
+                &format!("steward:repair_error:{repo}"),
+                &json!({"at":now(),"error":format!("política steward_repair indisponível: {error}")}),
+            );
+            return;
+        }
     }
     let me = crate::gh::login(a).await;
     if me.is_empty() {
@@ -469,6 +489,26 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repair_policy_read_failure_is_diagnosed_before_github() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table rp rename to unavailable_rp")
+            .unwrap();
+        run(&a, "o/r", &[], &[]).await;
+        let error = a.db.try_kg("steward:repair_error:o/r").unwrap().unwrap();
+        assert!(error["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("steward_repair indisponível")));
+    }
 
     #[test]
     fn denies_draft_overlaps_and_unrequested_changes() {

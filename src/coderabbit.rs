@@ -1279,15 +1279,34 @@ fn own_public_pr(pr: &Value, repo: &str, number: i64, head: &str, me: &str) -> b
         })
 }
 
+/// Reads an opt-in policy. A database failure is diagnosed, never treated as
+/// a plain "disabled", and never enables the effect.
+fn policy_gate(a: &crate::app::Ax, repo: &str, sql: &str, effect: &str) -> bool {
+    match a.db.try_n(sql, crate::pa![repo.to_string()]) {
+        Ok(1) => true,
+        Ok(_) => false,
+        Err(error) => {
+            crate::steward::record_diagnostic(
+                a,
+                &format!("coderabbit:policy_error:{repo}"),
+                &json!({"at":crate::db::now(),"effect":effect,"error":error.to_string()}),
+            );
+            false
+        }
+    }
+}
+
 /// Request one free OSS review with CodeRabbit's documented GitHub command.
 /// Auto-review remains disabled in YAML; this path is per-repo opt-in, public-only,
 /// capped locally, tied to the exact PR head, and never retries an uncertain POST.
 pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Value]) {
     if a.hold("watcher")
-        || a.db.n(
+        || !policy_gate(
+            a,
+            repo,
             "select count(*) from rp where full=? and on_=1 and coderabbit_review=1 and coderabbit_free_confirmed=1",
-            crate::pa![repo.to_string()],
-        ) != 1
+            "review request",
+        )
     {
         return;
     }
@@ -1317,11 +1336,11 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
         let Some(head) = row["headRefOid"].as_str().filter(|sha| valid_sha(sha)) else {
             continue;
         };
-        let tracked = a.db.one(
+        let tracked = a.db.try_all(
             "select st from prs where repo=? and num=?",
             crate::pa![repo.to_string(), number],
         );
-        if !tracked.is_some_and(|pr| pr["st"] == "open")
+        if !tracked.is_ok_and(|rows| rows.first().is_some_and(|pr| pr["st"] == "open"))
             || !request_followup_allowed(&a.db, repo, number, head)
         {
             continue;
@@ -1813,10 +1832,12 @@ pub(crate) async fn route_findings(
 ) {
     if a.hold("watcher")
         || !valid_repo(repo)
-        || a.db.n(
+        || !policy_gate(
+            a,
+            repo,
             "select count(*) from rp where full=? and on_=1 and coderabbit_repair=1",
-            crate::pa![repo.to_string()],
-        ) != 1
+            "finding repair",
+        )
     {
         return;
     }
@@ -1849,10 +1870,13 @@ pub(crate) async fn route_findings(
         if pr["isDraft"] != false
             || status["number"].as_i64() != Some(number)
             || status["head_sha"] != head
-            || a.db.n(
-                "select count(*) from prs where repo=? and num=? and st='open'",
-                crate::pa![repo.to_string(), number],
-            ) != 1
+            || !matches!(
+                a.db.try_n(
+                    "select count(*) from prs where repo=? and num=? and st='open'",
+                    crate::pa![repo.to_string(), number],
+                ),
+                Ok(1)
+            )
         {
             continue;
         }
@@ -2017,11 +2041,14 @@ pub(crate) async fn route_findings(
         if a.hold("watcher") {
             continue;
         }
-        let tracked = a.db.one(
-            "select d from prs where repo=? and num=? and st='open'",
-            crate::pa![repo.to_string(), number],
-        );
-        let Some(tracked) = tracked else {
+        // Unreadable tracking data cannot authorize a repair.
+        let Ok(Some(tracked)) =
+            a.db.try_all(
+                "select d from prs where repo=? and num=? and st='open'",
+                crate::pa![repo.to_string(), number],
+            )
+            .map(|rows| rows.into_iter().next())
+        else {
             continue;
         };
         let branch = fresh["head"]["ref"].as_str().unwrap_or("");
@@ -2048,6 +2075,42 @@ pub(crate) async fn route_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn policy_read_failure_is_diagnosed_and_blocks_coderabbit_effects() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.db.run(
+            "insert into rp(full,on_,coderabbit_review,coderabbit_free_confirmed,coderabbit_repair) values('o/r',1,0,0,0)",
+            crate::pa![],
+        );
+        let sql = "select count(*) from rp where full=? and on_=1 and coderabbit_repair=1";
+        assert!(!policy_gate(&a, "o/r", sql, "finding repair"));
+        assert!(a
+            .db
+            .try_kg("coderabbit:policy_error:o/r")
+            .unwrap()
+            .is_none());
+        a.db.run("update rp set coderabbit_repair=1", crate::pa![]);
+        assert!(policy_gate(&a, "o/r", sql, "finding repair"));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table rp rename to unavailable_rp")
+            .unwrap();
+        // Both entry points stop at the policy read, before any GitHub call.
+        request_reviews(&a, "o/r", &[]).await;
+        let error = a.db.try_kg("coderabbit:policy_error:o/r").unwrap().unwrap();
+        assert_eq!(error["effect"], "review request");
+        route_findings(&a, "o/r", &[], &[]).await;
+        let error = a.db.try_kg("coderabbit:policy_error:o/r").unwrap().unwrap();
+        assert_eq!(error["effect"], "finding repair");
+        assert!(!policy_gate(&a, "o/r", sql, "finding repair"));
+    }
     const HEAD: &str = "090dcdb4817ad2f8f9c500efc13b371288850131";
     const OLD: &str = "f0eee616dc04f75faed4525c6c98f0eeae10538f";
 
