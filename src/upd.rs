@@ -71,13 +71,18 @@ pub fn check_sig(pk: &str, body: &[u8], sig: &str) -> Result<Value, String> {
     serde_json::from_slice(body).map_err(|_| "unreadable update manifest".into())
 }
 
-fn st(a: &Ax, f: impl FnOnce(&mut Value)) {
-    let mut v = a.db.kg("upd");
-    if !v.is_object() {
-        v = json!({});
-    }
+/// Read-modify-write of the update state. A failed read must not be mistaken
+/// for an empty state, or the write would erase the signed staging receipt.
+fn st(a: &Ax, f: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let current =
+        a.db.try_kg("upd")
+            .map_err(|e| format!("update state unavailable: {e}"))?;
+    let mut v = current
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     f(&mut v);
-    a.db.ks("upd", &v);
+    a.db.try_ks("upd", &v)
+        .map_err(|e| format!("update state write failed: {e}"))
 }
 
 fn persist_staged_receipt(db: &crate::db::Db, receipt: &Value) -> rusqlite::Result<()> {
@@ -315,7 +320,7 @@ pub async fn check(a: &Ax) -> Result<Value, String> {
         let v = manifest_version(&m)?;
         st(a, |x| {
             x["latest"] = json!(v);
-        });
+        })?;
         if !newer(&v, crate::app::V) {
             return Ok(json!({"latest": v, "new": false}));
         }
@@ -349,10 +354,17 @@ pub async fn check(a: &Ax) -> Result<Value, String> {
         Ok(json!({"latest": v, "new": true}))
     }
     .await;
-    st(a, |x| {
+    if let Err(e) = st(a, |x| {
         x["t"] = json!(now());
         x["err"] = json!(r.as_ref().err().cloned().unwrap_or_default());
-    });
+    }) {
+        eprintln!("update check status not recorded: {e}");
+        a.say(
+            "watcher",
+            &format!("update check status not recorded: {e}"),
+            None,
+        );
+    }
     r
 }
 
@@ -789,6 +801,33 @@ mod t {
         assert!(!newer("0.10.16-rc.10", "0.10.16"));
         assert!(!newer("0.10.16+new", "0.10.16+old"));
         assert!(newer("0.10.17+build", "0.10.16"));
+    }
+
+    #[test]
+    fn update_state_write_never_erases_receipt_when_read_fails() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            PathBuf::from("/tmp/apollo-upd-test"),
+            47301,
+            PathBuf::from("/tmp/apollo-upd-test/apollo-office"),
+        ));
+        a.db.ks("upd", &json!({"ready":"0.9.0","sha":"receipt"}));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table kv rename to unavailable_kv")
+            .unwrap();
+        assert!(st(&a, |x| x["t"] = json!(1)).is_err());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_kv rename to kv")
+            .unwrap();
+        assert_eq!(a.db.kg("upd")["sha"], "receipt");
+        st(&a, |x| x["t"] = json!(1)).unwrap();
+        assert_eq!(a.db.kg("upd")["sha"], "receipt");
+        assert_eq!(a.db.kg("upd")["t"], 1);
     }
 
     #[test]
