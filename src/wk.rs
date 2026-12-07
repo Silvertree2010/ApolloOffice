@@ -505,21 +505,31 @@ async fn scout1(a: &Ax) -> R<()> {
     )
     .unwrap();
     let hold = Regex::new(r"(?i)paused|blocked|on[- ]?hold|frozen|needs[- ]?(design|decision|discussion|triage|info)|\b(epic|tracking|meta|umbrella|rfc)\b").unwrap();
-    let rs = a.db.all(
-        "select full, feat, skl from rp where on_=1 and iss=1 and ci<>''",
-        pa![],
-    );
+    // An unreadable repository list is not "no repositories to scan".
+    let rs =
+        a.db.try_all(
+            "select full, feat, skl from rp where on_=1 and iss=1 and ci<>''",
+            pa![],
+        )
+        .map_err(|error| X::E(format!("Scout repository list unavailable: {error}")))?;
     for r in rs {
         let fe = r["feat"].as_i64().unwrap_or(0) == 1;
         let sk = skl(r["skl"].as_str().unwrap_or(""));
         let r = r["full"].as_str().unwrap_or("").to_string();
-        let iv = ivl(a, &r);
-        let cooling_down = iv > 0
-            && a.db
-                .kg(&format!("sc:{r}"))
-                .as_i64()
-                .map(|t| now() - t < iv)
-                .unwrap_or(false);
+        // A failed cadence read pauses this repository instead of removing
+        // its cooldown and spending a paid scan.
+        let cooling_down = match (try_ivl(a, &r), a.db.try_kg(&format!("sc:{r}"))) {
+            (Ok(iv), Ok(last)) => {
+                iv > 0
+                    && last
+                        .and_then(|value| value.as_i64())
+                        .is_some_and(|t| now() - t < iv)
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                eprintln!("Scout cadence read failed for {r}: {error}");
+                true
+            }
+        };
         let capacity = match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
             Ok(room) => room > 0,
             Err(error) => {
@@ -634,7 +644,11 @@ async fn scout1(a: &Ax) -> R<()> {
         if !capacity || cooling_down {
             continue;
         }
-        a.db.ks(&format!("sc:{r}"), &json!(now()));
+        if let Err(error) = a.db.try_ks(&format!("sc:{r}"), &json!(now())) {
+            // Without a durable cooldown the next cycle would rescan at once.
+            eprintln!("Scout cadence write failed for {r}: {error}");
+            continue;
+        }
         let mut nw = vec![];
         for i in is {
             let n = i["number"].as_i64().unwrap_or(0);
@@ -663,10 +677,18 @@ async fn scout1(a: &Ax) -> R<()> {
                 );
                 continue;
             }
-            if let Some(previous) = a.db.one(
+            let previous = match a.db.try_all(
                 "select id,st,t0,d from jobs where repo=? and num=? and kind='fix' order by id desc limit 1",
                 pa![r.clone(), n],
             ) {
+                Ok(rows) => rows.into_iter().next(),
+                Err(error) => {
+                    // An unreadable history is not a new issue.
+                    eprintln!("Scout job history unavailable for {r}#{n}: {error}");
+                    continue;
+                }
+            };
+            if let Some(previous) = previous {
                 if previous["st"] != "drop" {
                     continue;
                 }
@@ -676,15 +698,18 @@ async fn scout1(a: &Ax) -> R<()> {
                     continue;
                 }
             }
-            if a.db
-                .one(
-                    "select upd from seen where repo=? and num=?",
-                    pa![r.clone(), n],
-                )
-                .map(|x| x["upd"].as_str() == Some(&up))
-                .unwrap_or(false)
-            {
-                continue;
+            match a.db.try_all(
+                "select upd from seen where repo=? and num=?",
+                pa![r.clone(), n],
+            ) {
+                Ok(rows) if rows.first().is_some_and(|x| x["upd"].as_str() == Some(&up)) => {
+                    continue
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("Scout seen marker unavailable for {r}#{n}: {error}");
+                    continue;
+                }
             }
             let nx = if fe { &nf } else { &no };
             let matching_label = i["labels"].as_array().and_then(|l| {
@@ -889,20 +914,26 @@ pub fn skl(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Display-only cadence; scheduling decisions use `try_ivl`.
 pub fn ivl(a: &Ax, r: &str) -> i64 {
+    try_ivl(a, r).unwrap_or(0)
+}
+
+/// Scout cadence for a repository, from the last 14 days of fix jobs.
+pub fn try_ivl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
     let t = now() - 14 * 86_400_000;
-    let n = a.db.n(
+    let n = a.db.try_n(
         "select count(*) from jobs where repo=? and num>0 and kind='fix' and t0>?",
         pa![r.to_string(), t],
-    );
-    let k = a.db.n("select count(*) from jobs where repo=? and num>0 and kind='fix' and t0>? and st not in ('drop','vet')", pa![r.to_string(), t]);
-    if n >= 30 && k == 0 {
+    )?;
+    let k = a.db.try_n("select count(*) from jobs where repo=? and num>0 and kind='fix' and t0>? and st not in ('drop','vet')", pa![r.to_string(), t])?;
+    Ok(if n >= 30 && k == 0 {
         6 * 3_600_000
     } else if n >= 30 && k * 20 < n {
         3_600_000
     } else {
         0
-    }
+    })
 }
 
 pub async fn scout(a: Ax) {
@@ -3555,6 +3586,30 @@ pub async fn watch(a: Ax) {
 #[cfg(test)]
 mod t {
     use super::*;
+
+    #[test]
+    fn scout_cadence_distinguishes_read_failure_from_no_history() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        assert_eq!(try_ivl(&a, "o/r").unwrap(), 0);
+        for n in 1..=30 {
+            a.db.jnew("o/r", n, "fix", "", "", "drop", "", json!({}), None, 0.0);
+        }
+        assert_eq!(try_ivl(&a, "o/r").unwrap(), 6 * 3_600_000);
+        a.db.jnew("o/r", 31, "fix", "", "", "ready", "", json!({}), None, 0.0);
+        assert_eq!(try_ivl(&a, "o/r").unwrap(), 3_600_000);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        assert!(try_ivl(&a, "o/r").is_err());
+        assert_eq!(ivl(&a, "o/r"), 0, "display fallback only");
+    }
 
     #[test]
     fn watcher_delivery_batch_reserves_capacity_for_both_states() {
