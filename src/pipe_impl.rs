@@ -8212,7 +8212,7 @@ fn admission_quota_snapshot(
     reserved: &str,
     day_start: i64,
 ) -> rusqlite::Result<(i64, i64, i64, i64)> {
-    tx.query_row(
+    let snapshot: (i64,i64,i64,i64) = tx.query_row(
         "select coalesce(maxo,3),coalesce(maxd,5),
          (select count(*) from prs where repo=?1 and st='open') +
          (select count(*) from jobs where repo=?1 and (st='approve' or
@@ -8222,7 +8222,20 @@ fn admission_quota_snapshot(
          from rp where full=?1",
         rusqlite::params![repo, reserved, day_start],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-    )
+    )?;
+    if snapshot.0 < 0 || snapshot.1 < 0 || snapshot.2 < 0 || snapshot.3 < 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(snapshot)
+}
+
+// A preliminary read uses the same quota arithmetic as final admission.
+// It is not a reservation: the final IMMEDIATE transaction must recheck.
+fn pick_quota_available(a:&Ax,repo:&str)->rusqlite::Result<bool> {
+    let reserved=a.lk.lock().unwrap().iter().copied().collect::<Vec<_>>();
+    let c=a.db.0.lock().unwrap();
+    let (max_open,max_daily,open,daily)=admission_quota_snapshot(&c,repo,&json!(reserved).to_string(),crate::db::day0())?;
+    Ok(!repo_limit_reached(open,daily,max_open,max_daily))
 }
 
 // New review/rebase work shares half the configured lanes (minimum one).
@@ -8291,8 +8304,10 @@ fn record_ci_admission(
             ))
         },
     )?;
-    let data: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if !data.is_object() {
+    let data = crate::codex_usage::unique_json(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if !data.is_object()
+        || ["rs","rp"].iter().any(|key| data.get(*key).is_some_and(|v| !v.is_boolean()))
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let pinned = state == "submit" || data["rs"] == true || data["rp"] == true;
@@ -8928,16 +8943,13 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<i64> {
             continue;
         }
         if !pin && j["kind"] == "fix" {
-            let mo = rr["maxo"].as_i64().unwrap_or(3);
-            let md = rr["maxd"].as_i64().unwrap_or(5);
-            let open = if mo > 0 {
-                crate::gh::opened(a, &r).await + a.db.n("select count(*) from jobs where repo=? and kind='fix' and st in ('repro','fix','ci','review','gate','submit')", pa![r.clone()])
-            } else {
-                0
-            };
-            let daily = if md > 0 { crate::gh::today(a, &r).await } else { 0 };
-            if repo_limit_reached(open, daily, mo, md) {
-                continue;
+            match pick_quota_available(a,&r) {
+                Ok(true)=>{},
+                Ok(false)=>continue,
+                Err(error)=>{
+                    eprintln!("scheduler quota observation unavailable for {r}: {error}");
+                    continue;
+                }
             }
         }
         if admit(a, &r, h, id) {
@@ -9093,18 +9105,23 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
     Ok((l - reserved).clamp(0, cap))
 }
 
+fn hunter_rank_snapshot(a:&Ax,r:&str)->rusqlite::Result<(i64,f64)> {
+    let at=now();
+    let c=a.db.0.lock().unwrap();
+    let (today,h,m,s):(i64,i64,i64,i64)=c.query_row(
+        "select (select count(*) from jobs where repo=?1 and kind='hunt' and t0>?2),
+         (select count(*) from jobs where repo=?1 and kind='hunt' and t0>?3),
+         (select count(*) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.repo=?1 and j.kind='fix' and j.num=0 and j.t0>?3 and p.st='merged'),
+         (select count(*) from prs where repo=?1 and st='open' and t0<?4)",
+        rusqlite::params![r,crate::db::day0(),at-14*86_400_000,at-7*86_400_000],
+        |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    )?;
+    Ok((today,(m as f64+1.0)/(h as f64+2.0)/(1.0+s as f64/10.0)))
+}
+
+// Display-only fallback; scheduler eligibility never consumes this value.
 pub fn hy(a: &Ax, r: &str) -> f64 {
-    let t = now() - 14 * 86_400_000;
-    let h = a.db.n(
-        "select count(*) from jobs where repo=? and kind='hunt' and t0>?",
-        pa![r.to_string(), t],
-    );
-    let m = a.db.n("select count(*) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.repo=? and j.kind='fix' and j.num=0 and j.t0>? and p.st='merged'", pa![r.to_string(), t]);
-    let s = a.db.n(
-        "select count(*) from prs where repo=? and st='open' and t0<?",
-        pa![r.to_string(), now() - 7 * 86_400_000],
-    );
-    (m as f64 + 1.0) / (h as f64 + 2.0) / (1.0 + s as f64 / 10.0)
+    hunter_rank_snapshot(a,r).map(|(_,yield_)|yield_).unwrap_or(0.0)
 }
 
 /// Cria no máximo um Hunter elegível por repositório, com gate serializado.
@@ -9158,7 +9175,6 @@ fn mk_hunt(a: &Ax) -> bool {
     if occupying >= hunter_limit {
         return false;
     }
-    let d0 = crate::db::day0();
     let act: Vec<String> = a
         .act
         .lock()
@@ -9166,12 +9182,6 @@ fn mk_hunt(a: &Ax) -> bool {
         .iter()
         .map(|k| k.split(' ').next().unwrap_or("").to_string())
         .collect();
-    let cnt = |r: &str| {
-        a.db.n(
-            "select count(*) from jobs where kind='hunt' and repo=? and t0>?",
-            pa![r.to_string(), d0],
-        )
-    };
     let mut c = Vec::new();
     for r in rs {
         if crate::hunt_health::blocked(a, &r)
@@ -9181,18 +9191,16 @@ fn mk_hunt(a: &Ax) -> bool {
             continue;
         }
         match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
-            Ok(room) if room > 0 => c.push(r),
+            Ok(room) if room > 0 => match hunter_rank_snapshot(a,&r) {
+                Ok((count,yield_))=>c.push((r,(count as f64+1.0)/yield_)),
+                Err(error)=>eprintln!("hunter rank observation unavailable for {r}: {error}"),
+            },
             Ok(_) => {}
             Err(error) => eprintln!("hunter repository capacity read failed for {r}: {error}"),
         }
     }
-    let sc = |r: &str| (cnt(r) as f64 + 1.0) / hy(a, r);
-    c.sort_by(|x, y| {
-        sc(x)
-            .partial_cmp(&sc(y))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let Some(r) = c.first() else { return false };
+    c.sort_by(|x,y|x.1.total_cmp(&y.1));
+    let Some((r,_)) = c.first() else { return false };
     match a.db.queue_hunter(r) {
         Ok(Some(_)) => {
             a.say("hunter", &format!("starting a hunt in {r}"), None);

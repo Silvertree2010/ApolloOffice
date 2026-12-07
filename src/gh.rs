@@ -1,6 +1,5 @@
 use crate::app::App;
 use crate::db::{now, CiMarkerRow};
-use crate::pa;
 use crate::sh::{apip, ghj};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -1309,23 +1308,6 @@ pub async fn detect(r: &str) -> (String, String) {
         }
     }
     (ci, setup)
-}
-
-pub async fn opened(a: &App, r: &str) -> i64 {
-    a.db.n(
-        "select count(*) from prs where repo=? and st='open'",
-        pa![r.to_string()],
-    ) + a.db.n(
-        "select count(*) from jobs where repo=? and st in ('approve') ",
-        pa![r.to_string()],
-    )
-}
-
-pub async fn today(a: &App, r: &str) -> i64 {
-    a.db.n(
-        "select count(*) from prs where repo=? and t0>=?",
-        pa![r.to_string(), crate::db::day0()],
-    )
 }
 
 #[cfg(test)]

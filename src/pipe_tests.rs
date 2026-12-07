@@ -501,7 +501,43 @@ mod t {
         assert_eq!(a.db.n("select maxo from rp where full='o/r'",pa![]),1);
         assert!(!a.lk.lock().unwrap().contains(&second));
         a.db.run("drop trigger quota_fault",pa![]);
+        // Zero remains the explicit unlimited policy; negative and malformed
+        // limits must not be interpreted as unlimited.
+        for value in [
+            rusqlite::types::Value::Integer(-1),
+            rusqlite::types::Value::Text("invalid".into()),
+        ] {
+            a.db.run("update rp set maxo=? where full='o/r'",pa![value]);
+            assert!(pick_quota_available(&a,"o/r").is_err());
+            assert!(!admit(&a,"o/r","other",second));
+        }
+        a.db.run("update rp set maxo=1 where full='o/r'",pa![]);
+        for raw in [r#"{"rs":false,"rs":true}"#,r#"{"rp":"true"}"#] {
+            a.db.run("update jobs set d=? where id=?",pa![raw.to_string(),second]);
+            assert!(!admit(&a,"o/r","other",second));
+            assert!(!a.lk.lock().unwrap().contains(&second));
+        }
+        a.db.run("update jobs set d='{}' where id=?",pa![second]);
+        assert!(pick_quota_available(&a,"o/r").unwrap());
         assert!(admit(&a,"o/r","other",second));
+    }
+
+    #[test]
+    fn scheduler_quota_and_hunter_rank_distinguish_missing_inventory() {
+        let db=crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,1,1)",pa![]);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        assert!(pick_quota_available(&a,"o/r").unwrap());
+        assert_eq!(hunter_rank_snapshot(&a,"o/r").unwrap(),(0,0.5));
+        assert!(pick_quota_available(&a,"missing/r").is_err());
+        a.db.run("insert into prs(repo,num,st,t0) values('o/r',1,'open',?)",pa![crate::db::day0()]);
+        assert!(!pick_quota_available(&a,"o/r").unwrap());
+        a.db.run("alter table prs rename to unavailable_prs",pa![]);
+        assert!(pick_quota_available(&a,"o/r").is_err());
+        assert!(hunter_rank_snapshot(&a,"o/r").is_err());
+        a.db.run("alter table unavailable_prs rename to prs",pa![]);
+        assert!(!pick_quota_available(&a,"o/r").unwrap());
+        assert_eq!(hunter_rank_snapshot(&a,"o/r").unwrap(),(0,0.5));
     }
 
     #[tokio::test]
